@@ -124,6 +124,10 @@ func TestAnInfrastructureRerunNeedsNoPerson(t *testing.T) {
 	if h := infraHead(t, w, task); h["used"] != true {
 		t.Errorf("limits after: %v", h)
 	}
+	head := obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+	if num(head["reruns"]) != 1 || num(head["allowed"]) != 1 || head["used"] != true {
+		t.Errorf("ordinary limits after infrastructure: %v", head)
+	}
 
 	// A third failure: no second infrastructure rerun on the head, even 45 minutes on.
 	w.gh.SetChecks("run:failure")
@@ -144,7 +148,15 @@ func TestAnInfrastructureRerunNeedsNoPerson(t *testing.T) {
 	if status, body := w.pick(ana, q, 0); status != 200 {
 		t.Fatalf("the owner's approval: %d %v", status, body)
 	}
+	head = obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+	if num(head["reruns"]) != 1 || num(head["allowed"]) != 2 || head["used"] != false || obj(head["infrastructureRerun"])["used"] != true {
+		t.Errorf("ordinary limits after owner grant: %v", head)
+	}
+	before = len(w.gh.Requests())
 	w.must(task, "rerun_failed_checks", `{"pr":"1"}`)
+	if reruns, logs := w.asked(before); reruns != 1 || logs != 0 {
+		t.Errorf("owner grant sent %d reruns, %d log requests", reruns, logs)
+	}
 	if got := w.infraClaims(task); !slices.Equal(got, []string{"|", want, "|"}) {
 		t.Errorf("claims after the grant %q", got)
 	}
