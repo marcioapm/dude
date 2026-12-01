@@ -204,6 +204,25 @@ func TestAnInfrastructureRerunWaitsFortyFiveMinutes(t *testing.T) {
 	}
 }
 
+func TestInfrastructureEvidenceAbsentFromACappedLogIsRefused(t *testing.T) {
+	w, task := rerunWorld(t)
+	failed := infraAt(t, w, task, time.Hour)
+	downloads := httptest.NewServer(w.gh.LogDownloads())
+	t.Cleanup(downloads.Close)
+	w.gh.SetJobLog(failed, strings.Repeat("dependency download still pending\n", (16<<20)/34+100), downloads.URL)
+	before := len(w.gh.Requests())
+	w.refused(task, "rerun_failed_checks", infraArgs(failed, mavenLine), "as far as it reads")
+	if reruns, logs := w.asked(before); reruns != 0 || logs != 1 {
+		t.Errorf("capped log sent %d reruns, %d log requests", reruns, logs)
+	}
+	if got := w.infraClaims(task); !slices.Equal(got, []string{"|"}) {
+		t.Errorf("capped log claims: %q", got)
+	}
+	if h := infraHead(t, w, task); h["used"] != false {
+		t.Errorf("capped log spent infrastructure: %v", h)
+	}
+}
+
 func TestInfrastructureEvidenceLengthCountsTrimmedUnicodeCharacters(t *testing.T) {
 	for _, n := range []int{11, 12, 200, 201} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
