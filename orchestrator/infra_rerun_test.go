@@ -36,17 +36,27 @@ var mavenLog = strings.Repeat("Downloading dependencies\n", 300) + "> " + mavenL
 // (its id, failed) with mavenLog, and the head's rerun claim is ago old.
 func infraAt(t *testing.T, w *world, task string, ago time.Duration) (failed int64) {
 	t.Helper()
+	w.must(task, "rerun_failed_checks", `{"pr":"1"}`)
+	failed = infraAtFailedAgain(t, w, task)
+	w.agoClaims(task, ago)
+	return failed
+}
+
+// infraAtFailedAgain is CI failing again at the head, its job with mavenLog.
+func infraAtFailedAgain(t *testing.T, w *world, task string) (failed int64) {
+	t.Helper()
 	downloads := httptest.NewServer(w.gh.LogDownloads())
 	t.Cleanup(downloads.Close)
-	w.must(task, "rerun_failed_checks", `{"pr":"1"}`)
 	w.gh.SetChecks("run:failure")
 	w.gh.Set(func(s *fakegithub.Server) {
 		failed = s.CheckRunID
-		s.CheckRuns = map[int64]fakegithub.CheckRun{failed: {App: forge.ActionsApp}}
+		if s.CheckRuns == nil {
+			s.CheckRuns = map[int64]fakegithub.CheckRun{}
+		}
+		s.CheckRuns[failed] = fakegithub.CheckRun{App: forge.ActionsApp}
 	})
 	w.gh.SetJobLog(failed, mavenLog, downloads.URL)
 	w.sync()
-	w.agoClaims(task, ago)
 	return failed
 }
 
@@ -80,9 +90,15 @@ func (w *world) asked(from int) (reruns, logs int) {
 	return reruns, logs
 }
 
+// rerunHead is the limits tool's reruns of the task's pull request's head.
+func (w *world) rerunHead(task string) map[string]any {
+	w.t.Helper()
+	return obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+}
+
 func infraHead(t *testing.T, w *world, task string) map[string]any {
 	t.Helper()
-	return obj(field(obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0)), "infrastructureRerun"))
+	return obj(w.rerunHead(task)["infrastructureRerun"])
 }
 
 // The incident: the ordinary rerun failed the same way. 45 minutes on, the
@@ -124,18 +140,13 @@ func TestAnInfrastructureRerunNeedsNoPerson(t *testing.T) {
 	if h := infraHead(t, w, task); h["used"] != true {
 		t.Errorf("limits after: %v", h)
 	}
-	head := obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+	head := w.rerunHead(task)
 	if num(head["reruns"]) != 1 || num(head["allowed"]) != 1 || head["used"] != true {
 		t.Errorf("ordinary limits after infrastructure: %v", head)
 	}
 
 	// A third failure: no second infrastructure rerun on the head, even 45 minutes on.
-	w.gh.SetChecks("run:failure")
-	w.gh.Set(func(s *fakegithub.Server) {
-		failed = s.CheckRunID
-		s.CheckRuns[failed] = fakegithub.CheckRun{App: forge.ActionsApp}
-	})
-	w.sync()
+	failed = infraAtFailedAgain(t, w, task)
 	w.agoClaims(task, time.Hour)
 	before = len(w.gh.Requests())
 	w.refused(task, "rerun_failed_checks", infraArgs(failed, mavenLine), "its infrastructure rerun included")
@@ -148,7 +159,7 @@ func TestAnInfrastructureRerunNeedsNoPerson(t *testing.T) {
 	if status, body := w.pick(ana, q, 0); status != 200 {
 		t.Fatalf("the owner's approval: %d %v", status, body)
 	}
-	head = obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+	head = w.rerunHead(task)
 	if num(head["reruns"]) != 1 || num(head["allowed"]) != 2 || head["used"] != false || obj(head["infrastructureRerun"])["used"] != true {
 		t.Errorf("ordinary limits after owner grant: %v", head)
 	}
@@ -318,31 +329,13 @@ func TestEvidenceWithAnOrdinaryRerunLeftUsesTheOrdinaryOne(t *testing.T) {
 	w.gh.CommitOnTop(w.gh.Pull(1).Head, "Update branch")
 	w.gh.SetChecks("run:failure")
 	w.sync()
-	head := obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+	head := w.rerunHead(task)
 	if head["reruns"] != float64(0) || obj(head["infrastructureRerun"])["used"] != false || obj(head["infrastructureRerun"])["from"] != nil {
 		t.Fatalf("the new head's reruns: %v", head)
 	}
 	w.must(task, "rerun_failed_checks", `{"pr":"1"}`)
 	failed = infraAtFailedAgain(t, w, task)
 	w.refused(task, "rerun_failed_checks", infraArgs(failed, mavenLine), "45 minutes after")
-}
-
-// infraAtFailedAgain is CI failing again at the head, its job with mavenLog.
-func infraAtFailedAgain(t *testing.T, w *world, task string) (failed int64) {
-	t.Helper()
-	downloads := httptest.NewServer(w.gh.LogDownloads())
-	t.Cleanup(downloads.Close)
-	w.gh.SetChecks("run:failure")
-	w.gh.Set(func(s *fakegithub.Server) {
-		failed = s.CheckRunID
-		if s.CheckRuns == nil {
-			s.CheckRuns = map[int64]fakegithub.CheckRun{}
-		}
-		s.CheckRuns[failed] = fakegithub.CheckRun{App: forge.ActionsApp}
-	})
-	w.gh.SetJobLog(failed, mavenLog, downloads.URL)
-	w.sync()
-	return failed
 }
 
 // GitHub refusing the infrastructure rerun outright releases its claim, as
@@ -395,6 +388,8 @@ func TestRefusedInfrastructureLogReadsSpendTheRunsRemainingReruns(t *testing.T) 
 			t.Errorf("after %d spent calls, limits %v", spent, run)
 		}
 	}
+	// The last two are not aged: the per-Run check (prepareRerun) precedes
+	// the minute bound, so it is the one that refuses them.
 	for range 2 {
 		w.refused(task, "rerun_failed_checks", infraArgs(failed, "absent infrastructure evidence"), "limited to 10 calls")
 	}
@@ -409,17 +404,28 @@ func TestRefusedInfrastructureLogReadsSpendTheRunsRemainingReruns(t *testing.T) 
 	}
 }
 
-// State can change after evidence verification but before the Chat lock.
+// State can change after evidence verification but before the Chat lock:
+// BeforeCall, between the two, inserts a claim of the head (claim) or makes
+// the quoted check pass (claim ""). prior: the head's ordinary rerun was
+// spent, so the log was read.
 func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
-	for _, race := range []string{"infrastructure used", "quoted check passed", "new ordinary claim", "ordinary allowance spent"} {
-		t.Run(race, func(t *testing.T) {
+	for _, race := range []struct {
+		name, claim, want      string
+		prior                  bool
+		logs, claims, ordinary int
+	}{
+		{"infrastructure used", "infrastructure", "its infrastructure rerun included", true, 1, 2, 1},
+		{"quoted check passed", "", "is not a failed check", true, 1, 1, 1},
+		{"new ordinary claim", "ordinary", "45 minutes after", true, 1, 2, 2},
+		// An ordinary rerun was left when the log would have been read
+		// (InfraAsked, no VerifiedInfra), and is spent under the lock.
+		{"ordinary allowance spent", "ordinary", "read the log", false, 0, 1, 1},
+	} {
+		t.Run(race.name, func(t *testing.T) {
 			w, task := rerunWorld(t)
 			failed := fakegithub.DefaultCheckRunID
-			logs, claims := 0, 1
-			want := "read the log"
-			if race != "ordinary allowance spent" {
+			if race.prior {
 				failed = infraAt(t, w, task, time.Hour)
-				logs, claims = 1, 2
 			}
 			spec := w.conductorSpecOf(task)
 			tools := httptest.NewServer((&agenttools.Server{DB: w.app, Log: w.log, Forges: forge.Resolver{DB: w.app}, SyncPullRequest: w.prs.Sync,
@@ -427,18 +433,14 @@ func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
 					if tool != "rerun_failed_checks" {
 						return
 					}
-					if race == "quoted check passed" {
-						want, claims = "is not a failed check", 1
+					if race.claim == "" {
 						mustExec(t, w.owner, `UPDATE pull_requests SET checks_json = $2::jsonb WHERE task_id = $1`, task,
 							fmt.Sprintf(`[{"name":"quoted","runId":%d,"status":"completed","conclusion":"success"},{"name":"other","runId":%d,"status":"completed","conclusion":"failure"}]`, failed, failed+1))
 						return
 					}
 					infra := "null"
-					if race == "infrastructure used" {
-						want = "its infrastructure rerun included"
+					if race.claim == "infrastructure" {
 						infra = fmt.Sprintf(`{"checkId":%d,"line":%q}`, failed, mavenLine)
-					} else if race == "new ordinary claim" {
-						want = "45 minutes after"
 					}
 					mustExec(t, w.owner, `INSERT INTO events (id, organization_id, project_id, task_id, run_id, event_type, actor_type, actor_id, source, payload)
 						SELECT 'evt_concurrent_claim', organization_id, project_id, task_id, run_id, 'pull_request.action', actor_type, actor_id, source,
@@ -450,21 +452,17 @@ func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
 			t.Cleanup(tools.Close)
 			before := len(w.gh.Requests())
 			status, body := w.callTool(tools.URL, spec, "rerun_failed_checks", infraArgs(failed, mavenLine))
-			if status != 422 || !strings.Contains(body, want) {
-				t.Errorf("race refusal: %d %s, want %q", status, body, want)
+			if status != 422 || !strings.Contains(body, race.want) {
+				t.Errorf("race refusal: %d %s, want %q", status, body, race.want)
 			}
-			if reruns, gotLogs := w.asked(before); reruns != 0 || gotLogs != logs {
-				t.Errorf("race sent %d reruns, %d log requests; want 0, %d", reruns, gotLogs, logs)
+			if reruns, logs := w.asked(before); reruns != 0 || logs != race.logs {
+				t.Errorf("race sent %d reruns, %d log requests; want 0, %d", reruns, logs, race.logs)
 			}
-			if got := w.infraClaims(task); len(got) != claims {
-				t.Errorf("race left claims %q, want %d concurrent/prior claims only", got, claims)
+			if got := w.infraClaims(task); len(got) != race.claims {
+				t.Errorf("race left claims %q, want %d concurrent/prior claims only", got, race.claims)
 			}
-			head := obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
-			ordinary := claims
-			if race == "infrastructure used" {
-				ordinary--
-			}
-			if num(head["reruns"]) != ordinary || num(head["allowed"]) != 1 || obj(head["infrastructureRerun"])["used"] != (race == "infrastructure used") {
+			head := w.rerunHead(task)
+			if num(head["reruns"]) != race.ordinary || num(head["allowed"]) != 1 || obj(head["infrastructureRerun"])["used"] != (race.claim == "infrastructure") {
 				t.Errorf("race limits: %v", head)
 			}
 		})
@@ -479,26 +477,25 @@ func TestTheLogIsReadBeforeTheTransaction(t *testing.T) {
 	w, task := rerunWorld(t)
 	failed := infraAt(t, w, task, time.Hour)
 	spec := w.conductorSpecOf(task)
+	// The other sessions of this fixture database with a transaction open,
+	// idle-in-transaction and preparation ones included; the owner
+	// connection that asks is its inspection session.
+	otherTx := func() []string {
+		return w.ids(`SELECT state || ': ' || query FROM pg_stat_activity WHERE datname = current_database()
+			AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`)
+	}
 	// Stop fixture output followers before inspecting all database sessions;
 	// their unrelated ledger writes are not part of this tool call.
 	w.syncer.Stop()
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		if w.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-			AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`) == 0 {
-			break
-		}
+	for deadline := time.Now().Add(5 * time.Second); len(otherTx()) != 0; time.Sleep(untilPoll) {
 		if time.Now().After(deadline) {
 			t.Fatal("fixture transactions did not drain")
 		}
-		time.Sleep(untilPoll)
 	}
 	var inspected atomic.Int32
 	downloads := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		// The owner connection is this fixture database's inspection session.
-		// Ignore it, but include idle-in-transaction and preparation sessions.
-		if n := w.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-			AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`); n != 0 {
-			t.Errorf("log download with %d other transactions open in this fixture database: %v", n, w.ids(`SELECT state || ': ' || query FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`))
+		if open := otherTx(); len(open) != 0 {
+			t.Errorf("log download with %d other transactions open in this fixture database: %v", len(open), open)
 		}
 		inspected.Add(1)
 		w.gh.LogDownloads().ServeHTTP(rw, r)
