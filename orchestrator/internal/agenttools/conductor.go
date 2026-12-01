@@ -784,6 +784,8 @@ func githubOf(c Caller) (*forge.GitHub, error) {
 		return nil, p
 	case *forge.GitHub:
 		return p, nil
+	case rerunPrepared:
+		return p.gh, nil
 	}
 	return nil, nil
 }

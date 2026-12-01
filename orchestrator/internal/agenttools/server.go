@@ -664,11 +664,13 @@ func defineFor[In, Out any](name string, session bool,
 }
 
 // toolTextData is what a tool's description may name: create_task's
-// GoalMin, and how long decide_checks says a checks wake waits.
+// GoalMin, how long decide_checks says a checks wake waits, and the
+// minutes before a head's infrastructure rerun (rerun_failed_checks).
 var toolTextData = struct {
 	GoalMin    int
 	ChecksWait string
-}{GoalMin, delivery.ChecksWaitWords()}
+	InfraWait  int
+}{GoalMin, delivery.ChecksWaitWords(), int(delivery.InfraRerunWait.Minutes())}
 
 // describeParameters gives schema's properties their descriptions from the
 // tool's text, each by its path ("questions.header" for a field of the

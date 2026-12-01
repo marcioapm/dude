@@ -345,7 +345,9 @@ func TestANewerCheckoutSyncSupersedesOnlyItsOwnRidingWarning(t *testing.T) {
 // A kept checkout with commits of its own still wakes the conductor by
 // itself: there is work of its own in the way.
 func TestAKeptCheckoutWithItsOwnCommitsStillWakes(t *testing.T) {
-	e := newEditing(t)
+	// The scripted conductor answers wakes in prose: its idle-turn note,
+	// still held for the chat's sync, would carry the line instead.
+	e := newEditing(t, withoutIdleTurnWake)
 	e.wokenWith(e.task, "after implement")
 	e.current()
 	e.git("switch", "-q", "-c", "mine")

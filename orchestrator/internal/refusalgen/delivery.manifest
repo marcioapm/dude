@@ -122,6 +122,15 @@ rNotDraft                               refusals/delivery/pr-actions/not-draft
 rDudeHasNoGraphqlIdFor                  refusals/delivery/pr-actions/dude-has-no-graphql-id-for
 rNoFailedCheckOnHeadThat                refusals/delivery/pr-actions/no-failed-check-on-head-that
 rFailedChecksOnWereRunAgain             refusals/delivery/pr-actions/failed-checks-on-were-run-again
+rInfraRerunUsed                         refusals/delivery/pr-actions/infra-rerun-used
+rInfraRerunTooSoon                      refusals/delivery/pr-actions/infra-rerun-too-soon
+rInfraCheckNotFailed                    refusals/delivery/pr-actions/infra-check-not-failed
+rInfraLineLength                        refusals/delivery/pr-actions/infra-line-length
+rInfraLogUnread                         refusals/delivery/pr-actions/infra-log-unread
+rInfraLogCapped                         refusals/delivery/pr-actions/infra-log-capped
+rInfraLineNotInLog                      refusals/delivery/pr-actions/infra-line-not-in-log
+rInfraHeadMoved                         refusals/delivery/pr-actions/infra-head-moved
+rInfraReadAgain                         refusals/delivery/pr-actions/infra-read-again
 rNoPullRequestAction                    refusals/delivery/pr-actions/no-pull-request-action
 rMayNotReviewNotCollaboratorsOn         refusals/delivery/pr-actions/may-not-review-not-collaborators-on
 rNotReviewThread                        refusals/delivery/pr-actions/not-review-thread
