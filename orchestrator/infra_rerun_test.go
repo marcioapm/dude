@@ -150,11 +150,24 @@ func TestAnInfrastructureRerunNeedsNoPerson(t *testing.T) {
 	}
 }
 
-// At 44 minutes it is refused, naming when it may be asked, and GitHub is
-// asked for nothing: neither the log nor a rerun.
+// The newest of two ordinary claims starts the 45-minute wait, including
+// when the second ordinary rerun was granted by the owner.
 func TestAnInfrastructureRerunWaitsFortyFiveMinutes(t *testing.T) {
-	w, task := rerunWorld(t)
-	failed := infraAt(t, w, task, 44*time.Minute)
+	w, task, ana, _ := limitRequestAt(t)
+	w.gh.SetChecks("run:failure")
+	w.sync()
+	infraAt(t, w, task, time.Hour)
+	q, _ := w.must(task, "request_limit", `{"limit":"rerun","pr":"1","reason":"One more ordinary rerun."}`)["questionId"].(string)
+	if status, body := w.pick(ana, q, 0); status != 200 {
+		t.Fatalf("owner grant: %d %v", status, body)
+	}
+	w.must(task, "rerun_failed_checks", `{"pr":"1"}`)
+	failed := infraAtFailedAgain(t, w, task)
+	mustExec(t, w.owner, `UPDATE events SET occurred_at = now() - interval '5 minutes'
+		WHERE id = (SELECT id FROM events WHERE task_id = $1 AND payload->>'claimed' = 'true' ORDER BY cursor DESC LIMIT 1)`, task)
+	if got := w.infraClaims(task); !slices.Equal(got, []string{"|", "|"}) {
+		t.Fatalf("ordinary claims: %q", got)
+	}
 	var last time.Time
 	if err := w.owner.QueryRow(context.Background(), `SELECT max(occurred_at) FROM events WHERE task_id = $1
 		AND payload->>'claimed' = 'true'`, task).Scan(&last); err != nil {
@@ -174,7 +187,7 @@ func TestAnInfrastructureRerunWaitsFortyFiveMinutes(t *testing.T) {
 	if reruns, logs := w.asked(before); reruns+logs != 0 {
 		t.Errorf("GitHub asked for %d reruns and %d logs", reruns, logs)
 	}
-	if got := w.infraClaims(task); len(got) != 1 {
+	if got := w.infraClaims(task); len(got) != 2 {
 		t.Errorf("claims %q", got)
 	}
 }
