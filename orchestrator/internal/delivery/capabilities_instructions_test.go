@@ -454,6 +454,18 @@ func TestGoldenInstructionsWithoutGitHubRead(t *testing.T) {
 		!strings.Contains(got, "look at the base branch's recent CI (`github_branch_runs`)") {
 		t.Errorf("a conductor granted github.read does not read the red CI paragraph:\n%s", got)
 	}
+	// A second failure the same way: the head's infrastructure rerun after
+	// InfraRerunWait, with the log's line; a third, or refused, a person.
+	for _, anchor := range []string{
+		fmt.Sprintf("If it fails the same way, wait at least %d minutes from that rerun (`wait_for` with after), read the log again, and rerun once more with the evidence (infrastructure: the failed check's id and the exact log line that shows the cause)", int(InfraRerunWait.Minutes())),
+		"dude checks the line is in that job's log, and that rerun needs no person.",
+		"If it fails a third time, or the evidence is refused, ask a person (`request_limit`, or a question), quoting the log's lines.",
+		"Never give that evidence for a test or assertion failure",
+	} {
+		if !strings.Contains(Instructions(RoleConductor, "correctness", full), anchor) {
+			t.Errorf("the red CI paragraph does not say %q", anchor)
+		}
+	}
 	less := capabilities.Default(RoleConductor).Without(capabilities.GitHubRead)
 	ii := in.InstructionsInput()
 	ii.Grants = &less

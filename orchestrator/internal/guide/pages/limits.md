@@ -19,7 +19,7 @@ A loop that cannot converge — a fixer that keeps misreading a finding, a flaky
 | Checks report rounds | 2 | Settings → GitHub |
 | Ask when CI is stuck after | 60 minutes | Settings → GitHub |
 | Failed test fix rounds | 2 | dude (fixed) |
-| Failed-check reruns | 1 per pull request commit | dude (raised per task with `request_limit`) |
+| Failed-check reruns | 1 per pull request commit, plus 1 for an outage proved from the failed job's log, 45 minutes after the last | dude (raised per task with `request_limit`) |
 | Lines the conductor may change | 60 per publish | Settings → Delivery → Conductor's edits |
 | Files the conductor may change | 3 per publish | Settings → Delivery → Conductor's edits |
 | GitHub reads | 60 an hour, per task or session | dude (fixed) |
