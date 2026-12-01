@@ -118,6 +118,14 @@ type rerunHeadOut struct {
 	Reruns  int  `json:"reruns"`
 	Allowed int  `json:"allowed"`
 	grantsOut
+	// Its one infrastructure rerun beyond Allowed: used, or from when it
+	// may be asked (UTC, RFC 3339; "" for now).
+	Infrastructure rerunInfraOut `json:"infrastructureRerun"`
+}
+
+type rerunInfraOut struct {
+	Used bool   `json:"used"`
+	From string `json:"from,omitempty"`
 }
 
 type limitsOut struct {
@@ -194,14 +202,21 @@ func readLimits(ctx context.Context, tx pgx.Tx, c Caller, _ limitsIn) (limitsOut
 	for _, p := range l.PullRequests {
 		heads = append(heads, rerunHeadOut{Repo: p.Repo, Number: p.Number, Head: p.Head, Used: p.RerunClaimed,
 			Reruns: p.Reruns, Allowed: p.RerunsAllowed,
-			grantsOut: grantsFor(l.Grants, delivery.LimitRerun, p.Repo, p.Number, p.Head, limitsText("dude", nil), 1)})
+			grantsOut:      grantsFor(l.Grants, delivery.LimitRerun, p.Repo, p.Number, p.Head, limitsText("dude", nil), 1),
+			Infrastructure: rerunInfraOut{Used: p.Infra.InfraUsed}})
+		if from := p.Infra.InfraFrom(); !p.Infra.InfraUsed && from.After(time.Now()) {
+			heads[len(heads)-1].Infrastructure.From = from.Format(time.RFC3339)
+		}
 	}
 	_, reruns, err := callsMade(ctx, tx, c, "rerun_failed_checks")
 	if err != nil {
 		return out, err
 	}
 	out.Reruns = map[string]any{
-		"perHead": heads, "perHeadNote": limitsText("rerun-head", c.grants.Tool("request_limit")),
+		"perHead": heads, "perHeadNote": limitsText("rerun-head", struct {
+			Request bool
+			Wait    int
+		}{c.grants.Tool("request_limit"), int(delivery.InfraRerunWait.Minutes())}),
 		"thisRun": dudeLimit(rerunsPerRun, reruns),
 	}
 
