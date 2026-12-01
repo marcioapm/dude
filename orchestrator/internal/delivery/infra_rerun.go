@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"regexp"
@@ -83,20 +84,13 @@ func VerifyInfraEvidence(ctx context.Context, d *db.DB, gh *forge.GitHub, ref Ru
 	case err != nil:
 		return nil, true, refusef(rInfraLogUnread, ev.CheckID, forge.UnreadReason(err))
 	case log.Search == nil:
-		return nil, true, refusef(rInfraLogUnread, ev.CheckID, cmpOr(log.Unread, "it is not a GitHub Actions job's log"))
+		return nil, true, refusef(rInfraLogUnread, ev.CheckID, cmp.Or(log.Unread, "it is not a GitHub Actions job's log"))
 	case log.Search.Total == 0 && log.Search.Capped:
 		return nil, true, refusef(rInfraLogCapped, log.Search.Lines, ev.CheckID)
 	case log.Search.Total == 0:
 		return nil, true, refusef(rInfraLineNotInLog, ev.CheckID, log.Search.Lines)
 	}
 	return &VerifiedInfra{repo: at.repo, number: at.number, head: at.head, checkID: ev.CheckID, line: line}, true, nil
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // readInfraHeadTx reads pr as CheckPRActionTx will act on it, without its

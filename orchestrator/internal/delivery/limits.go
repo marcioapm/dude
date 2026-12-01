@@ -117,7 +117,7 @@ func GitHubSettingsSetTx(ctx context.Context, tx pgx.Tx) (forge.Settings, map[st
 
 // rerunClaims are the task's ($1) rerun claims (event $2, action $3), as e:
 // a claim GitHub refused outright (released) does not count. infra says
-// the claim is a head's infrastructure rerun (InfraRerunTx), at, when.
+// the claim is a head's infrastructure rerun (rerunsAtHeadTx), at, when.
 const rerunClaims = `SELECT e.payload->>'repo' AS repo, (e.payload->>'number')::int AS number, e.payload->>'head' AS head,
 	e.payload->'infrastructure' IS NOT NULL AS infra, e.occurred_at AS at
 	FROM events e WHERE e.task_id = $1 AND e.event_type = $2 AND e.payload->>'action' = $3 AND e.payload->>'released' IS NULL
@@ -249,7 +249,7 @@ type LimitsPR struct {
 	Reruns, RerunsAllowed int
 	// They may not be run again at Head within RerunsAllowed.
 	RerunClaimed bool
-	// Its infrastructure rerun, beyond RerunsAllowed (InfraRerunTx).
+	// Its infrastructure rerun, beyond RerunsAllowed (rerunsAtHeadTx).
 	Infra HeadRerun
 }
 
