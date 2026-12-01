@@ -376,6 +376,68 @@ func TestARefusedInfrastructureRerunIsNotSpent(t *testing.T) {
 	}
 }
 
+// State can change after evidence verification but before the Chat lock.
+func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
+	for _, race := range []string{"infrastructure used", "quoted check passed", "new ordinary claim", "ordinary allowance spent"} {
+		t.Run(race, func(t *testing.T) {
+			w, task := rerunWorld(t)
+			failed := fakegithub.DefaultCheckRunID
+			logs, claims := 0, 1
+			want := "read the log"
+			if race != "ordinary allowance spent" {
+				failed = infraAt(t, w, task, time.Hour)
+				logs, claims = 1, 2
+			}
+			spec := w.conductorSpecOf(task)
+			tools := httptest.NewServer((&agenttools.Server{DB: w.app, Log: w.log, Forges: forge.Resolver{DB: w.app}, SyncPullRequest: w.prs.Sync,
+				BeforeCall: func(tool string) {
+					if tool != "rerun_failed_checks" {
+						return
+					}
+					if race == "quoted check passed" {
+						want, claims = "is not a failed check", 1
+						mustExec(t, w.owner, `UPDATE pull_requests SET checks_json = $2::jsonb WHERE task_id = $1`, task,
+							fmt.Sprintf(`[{"name":"quoted","runId":%d,"status":"completed","conclusion":"success"},{"name":"other","runId":%d,"status":"completed","conclusion":"failure"}]`, failed, failed+1))
+						return
+					}
+					infra := "null"
+					if race == "infrastructure used" {
+						want = "its infrastructure rerun included"
+						infra = fmt.Sprintf(`{"checkId":%d,"line":%q}`, failed, mavenLine)
+					} else if race == "new ordinary claim" {
+						want = "45 minutes after"
+					}
+					mustExec(t, w.owner, `INSERT INTO events (id, organization_id, project_id, task_id, run_id, event_type, actor_type, actor_id, source, payload)
+						SELECT 'evt_concurrent_claim', organization_id, project_id, task_id, run_id, 'pull_request.action', actor_type, actor_id, source,
+						jsonb_build_object('action', 'rerun_failed_checks', 'repo', 'target', 'number', 1, 'head',
+						(SELECT head_sha FROM pull_requests WHERE task_id = $1 LIMIT 1), 'claimed', true) ||
+						CASE WHEN $2::jsonb = 'null'::jsonb THEN '{}'::jsonb ELSE jsonb_build_object('infrastructure', $2::jsonb) END
+						FROM events WHERE task_id = $1 ORDER BY cursor DESC LIMIT 1`, task, infra)
+				}}).Handler())
+			t.Cleanup(tools.Close)
+			before := len(w.gh.Requests())
+			status, body := w.callTool(tools.URL, spec, "rerun_failed_checks", infraArgs(failed, mavenLine))
+			if status != 422 || !strings.Contains(body, want) {
+				t.Errorf("race refusal: %d %s, want %q", status, body, want)
+			}
+			if reruns, gotLogs := w.asked(before); reruns != 0 || gotLogs != logs {
+				t.Errorf("race sent %d reruns, %d log requests; want 0, %d", reruns, gotLogs, logs)
+			}
+			if got := w.infraClaims(task); len(got) != claims {
+				t.Errorf("race left claims %q, want %d concurrent/prior claims only", got, claims)
+			}
+			head := obj(field(w.limitsOf(task), "failedCheckReruns", "perHead", 0))
+			ordinary := claims
+			if race == "infrastructure used" {
+				ordinary--
+			}
+			if num(head["reruns"]) != ordinary || num(head["allowed"]) != 1 || obj(head["infrastructureRerun"])["used"] != (race == "infrastructure used") {
+				t.Errorf("race limits: %v", head)
+			}
+		})
+	}
+}
+
 // No GitHub request is made while the call's transaction (and the Chat
 // lock it takes) is open: the log is read before it (BeforeCall runs after
 // that read and before the transaction; AfterTransaction once it ends). A
