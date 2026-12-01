@@ -376,6 +376,39 @@ func TestARefusedInfrastructureRerunIsNotSpent(t *testing.T) {
 	}
 }
 
+func TestRefusedInfrastructureLogReadsSpendTheRunsRemainingReruns(t *testing.T) {
+	w, task := rerunWorld(t)
+	failed := infraAt(t, w, task, time.Hour)
+	before := len(w.gh.Requests())
+	// infraAt already spent one call on the ordinary rerun. Age tool events,
+	// as the GitHub-read fixtures do, to avoid the independent minute bound.
+	for spent := 2; spent <= 10; spent++ {
+		mustExec(t, w.owner, `UPDATE events SET occurred_at = now() - interval '2 minutes' WHERE task_id = $1
+			AND event_type IN ('agent.tool.dude', 'agent.tool.attempted')`, task)
+		w.refused(task, "rerun_failed_checks", infraArgs(failed, "absent infrastructure evidence"), "is not in check")
+		if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'agent.tool.attempted'
+			AND payload->>'tool' = 'rerun_failed_checks'`, task); n != spent {
+			t.Errorf("after %d spent calls, %d persisted attempts", spent, n)
+		}
+		run := obj(field(w.limitsOf(task), "failedCheckReruns", "thisRun"))
+		if num(run["used"]) != spent || num(run["remaining"]) != 10-spent || num(run["limit"]) != 10 {
+			t.Errorf("after %d spent calls, limits %v", spent, run)
+		}
+	}
+	for range 2 {
+		w.refused(task, "rerun_failed_checks", infraArgs(failed, "absent infrastructure evidence"), "limited to 10 calls")
+	}
+	if reruns, logs := w.asked(before); reruns != 0 || logs != 9 {
+		t.Errorf("exhaustion sent %d reruns, %d log requests; want 0, 9", reruns, logs)
+	}
+	if got := w.infraClaims(task); !slices.Equal(got, []string{"|"}) {
+		t.Errorf("refused evidence claims: %q", got)
+	}
+	if h := infraHead(t, w, task); h["used"] != false {
+		t.Errorf("refused evidence spent infrastructure: %v", h)
+	}
+}
+
 // State can change after evidence verification but before the Chat lock.
 func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
 	for _, race := range []string{"infrastructure used", "quoted check passed", "new ordinary claim", "ordinary allowance spent"} {
