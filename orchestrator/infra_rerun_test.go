@@ -204,6 +204,37 @@ func TestAnInfrastructureRerunWaitsFortyFiveMinutes(t *testing.T) {
 	}
 }
 
+func TestInfrastructureEvidenceLengthCountsTrimmedUnicodeCharacters(t *testing.T) {
+	for _, n := range []int{11, 12, 200, 201} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			w, task := rerunWorld(t)
+			failed := infraAt(t, w, task, time.Hour)
+			line := strings.Repeat("界", n)
+			downloads := httptest.NewServer(w.gh.LogDownloads())
+			t.Cleanup(downloads.Close)
+			w.gh.SetJobLog(failed, line+"\n", downloads.URL)
+			before := len(w.gh.Requests())
+			if n == 11 || n == 201 {
+				w.refused(task, "rerun_failed_checks", infraArgs(failed, " \t"+line+"\n "), "12 to 200 characters")
+				if reruns, logs := w.asked(before); reruns != 0 || logs != 0 {
+					t.Errorf("invalid length sent %d reruns, %d log requests", reruns, logs)
+				}
+				if got := w.infraClaims(task); !slices.Equal(got, []string{"|"}) {
+					t.Errorf("invalid length claims: %q", got)
+				}
+				return
+			}
+			w.must(task, "rerun_failed_checks", infraArgs(failed, " \t"+line+"\n "))
+			if reruns, logs := w.asked(before); reruns != 1 || logs != 1 {
+				t.Errorf("boundary sent %d reruns, %d log requests", reruns, logs)
+			}
+			if got := w.infraClaims(task); !slices.Equal(got, []string{"|", fmt.Sprintf("%d|%s", failed, line)}) {
+				t.Errorf("trimmed boundary claims: %q", got)
+			}
+		})
+	}
+}
+
 // The evidence must be the failed job's own log line, as the log has it.
 func TestInfrastructureEvidenceIsCheckedInTheFailedJobsLog(t *testing.T) {
 	w, task := rerunWorld(t)
