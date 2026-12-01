@@ -445,6 +445,33 @@ func TestInfrastructureRerunRechecksStateUnderTheLock(t *testing.T) {
 func TestTheLogIsReadBeforeTheTransaction(t *testing.T) {
 	w, task := rerunWorld(t)
 	failed := infraAt(t, w, task, time.Hour)
+	spec := w.conductorSpecOf(task)
+	// Stop fixture output followers before inspecting all database sessions;
+	// their unrelated ledger writes are not part of this tool call.
+	w.syncer.Stop()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if w.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture transactions did not drain")
+		}
+		time.Sleep(untilPoll)
+	}
+	var inspected atomic.Int32
+	downloads := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		// The owner connection is this fixture database's inspection session.
+		// Ignore it, but include idle-in-transaction and preparation sessions.
+		if n := w.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`); n != 0 {
+			t.Errorf("log download with %d other transactions open in this fixture database: %v", n, w.ids(`SELECT state || ': ' || query FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`))
+		}
+		inspected.Add(1)
+		w.gh.LogDownloads().ServeHTTP(rw, r)
+	}))
+	t.Cleanup(downloads.Close)
+	w.gh.SetJobLog(failed, mavenLog, downloads.URL)
 	var inTx, moved atomic.Bool
 	var during atomic.Int32
 	var at atomic.Int64
@@ -465,7 +492,6 @@ func TestTheLogIsReadBeforeTheTransaction(t *testing.T) {
 			}
 		}}).Handler())
 	t.Cleanup(tools.Close)
-	spec := w.conductorSpecOf(task)
 	call := func(args string) (int, string) { return w.callTool(tools.URL, spec, "rerun_failed_checks", args) }
 
 	moved.Store(true)
@@ -484,5 +510,8 @@ func TestTheLogIsReadBeforeTheTransaction(t *testing.T) {
 	}
 	if n := during.Load(); n != 0 {
 		t.Errorf("%d GitHub requests while the call's transaction was open", n)
+	}
+	if n := inspected.Load(); n != 2 {
+		t.Errorf("inspected %d log downloads, want both preparation reads", n)
 	}
 }
