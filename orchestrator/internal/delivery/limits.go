@@ -116,18 +116,59 @@ func GitHubSettingsSetTx(ctx context.Context, tx pgx.Tx) (forge.Settings, map[st
 }
 
 // rerunClaims are the task's ($1) rerun claims (event $2, action $3), as e:
-// a claim GitHub refused outright (released) does not count.
-const rerunClaims = `SELECT e.payload->>'repo' AS repo, (e.payload->>'number')::int AS number, e.payload->>'head' AS head
+// a claim GitHub refused outright (released) does not count. infra says
+// the claim is a head's infrastructure rerun (InfraRerunTx), at, when.
+const rerunClaims = `SELECT e.payload->>'repo' AS repo, (e.payload->>'number')::int AS number, e.payload->>'head' AS head,
+	e.payload->'infrastructure' IS NOT NULL AS infra, e.occurred_at AS at
 	FROM events e WHERE e.task_id = $1 AND e.event_type = $2 AND e.payload->>'action' = $3 AND e.payload->>'released' IS NULL
 	AND NOT EXISTS (SELECT 1 FROM events r WHERE r.task_id = e.task_id AND r.event_type = e.event_type AND r.payload->>'released' = e.id)`
 
 // RerunsAtHeadTx counts the times the failed checks of repo's pull request
-// number at head were run again for the task, by any of its Runs.
+// number at head were run again for the task, by any of its Runs, within
+// RerunsAllowed: its infrastructure rerun is not one of them.
 func RerunsAtHeadTx(ctx context.Context, tx pgx.Tx, taskID, repo string, number int, head string) (int, error) {
-	var n int
-	err := tx.QueryRow(ctx, `SELECT count(*) FROM (`+rerunClaims+`) c WHERE c.repo = $4 AND c.number = $5 AND c.head = $6`,
-		taskID, EvPullRequestAction, ActionRerunChecks, repo, number, head).Scan(&n)
+	n, _, err := rerunsAtHeadTx(ctx, tx, taskID, repo, number, head)
 	return n, err
+}
+
+// rerunsAtHeadTx is RerunsAtHeadTx, and the head's claims of either kind:
+// whether its infrastructure rerun is used, and when the newest was.
+func rerunsAtHeadTx(ctx context.Context, tx pgx.Tx, taskID, repo string, number int, head string) (int, HeadRerun, error) {
+	var n int
+	var h HeadRerun
+	err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE NOT c.infra), COALESCE(bool_or(c.infra), false), max(c.at)
+		FROM (`+rerunClaims+`) c WHERE c.repo = $4 AND c.number = $5 AND c.head = $6`,
+		taskID, EvPullRequestAction, ActionRerunChecks, repo, number, head).Scan(&n, &h.InfraUsed, &h.Last)
+	return n, h, err
+}
+
+// InfraRerunWait is how long after a head's newest rerun its
+// infrastructure rerun may be asked: an outage is given time to end.
+const InfraRerunWait = 45 * time.Minute
+
+// HeadRerun is a head's infrastructure rerun as its claims read it: used,
+// and the newest claim of either kind (nil for none).
+type HeadRerun struct {
+	InfraUsed bool
+	Last      *time.Time
+}
+
+// InfraFrom is when the head's infrastructure rerun may be asked: its
+// newest claim and InfraRerunWait; zero for any time.
+func (h HeadRerun) InfraFrom() time.Time {
+	if h.Last == nil {
+		return time.Time{}
+	}
+	return h.Last.UTC().Add(InfraRerunWait)
+}
+
+// infraFromWords is InfraFrom as a refusal says it: HH:MM, the minute
+// after when it falls within one, so the time said has passed it.
+func infraFromWords(from time.Time) string {
+	if t := from.Truncate(time.Minute); t.Before(from) {
+		from = t.Add(time.Minute)
+	}
+	return from.Format("15:04")
 }
 
 // RerunsAllowed is how often a head's failed checks may be run again: once,
@@ -139,19 +180,25 @@ func RerunsAllowed(grants []LimitGrant, repo string, number int, head string) in
 // RerunClaimedTx says the failed checks of repo's pull request number at
 // head were already run again as often as they may be (RerunsAllowed).
 func RerunClaimedTx(ctx context.Context, tx pgx.Tx, taskID, repo string, number int, head string) (bool, error) {
-	n, err := RerunsAtHeadTx(ctx, tx, taskID, repo, number, head)
-	if err != nil {
-		return false, err
+	n, allowed, _, err := headRerunsTx(ctx, tx, taskID, repo, number, head)
+	return n >= allowed, err
+}
+
+// headRerunsTx are a head's reruns within RerunsAllowed, how many those
+// are, and its infrastructure rerun.
+func headRerunsTx(ctx context.Context, tx pgx.Tx, taskID, repo string, number int, head string) (n, allowed int, h HeadRerun, err error) {
+	if n, h, err = rerunsAtHeadTx(ctx, tx, taskID, repo, number, head); err != nil {
+		return 0, 0, h, err
 	}
 	d, err := ReadDelivery(ctx, tx, taskID)
 	if err != nil {
-		return false, err
+		return 0, 0, h, err
 	}
 	var grants []LimitGrant
 	if d != nil {
 		grants = d.State.LimitGrants
 	}
-	return n >= RerunsAllowed(grants, repo, number, head), nil
+	return n, RerunsAllowed(grants, repo, number, head), h, nil
 }
 
 // What a task's delivery is, for its limits.
@@ -200,8 +247,10 @@ type LimitsPR struct {
 	Head   string
 	// Its failed checks were run again at Head this often, of Allowed.
 	Reruns, RerunsAllowed int
-	// They may not be run again at Head.
+	// They may not be run again at Head within RerunsAllowed.
 	RerunClaimed bool
+	// Its infrastructure rerun, beyond RerunsAllowed (InfraRerunTx).
+	Infra HeadRerun
 }
 
 func (l TaskLimits) state() *State {
@@ -264,8 +313,9 @@ func TaskLimitsTx(ctx context.Context, tx pgx.Tx, taskID string) (TaskLimits, er
 	}
 	l.Now, l.FixRoundsSetIn = now, l.NowSetIn["maxPrFixIterations"]
 	// Each open pull request with its rerun claims at its head, in one query.
-	rows, err := tx.Query(ctx, `WITH claims AS (SELECT repo, number, head, count(*) AS n FROM (`+rerunClaims+`) c GROUP BY repo, number, head)
-		SELECT r.name, pr.number, COALESCE(pr.head_sha, ''), COALESCE(c.n, 0)
+	rows, err := tx.Query(ctx, `WITH claims AS (SELECT repo, number, head, count(*) FILTER (WHERE NOT infra) AS n,
+			bool_or(infra) AS infra, max(at) AS at FROM (`+rerunClaims+`) c GROUP BY repo, number, head)
+		SELECT r.name, pr.number, COALESCE(pr.head_sha, ''), COALESCE(c.n, 0), COALESCE(c.infra, false), c.at
 		FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id
 		LEFT JOIN claims c ON c.repo = r.name AND c.number = pr.number AND c.head = COALESCE(pr.head_sha, '')
 		WHERE pr.task_id = $1 AND pr.state IN ('open', 'draft') ORDER BY pr.created_at, pr.id`,
@@ -275,7 +325,7 @@ func TaskLimitsTx(ctx context.Context, tx pgx.Tx, taskID string) (TaskLimits, er
 	}
 	prs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (LimitsPR, error) {
 		var p LimitsPR
-		if err := r.Scan(&p.Repo, &p.Number, &p.Head, &p.Reruns); err != nil {
+		if err := r.Scan(&p.Repo, &p.Number, &p.Head, &p.Reruns, &p.Infra.InfraUsed, &p.Infra.Last); err != nil {
 			return p, err
 		}
 		p.RerunsAllowed = RerunsAllowed(l.Grants, p.Repo, p.Number, p.Head)

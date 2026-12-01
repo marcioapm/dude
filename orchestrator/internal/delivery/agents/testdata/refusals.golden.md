@@ -1072,7 +1072,7 @@ no failed check on %s#%d's head that GitHub can run again
 
 ## refusals/delivery/pr-actions/failed-checks-on-were-run-again
 
-the failed checks on %s#%d were run again on this head already: a fix answers them now
+the failed checks on %s#%d were run again on this head already: a fix answers them now. If the cause is outside the change, this head has one infrastructure rerun left: give the log line that shows it as evidence (infrastructure), or ask a person for one more (request_limit)
 
 ## refusals/delivery/pr-actions/no-pull-request-action
 
@@ -1941,4 +1941,40 @@ status %q is not a code (200) or a class (2xx, 5xx)
 ## refusals/delivery/dispatch/free-spent
 
 %s runs on %s, but %s: it is not CI this change already runs, and this task's %d runs without asking are spent, so the person decides this one. Ask them (ask_person) with the choices %q and %q; once they have picked %q, call run_workflow again with questionId
+
+## refusals/delivery/pr-actions/infra-check-not-failed
+
+check %d is not a failed check of %s#%d's head: name the failed job whose log you quote, by the check id you read it with. Nothing was re-run
+
+## refusals/delivery/pr-actions/infra-head-moved
+
+the head of %s#%d moved since dude read the log: nothing was re-run. Read the log at the new head again
+
+## refusals/delivery/pr-actions/infra-line-length
+
+the evidence's line is %d to %d characters once trimmed, not %d: quote one line of the failed job's log as the log has it. Nothing was re-run
+
+## refusals/delivery/pr-actions/infra-line-not-in-log
+
+the line is not in check %d's log (%d lines read; matched literally, case-sensitive): nothing was re-run. Quote a line exactly as the log has it, or ask a person for one more rerun (request_limit)
+
+## refusals/delivery/pr-actions/infra-log-capped
+
+dude read the first %d lines of check %d's log, as far as it reads, and the line was not in them: nothing was re-run. Quote a line from earlier in the log, or ask a person for one more rerun (request_limit)
+
+## refusals/delivery/pr-actions/infra-log-unread
+
+dude could not read the log of check %d (%s): the line was not found and nothing was re-run. Ask again later, or ask a person for one more rerun (request_limit), quoting the log's lines
+
+## refusals/delivery/pr-actions/infra-read-again
+
+the failed checks on %s#%d were run again while dude read the log: nothing was re-run. Read the head's reruns again (limits), then ask again
+
+## refusals/delivery/pr-actions/infra-rerun-too-soon
+
+the failed checks on %s#%d may be run again for infrastructure from %s UTC, %d minutes after this head's last rerun: nothing was re-run. Wait until then (wait_for with after wakes you), read the log again, and ask again
+
+## refusals/delivery/pr-actions/infra-rerun-used
+
+the failed checks on %s#%d were run again on this head already, its infrastructure rerun included: a fix answers them now, or a person allows one more (request_limit), told the log's lines
 

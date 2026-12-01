@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -45,6 +46,11 @@ type PRAction struct {
 	Thread string
 	// pull_request_note: the conductor's section of the description.
 	Text string
+	// rerun_failed_checks: evidence was given (InfraAsked), and what
+	// VerifyInfraEvidence verified of it before the call's transaction;
+	// nil when a rerun within RerunsAllowed was left then.
+	InfraAsked bool
+	Infra      *VerifiedInfra
 }
 
 // PRActionCheck is an action checked and not yet done.
@@ -59,8 +65,10 @@ type PRActionCheck struct {
 	thread       string
 	note         string
 	checks       []forge.Check
-	// rerun_failed_checks: the event claiming the head.
+	// rerun_failed_checks: the event claiming the head, and the evidence
+	// of its infrastructure rerun when it is that.
 	claim string
+	infra *VerifiedInfra
 	// A fixer's resolution, held (EvAnswerHeld, its event id): nothing is
 	// done on GitHub (CheckPRActionTx).
 	heldID string
@@ -212,21 +220,41 @@ func CheckPRActionTx(ctx context.Context, tx pgx.Tx, ref RunRef, gh *forge.GitHu
 		if failed == 0 {
 			return c, refusef(rNoFailedCheckOnHeadThat, repo, number)
 		}
-		// Once per head, whoever asked: CI that fails again on the same
-		// commit is a fix's to answer, not another run's. A claim GitHub
-		// refused outright is released (DoPRAction) and counts no more.
-		again, err := RerunClaimedTx(ctx, tx, ref.TaskID, repo, number, c.head)
+		// Once per head, whoever asked, plus what people granted: CI that
+		// fails again on the same commit is a fix's to answer, but for one
+		// infrastructure rerun, its evidence verified before this
+		// transaction (VerifyInfraEvidence): no log is read here. A claim
+		// GitHub refused outright is released (DoPRAction) and counts no more.
+		n, allowed, h, err := headRerunsTx(ctx, tx, ref.TaskID, repo, number, c.head)
 		if err != nil {
 			return c, err
 		}
-		if again {
-			return c, refusef(rFailedChecksOnWereRunAgain, repo, number)
+		v := in.Infra
+		if v != nil && (v.repo != repo || v.number != number || v.head != c.head) {
+			return c, refusef(rInfraHeadMoved, repo, number)
+		}
+		payload := map[string]any{"action": ActionRerunChecks, "repo": repo, "number": number, "head": c.head, "claimed": true}
+		if n >= allowed {
+			switch {
+			case v == nil && in.InfraAsked:
+				// A rerun within RerunsAllowed was left when the log would
+				// have been read, and is spent now.
+				return c, refusef(rInfraReadAgain, repo, number)
+			case v == nil && h.InfraUsed:
+				return c, refusef(rInfraRerunUsed, repo, number)
+			case v == nil:
+				return c, refusef(rFailedChecksOnWereRunAgain, repo, number)
+			}
+			if err := infraRerunAllowed(repo, number, h, c.checks, v.checkID, time.Now()); err != nil {
+				return c, err
+			}
+			c.infra = v
+			payload["infrastructure"] = map[string]any{"checkId": v.checkID, "line": v.line}
 		}
 		// The claim commits before GitHub is called; Chat's lock serializes this check.
 		claim, err := ledger.Append(ctx, tx, ledger.Event{Type: EvPullRequestAction, OrganizationID: ref.Org, ProjectID: ref.ProjectID,
 			TaskID: ref.TaskID, RunID: ref.RunID, ActorType: ledger.ActorAgent, ActorID: ref.RunID,
-			Source: ledger.SourceOrchestrator, CorrelationID: ref.TaskID, Payload: map[string]any{"action": ActionRerunChecks,
-				"repo": repo, "number": number, "head": c.head, "claimed": true}})
+			Source: ledger.SourceOrchestrator, CorrelationID: ref.TaskID, Payload: payload})
 		if err != nil {
 			return c, err
 		}
@@ -435,6 +463,9 @@ func RecordPRActionTx(ctx context.Context, tx pgx.Tx, c PRActionCheck, done PRAc
 		payload["rerun"] = done.Rerun
 		if done.Running > 0 {
 			payload["alreadyRunning"] = done.Running
+		}
+		if c.infra != nil {
+			payload["infrastructure"] = map[string]any{"checkId": c.infra.checkID, "line": c.infra.line}
 		}
 		// The claim written before GitHub was called is this head's record.
 		return payload, nil
