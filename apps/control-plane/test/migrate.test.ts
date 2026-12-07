@@ -2516,6 +2516,37 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
       const [m] = await sql`SELECT parked_seconds AS parked, active_seconds AS active FROM run_metrics('run_live')`;
       return m as { parked: number; active: number };
     };
+    /**
+     * run_metrics' body as the function runs it: planned generically for its
+     * parameter, under the function's own SET clauses, with work_mem small
+     * enough that a sort of the Run's events would show in temp blocks. The
+     * plan's nodes, flattened. A guard on the plan's structure, not its exact
+     * tree: no node types beyond Sort are named, no timing is asserted.
+     */
+    const runMetricsPlan = async (run: string) => {
+      const plan = await sql.begin(async (tx) => {
+        const [fn] = await tx`SELECT prosrc, proconfig FROM pg_proc WHERE proname = 'run_metrics'`;
+        for (const setting of (fn.proconfig ?? []) as string[]) {
+          const [name, value] = setting.split("=");
+          await tx.unsafe(`SET LOCAL ${name} = ${value}`);
+        }
+        await tx`SET LOCAL work_mem = '64kB'`;
+        await tx`SET LOCAL plan_cache_mode = force_generic_plan`;
+        await tx.unsafe(`PREPARE run_metrics_278(text) AS ${(fn.prosrc as string).replace(/\bp_run\b/g, "$1")}`);
+        const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE run_metrics_278('${run}')`);
+        await tx`DEALLOCATE run_metrics_278`;
+        return row["QUERY PLAN"][0].Plan;
+      });
+      const nodes: Record<string, any>[] = [];
+      const walk = (n: Record<string, any>) => { nodes.push(n); for (const child of n.Plans ?? []) walk(child); };
+      walk(plan);
+      return nodes;
+    };
+    // The guard below catches 233's correlated reading: its unpark lookup
+    // reads events once per park.
+    const correlated = (await runMetricsPlan("run_pairs")).filter((n) => n["Relation Name"] === "events");
+    expect(correlated.some((n) => n["Actual Loops"] > 1)).toBe(true);
+
     const want = {
       run_none: [0, 6000],
       run_open: [600, 5400],
@@ -2541,8 +2572,13 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
     // The live Run's half hour moves with the clock; the rest is exact.
     expect(Math.abs(taskAfter!.active_seconds - taskBefore!.active_seconds)).toBeLessThan(30);
 
-    // One Run parked and unparked 10,000 times (4 s parked of every 10):
-    // the correlated min() read O(n²) index entries; the pass reads each once.
+    // One Run parked and unparked 10,000 times (4 s parked of every 10). Not
+    // production's scale (a Run with 222k pairs), and no timing is asserted:
+    // the exact figures, and a plan that is a single pass. 233's correlated
+    // min() read the events once per park; 278 reads them once, in cursor
+    // order from events_run_parking_idx, with nothing sorted or spilled. The
+    // planner could still choose a sort (enable_sort off only prices it out),
+    // so the shape is checked here, where a change to it would show.
     await sql`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, created_at, started_at, ended_at, status)
       VALUES ('run_big', 'org_278', 'prj_278', 'wi_278_big', 1, ${T0}, ${T0}, ${T0}::timestamptz + interval '100000 seconds', 'completed')`;
     await sql`INSERT INTO events (id, organization_id, event_type, run_id, task_id, actor_type, actor_id, source, occurred_at)
@@ -2550,23 +2586,24 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
              'system', 'orchestrator', 'orchestrator', ${T0}::timestamptz + make_interval(secs => i * 10 + k * 4)
       FROM generate_series(0, 9999) i, generate_series(0, 1) k ORDER BY i, k`;
     await sql`ANALYZE events`;
-    let started = performance.now();
     const [big] = await sql`SELECT parked_seconds, active_seconds FROM run_metrics('run_big')`;
-    const runMs = performance.now() - started;
     expect(big).toEqual({ parked_seconds: 40000, active_seconds: 60000 });
-    started = performance.now();
     const [bigTask] = await sql`SELECT active_seconds, runs FROM task_metrics('wi_278_big')`;
-    const taskMs = performance.now() - started;
     expect(bigTask).toEqual({ active_seconds: 60000, runs: "1" });
-    console.log(`278: run_metrics over 10,000 park/unpark pairs in ${runMs.toFixed(0)} ms, task_metrics in ${taskMs.toFixed(0)} ms`);
-    expect(runMs).toBeLessThan(5000);
-    expect(taskMs).toBeLessThan(5000);
+    const plan = await runMetricsPlan("run_big");
+    const ledger = plan.filter((n) => n["Relation Name"] === "events");
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]!["Index Name"]).toBe("events_run_parking_idx");
+    expect(ledger[0]!["Actual Loops"]).toBe(1);
+    expect(ledger[0]!["Actual Rows"]).toBe(20000);
+    expect(plan.filter((n) => n["Node Type"] === "Sort")).toEqual([]);
+    expect(plan.reduce((sum, n) => sum + (n["Temp Written Blocks"] ?? 0), 0)).toBe(0);
 
     expect([...await sql`SELECT p.proname, p.proconfig, p.prorows FROM pg_proc p
       WHERE p.proname IN ('run_metrics', 'task_metrics', 'attempt_metrics', 'epic_metrics') ORDER BY p.proname`]).toEqual([
       { proname: "attempt_metrics", proconfig: ["jit=off"], prorows: 1 },
       { proname: "epic_metrics", proconfig: ["jit=off"], prorows: 1 },
-      { proname: "run_metrics", proconfig: ["jit=off"], prorows: 1 },
+      { proname: "run_metrics", proconfig: ["jit=off", "enable_sort=off"], prorows: 1 },
       { proname: "task_metrics", proconfig: ["jit=off"], prorows: 1 },
     ]);
     expect((await migrate(url, { log: () => {} })).applied).toEqual([]);

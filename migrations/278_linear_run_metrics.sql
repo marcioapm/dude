@@ -20,6 +20,19 @@
 --     as before.
 -- Same signature and result columns as 233's.
 --
+-- The pass is linear only if the events arrive in cursor order, and the
+-- planner is free not to ask for that: priced from its estimate of a Run's
+-- parks, it may read events_run_parking_idx as a bitmap and sort what it
+-- found, which for a Run of 500k parks is an external sort spilled to disk.
+-- run_metrics is therefore planned with enable_sort off. That forbids
+-- nothing (a plan with no other way would still sort); it prices a sort so
+-- high that the backward index scan, which yields cursor DESC as it reads,
+-- is chosen whenever it is possible, and it is whenever the partial index
+-- exists. Nothing else in the function sorts. A SET clause, as jit's
+-- below; no new index or setting elsewhere. It is still the planner's
+-- choice, not a guarantee: migrate.test.ts checks the shape on a 10k-pair
+-- Run (the events read through the partial index, no Sort, no temp blocks).
+--
 -- The metrics functions also run without JIT. Their plans, inlined into the
 -- callers' queries and priced from an organisation's events, pass
 -- jit_above_cost: on prod a 253-Run task_metrics took 46 s, 44 s of it
@@ -36,6 +49,7 @@ RETURNS TABLE (active_seconds double precision, parked_seconds double precision,
                machine_usd double precision)
 LANGUAGE sql STABLE ROWS 1
 SET jit = off
+SET enable_sort = off
 AS $$
   WITH r AS (SELECT * FROM runs WHERE id = p_run),
   marks AS (
