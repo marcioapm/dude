@@ -356,7 +356,12 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		idle_nudged_at = CASE WHEN $11 THEN NULL ELSE idle_nudged_at END,
 		stuck_fingerprint = CASE WHEN $11 AND stuck_fingerprint LIKE 'silent:%' THEN NULL ELSE stuck_fingerprint END,
 		lux_cursor = COALESCE(NULLIF($12, ''), lux_cursor), lux_after_event = GREATEST(lux_after_event, $13),
-		harness_state = $14::jsonb,
+		-- The translator's own state, with the talker's stops in a row as
+		-- the row has them now (delivery.StoppedInARow): the syncer's
+		-- parkStopped writes that key, which a follower that loaded the
+		-- row before the park must not write back.
+		harness_state = $14::jsonb || CASE WHEN harness_state ? 'stoppedInARow'
+			THEN jsonb_build_object('stoppedInARow', harness_state->'stoppedInARow') ELSE '{}' END,
 		children = (CASE WHEN $17 THEN '{}'::jsonb ELSE children - $16::text[] END)
 			|| COALESCE((SELECT jsonb_object_agg(key, value || jsonb_build_object('lastEventAt', now()))
 				FROM jsonb_each($15::jsonb)), '{}')
@@ -454,11 +459,7 @@ func (t *translator) luxEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.F
 					`+backFromAway("(value->>'lastEventAt')::timestamptz")+`)) FROM jsonb_each(children)), '{}') ELSE children END,
 			left_running_at = CASE WHEN $2 = 'running' THEN NULL
 				WHEN lux_state = 'running' THEN now() ELSE left_running_at END,
-			status = CASE WHEN $2 = 'running' AND status IN ('scheduled', 'starting') THEN 'running'::run_status ELSE status END,
-			-- A talker running again ends its stops in a row (parkStopped,
-			-- delivery.StoppedResumes): the resume worked.
-			retry_failures = CASE WHEN $2 = 'running' AND `+talkerRow+` THEN 0 ELSE retry_failures END,
-			retry_due_at = CASE WHEN $2 = 'running' AND `+talkerRow+` THEN NULL ELSE retry_due_at END
+			status = CASE WHEN $2 = 'running' AND status IN ('scheduled', 'starting') THEN 'running'::run_status ELSE status END
 			WHERE id = $1`, t.run.ID, state); err != nil {
 			return err
 		}
@@ -1112,8 +1113,14 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		clear(t.waitsOn)
 		t.facts = childFacts{clear: true}
 		t.resumeBusy(ctx, tx, s, epoch)
+		// The agent took a turn: a talker's stops in a row
+		// (delivery.StoppedInARow, parkStopped) are over — its resume
+		// worked, as lux reporting it running alone does not show (a
+		// resume can run and be lost again before its agent reads
+		// anything). Cleared here, in the batch's transaction; save keeps
+		// the key as this leaves it.
 		_, err := tx.Exec(ctx, `UPDATE runs SET agent_busy_at = COALESCE(agent_busy_at, now()), turn_done_at = NULL,
-			waiting_since = NULL, agent_active_at = now() WHERE id = $1`, t.run.ID)
+			waiting_since = NULL, agent_active_at = now(), harness_state = harness_state - 'stoppedInARow' WHERE id = $1`, t.run.ID)
 		return err
 	case "idle":
 		// Between the halves of a Claude turn's end: held for the second.

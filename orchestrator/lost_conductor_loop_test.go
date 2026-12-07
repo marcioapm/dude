@@ -1,32 +1,46 @@
 package orchestrator_test
 
 import (
+	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
+	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
 
-// dude#537: a conductor whose lux Run is lost, with a message lux took and
+// dude#537: a talker whose lux Run is lost, with a message lux took and
 // its agent never read (so the park un-sends it and the Run is due to
 // resume at once), and whose every resume is lost again before it places
 // (lux: "host unreachable; output not uploaded yet"). Returns the talker,
 // its Run, and the label that loses its starts.
-func lostEveryResume(t *testing.T) (*talking, string, string) {
-	tk, run := talkers(t)["conductor"](t)
+func lostEveryResume(t *testing.T, kind string) (*talking, string, string) {
+	tk, run := talkers(t)[kind](t)
 	tk.lux.InputGate = make(chan struct{})
-	if status, reached := tk.write("did the build pass?"); status != 200 || reached != run {
-		t.Fatalf("the message: %d reached %q, want %s", status, reached, run)
-	}
-	tk.until("the message sent to lux", func() bool {
-		return tk.count(`SELECT count(*) FROM directives WHERE run_id = $1 AND sent_at IS NOT NULL AND delivered_at IS NULL`, run) == 1
-	})
+	tk.messageUnread(run, "did the build pass?")
 	label := "dude.run=" + run
 	tk.lux.LoseStarts(label, 1_000_000)
 	tk.stopOnItsOwn(run, "lost")
 	tk.releaseInput()
 	return tk, run, label
+}
+
+// messageUnread writes text to the talker's Run and waits for lux to have
+// it; the fake's InputGate, set by the caller, keeps the agent from
+// reading it.
+func (tk *talking) messageUnread(run, text string) {
+	tk.t.Helper()
+	if status, reached := tk.write(text); status != 200 || reached != run {
+		tk.t.Fatalf("the message: %d reached %q, want %s", status, reached, run)
+	}
+	tk.until("the message sent to lux", func() bool {
+		return tk.count(`SELECT count(*) FROM directives WHERE run_id = $1 AND sent_at IS NOT NULL AND delivered_at IS NULL`, run) == 1
+	})
 }
 
 // pumpFor pumps the world for d.
@@ -42,74 +56,202 @@ func (tk *talking) parkCycles(run string) (parked, unparked int) {
 		tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.unparked'`, run)
 }
 
-// A lost conductor whose every resume is lost again is not resumed in a
-// tight loop: its resumes back off, waiting longer each time, and after
-// delivery.StoppedResumes of them it is ended once as any conductor lux cannot
-// resume is (endConductor), its unread message handed to the next.
-func TestALostConductorWhoseResumesAreLostIsNotResumedInALoop(t *testing.T) {
-	tk, run, _ := lostEveryResume(t)
-	tk.pumpFor(4 * time.Second)
-	parked, unparked := tk.parkCycles(run)
-	t.Logf("in 4 s: %d run.parked, %d run.unparked", parked, unparked)
-	if unparked > 1 {
-		t.Fatalf("%d park/unpark cycles in 4 s: the lost conductor is resumed in a loop\n%s", unparked, tk.describeRuns())
-	}
-	// Past the budget it is ended, once, as a conductor lux cannot resume.
-	tk.syncer.RetryAhead = time.Hour
-	tk.until("the lost conductor ended", func() bool {
-		return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
-	})
-	tk.pumpFor(time.Second)
-	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'`, run); n != 1 {
-		t.Errorf("%d run.completed, want 1:\n%s", n, tk.describeRuns())
-	}
-	if _, unparked := tk.parkCycles(run); unparked != 3 {
-		t.Errorf("%d resumes before the hand-over, want 3", unparked)
-	}
-	// The waits grow: each park after a stop puts its resume off longer.
-	var waits []string
-	rows, err := tk.owner.Query(t.Context(), `SELECT payload->>'stoppedInARow' || ':' || (payload->>'resumeAfter')
+// parks is each run.parked's stoppedInARow and resumeAfter, as "n:s".
+func (tk *talking) parks(run string) string {
+	tk.t.Helper()
+	rows, err := tk.owner.Query(context.Background(), `SELECT payload->>'stoppedInARow' || ':' || (payload->>'resumeAfter')
 		FROM events WHERE run_id = $1 AND event_type = 'run.parked' ORDER BY cursor`, run)
 	if err != nil {
-		t.Fatal(err)
+		tk.t.Fatal(err)
 	}
-	waits, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	waits, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		t.Fatal(err)
+		tk.t.Fatal(err)
 	}
-	if strings.Join(waits, " ") != "1:5 2:10 3:20" {
-		t.Errorf("parks (stops in a row:resume after s) %v, want 1:5 2:10 3:20", waits)
+	return strings.Join(waits, " ")
+}
+
+// wantParks is the parks a talker parked delivery.StoppedResumes times in
+// a row records: each resume waited twice the one before, from 5 s.
+func wantParks() string {
+	var out []string
+	for i := 1; i <= delivery.StoppedResumes; i++ {
+		out = append(out, fmt.Sprintf("%d:%d", i, 5<<(i-1)))
 	}
-	// The message it never read reaches its successor, which answers it.
-	tk.until("a new conductor to answer the message", func() bool {
+	return strings.Join(out, " ")
+}
+
+// endedAfterItsResumes waits for the talker's Run to be ended once, after
+// delivery.StoppedResumes resumes, with the parks wantParks says, and for
+// the message it never read to be answered by its one successor: handed
+// over in the transaction that ended it (EndConductor, EndBrainstorm), not
+// by the sweep's backstop for messages left on ended Runs
+// (handOverUnheard), and answered once.
+func (tk *talking) endedAfterItsResumes(run, text string) {
+	tk.t.Helper()
+	tk.until("the lost Run ended", func() bool {
+		return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
+	})
+	tk.until("a new Run to answer the message", func() bool {
 		next := tk.latest()
-		if next == run {
+		if next == run || next == "" {
 			return false
 		}
 		said := tk.said(next)
-		return len(said) > 0 && strings.Contains(said[len(said)-1], "did the build pass?")
+		return len(said) > 0 && strings.Contains(said[len(said)-1], text)
 	})
+	tk.pumpFor(time.Second)
+	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'`, run); n != 1 {
+		tk.t.Errorf("%d run.completed, want 1:\n%s", n, tk.describeRuns())
+	}
+	if _, unparked := tk.parkCycles(run); unparked != delivery.StoppedResumes {
+		tk.t.Errorf("%d resumes before the hand-over, want %d", unparked, delivery.StoppedResumes)
+	}
+	if got := tk.parks(run); got != wantParks() {
+		tk.t.Errorf("parks (stops in a row:resume after s) %q, want %q", got, wantParks())
+	}
+	// One successor, created in the transaction that ended the Run: its
+	// run.created and the ended Run's run.completed share a transaction id.
+	next := tk.latest()
+	if n := tk.count(`SELECT count(*) FROM runs n JOIN runs o ON o.id = $1
+		WHERE n.id <> o.id AND n.role = o.role AND n.created_at >= o.created_at
+		  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run); n != 1 {
+		tk.t.Errorf("%d successors of the ended Run, want 1:\n%s", n, tk.describeRuns())
+	}
+	if n := tk.count(`SELECT count(*) FROM events c JOIN events n ON n.run_id = $2 AND n.event_type = 'run.created'
+		WHERE c.run_id = $1 AND c.event_type = 'run.completed' AND c.xmin::text = n.xmin::text`, run, next); n != 1 {
+		tk.t.Errorf("the successor %s was not created in the transaction that ended %s (the sweep's backstop handed the message on)", next, run)
+	}
+	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.directive.failed' AND payload->>'nextRunId' = $2`,
+		run, next); n != 1 {
+		tk.t.Errorf("%d of the ended Run's messages handed to %s, want 1", n, next)
+	}
+	// Answered once, by the successor alone.
+	if n := tk.count(`SELECT count(*) FROM events e JOIN runs n ON n.id = e.run_id JOIN runs o ON o.id = $1
+		WHERE e.event_type = 'agent.message' AND strpos(e.payload->>'text', $2) > 0
+		  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run, text); n != 1 {
+		tk.t.Errorf("the message answered %d times, want once", n)
+	}
+}
+
+// A lost talker whose every resume is lost again is not resumed in a tight
+// loop: its resumes back off, waiting longer each time, and after
+// delivery.StoppedResumes of them it is ended once as any talker lux
+// cannot resume is (EndConductor, EndBrainstorm), its unread message
+// handed to the next.
+func TestALostConductorWhoseResumesAreLostIsNotResumedInALoop(t *testing.T) {
+	for _, kind := range []string{"conductor", "brainstorm"} {
+		t.Run(kind, func(t *testing.T) {
+			tk, run, _ := lostEveryResume(t, kind)
+			tk.pumpFor(4 * time.Second)
+			parked, unparked := tk.parkCycles(run)
+			t.Logf("in 4 s: %d run.parked, %d run.unparked", parked, unparked)
+			if unparked > 1 {
+				t.Fatalf("%d park/unpark cycles in 4 s: the lost Run is resumed in a loop\n%s", unparked, tk.describeRuns())
+			}
+			// Past the budget it is ended, once, as a Run lux cannot resume.
+			tk.syncer.RetryAhead = time.Hour
+			tk.endedAfterItsResumes(run, "did the build pass?")
+		})
+	}
+}
+
+// Round 1 (dude#537): a resume that reaches running, and is lost before
+// its agent reads anything, did not count: lux's running ended the
+// streak, and a flapping host resumed the conductor every 5 s for ever.
+// Only the agent taking a turn ends it.
+func TestALostConductorWhoseResumesRunThenAreLostIsEndedAfterItsResumes(t *testing.T) {
+	tk, run := talkers(t)["conductor"](t)
+	tk.syncer.RetryAhead = time.Hour
+	tk.lux.InputGate = make(chan struct{})
+	t.Cleanup(func() {
+		if tk.lux.InputGate != nil {
+			tk.releaseInput()
+		}
+	})
+	tk.messageUnread(run, "did the build pass?")
+	id := tk.luxRunOf(run)
+	// Each resume runs, and is lost as dude reads that it does, before the
+	// held message reaches its agent.
+	var mu sync.Mutex
+	lost := map[int64]bool{}
+	tk.lux.BeforeEvent(func(runID string, eventID int64, typ string) {
+		if runID != id || typ != "state" || tk.lux.EventState(runID, eventID) != "running" {
+			return
+		}
+		mu.Lock()
+		first := !lost[eventID]
+		lost[eventID] = true
+		mu.Unlock()
+		if first && tk.lux.State(runID) == "running" {
+			tk.lux.Lose(runID)
+		}
+	})
+	t.Cleanup(func() { tk.lux.BeforeEvent(nil) })
+	tk.stopOnItsOwn(run, "lost")
+	tk.until("the lost conductor ended", func() bool {
+		return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
+	})
+	tk.lux.BeforeEvent(nil)
+	if n := tk.count(`SELECT count(*) FROM run_resumes WHERE run_id = $1 AND running_at IS NOT NULL`, run); n == 0 {
+		t.Errorf("no resume reached running: the test did not lose them after they ran")
+	}
+	tk.releaseInput()
+	tk.endedAfterItsResumes(run, "did the build pass?")
+}
+
+// failingResumes fails the first n resumes lux is asked for, as lux
+// answering 503 does: retryLater backs the Run off and counts each in
+// runs.retry_failures.
+type failingResumes struct {
+	lux.Client
+	mu     sync.Mutex
+	n      int
+	failed int
+}
+
+func (f *failingResumes) Resume(ctx context.Context, id string, in lux.ResumeInput) (lux.Run, error) {
+	f.mu.Lock()
+	if f.n > 0 && !in.ValidateOnly {
+		f.n--
+		f.failed++
+		f.mu.Unlock()
+		return lux.Run{}, &lux.Error{Status: 503, Code: "unavailable", Message: "lux is restarting"}
+	}
+	f.mu.Unlock()
+	return f.Client.Resume(ctx, id, in)
+}
+
+// Lux calls that failed (retryLater, runs.retry_failures) are not stops:
+// a conductor whose resume calls failed three times, then whose every
+// resume is lost, still has its three resumes before it is ended.
+func TestALostConductorsFailedResumeCallsAreNotItsStops(t *testing.T) {
+	tk, run, _ := lostEveryResume(t, "conductor")
+	f := &failingResumes{Client: tk.syncer.Lux, n: 3}
+	tk.syncer.Lux = f
+	tk.syncer.RetryAhead = time.Hour
+	tk.until("three failed resume calls counted", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.failed == 3
+	})
+	tk.endedAfterItsResumes(run, "did the build pass?")
 }
 
 // One lost once whose resume then comes back resumes as before, and its
 // budget starts again: lost again later, it is resumed again.
 func TestALostConductorThatComesBackResumesAndItsBudgetResets(t *testing.T) {
-	tk, run, label := lostEveryResume(t)
+	tk, run, label := lostEveryResume(t, "conductor")
 	tk.lux.LoseStarts(label, 1)
 	tk.syncer.RetryAhead = time.Hour
 	tk.resumedAnswering(run, "did the build pass?")
-	if n := tk.count(`SELECT retry_failures FROM runs WHERE id = $1`, run); n != 0 {
-		t.Errorf("retry_failures %d after a resume that ran, want 0", n)
+	if n := tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND harness_state ? 'stoppedInARow'`, run); n != 0 {
+		t.Errorf("stops in a row still counted after a resume whose agent took its turn")
 	}
 	// Lost again, twice in a row, then back: the budget is whole again.
-	tk.lux.LoseStarts(label, 2)
+	tk.lux.LoseStarts(label, delivery.StoppedResumes-1)
 	tk.lux.InputGate = make(chan struct{})
-	if status, reached := tk.write("and the tests?"); status != 200 || reached != run {
-		t.Fatalf("the second message: %d reached %q", status, reached)
-	}
-	tk.until("the second message sent to lux", func() bool {
-		return tk.count(`SELECT count(*) FROM directives WHERE run_id = $1 AND sent_at IS NOT NULL AND delivered_at IS NULL`, run) == 1
-	})
+	tk.messageUnread(run, "and the tests?")
 	tk.stopOnItsOwn(run, "lost")
 	tk.releaseInput()
 	tk.resumedAnswering(run, "and the tests?")
