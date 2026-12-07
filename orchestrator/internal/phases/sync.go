@@ -1315,16 +1315,13 @@ func (s *Syncer) betweenTurns(ctx context.Context, r phaseRun) (bool, error) {
 // period's end parks it, so the next message resumes the same lux Run,
 // under the lock its Chat takes. Says whether it parked it.
 //
-// Each such park in a row counts (harness_state's stoppedInARow,
-// delivery.StoppedInARow; ended only by the resumed agent going busy, a
-// turn it took: translate's activity) and backs its resume off as
-// retryLater does (retryBase doubling up to retryMax, through
-// next_attempt_at, which a message's resume waits for too): a Run whose
-// every resume stops again before its agent takes a turn (dude#537: lux
-// lost it, and loses each resume) is not resumed in a loop, and once
-// parked delivery.StoppedResumes times in a row it is no longer Parkable
-// but Ending, and the next stop ends it (betweenTurns). retry_failures
-// stays retryLater's: a lux call that failed is not a stop.
+// Each park in a row counts one (delivery.StoppedInARow, cleared when the
+// resumed agent takes a turn: translate's activity) and backs the resume
+// off (stoppedWait, through next_attempt_at, which a message's resume
+// waits for too), so a Run whose every resume stops again (dude#537) is
+// not resumed in a loop; after delivery.StoppedResumes parks it is Ending
+// instead, and the next stop ends it. retry_failures stays retryLater's:
+// a failed lux call is not a stop.
 func (s *Syncer) parkStopped(ctx context.Context, r phaseRun) (bool, error) {
 	parked := false
 	err := s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
@@ -4534,10 +4531,9 @@ const retryStreak = `(CASE WHEN retry_due_at IS NOT NULL AND now() <= retry_due_
 const retryWait = `GREATEST(LEAST(make_interval(secs => $2 * power(2, LEAST(` + retryStreak + ` - 1, 16))),
 	make_interval(secs => $3)), make_interval(secs => $4))`
 
-// stoppedWait is parkStopped's back-off: retryBase doubling with each
-// stop in a row before this one (delivery.StoppedInARow as the UPDATE
-// reads it), up to retryMax, as retryWait doubles with retryLater's
-// failures; $4 and $5 are retryBase and retryMax in seconds.
+// stoppedWait is parkStopped's back-off, as retryWait is retryLater's:
+// retryBase ($4, in seconds) doubling with each earlier stop in a row
+// (delivery.StoppedInARow before the UPDATE adds one), up to retryMax ($5).
 const stoppedWait = `LEAST(make_interval(secs => $4 * power(2, LEAST(` + delivery.StoppedInARow + `, 16))), make_interval(secs => $5))`
 
 // retryLater backs a Run off after a failure that may pass. A lux Run lux

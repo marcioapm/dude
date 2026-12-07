@@ -18,23 +18,27 @@ import (
 // its agent never read (so the park un-sends it and the Run is due to
 // resume at once), and whose every resume is lost again before it places
 // (lux: "host unreachable; output not uploaded yet"). Returns the talker,
-// its Run, and the label that loses its starts.
-func lostEveryResume(t *testing.T, kind string) (*talking, string, string) {
+// its Run.
+func lostEveryResume(t *testing.T, kind string) (*talking, string) {
 	tk, run := talkers(t)[kind](t)
-	tk.lux.InputGate = make(chan struct{})
 	tk.messageUnread(run, "did the build pass?")
-	label := "dude.run=" + run
-	tk.lux.LoseStarts(label, 1_000_000)
+	tk.lux.LoseStarts("dude.run="+run, 1_000_000)
 	tk.stopOnItsOwn(run, "lost")
 	tk.releaseInput()
-	return tk, run, label
+	return tk, run
 }
 
-// messageUnread writes text to the talker's Run and waits for lux to have
-// it; the fake's InputGate, set by the caller, keeps the agent from
-// reading it.
+// messageUnread holds the agent's input on the fake's InputGate (until
+// releaseInput, or the test's end), writes text to the talker's Run and
+// waits for lux to have it.
 func (tk *talking) messageUnread(run, text string) {
 	tk.t.Helper()
+	tk.lux.InputGate = make(chan struct{})
+	tk.t.Cleanup(func() {
+		if tk.lux.InputGate != nil {
+			tk.releaseInput()
+		}
+	})
 	if status, reached := tk.write(text); status != 200 || reached != run {
 		tk.t.Fatalf("the message: %d reached %q, want %s", status, reached, run)
 	}
@@ -51,9 +55,9 @@ func (tk *talking) pumpFor(d time.Duration) {
 	}
 }
 
-func (tk *talking) parkCycles(run string) (parked, unparked int) {
-	return tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.parked'`, run),
-		tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.unparked'`, run)
+// unparks counts the Run's run.unparked: its resumes.
+func (tk *talking) unparks(run string) int {
+	return tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.unparked'`, run)
 }
 
 // parks is each run.parked's stoppedInARow and resumeAfter, as "n:s".
@@ -71,22 +75,11 @@ func (tk *talking) parks(run string) string {
 	return strings.Join(waits, " ")
 }
 
-// wantParks is the parks a talker parked delivery.StoppedResumes times in
-// a row records: each resume waited twice the one before, from 5 s.
-func wantParks() string {
-	var out []string
-	for i := 1; i <= delivery.StoppedResumes; i++ {
-		out = append(out, fmt.Sprintf("%d:%d", i, 5<<(i-1)))
-	}
-	return strings.Join(out, " ")
-}
-
 // endedAfterItsResumes waits for the talker's Run to be ended once, after
-// delivery.StoppedResumes resumes, with the parks wantParks says, and for
-// the message it never read to be answered by its one successor: handed
-// over in the transaction that ended it (EndConductor, EndBrainstorm), not
-// by the sweep's backstop for messages left on ended Runs
-// (handOverUnheard), and answered once.
+// delivery.StoppedResumes resumes each waiting twice the one before from
+// 5 s, and checks that the message it never read was handed over in the
+// transaction that ended it (EndConductor, EndBrainstorm; not the sweep's
+// handOverUnheard) to its one successor, and answered once.
 func (tk *talking) endedAfterItsResumes(run, text string) {
 	tk.t.Helper()
 	tk.until("the lost Run ended", func() bool {
@@ -104,11 +97,15 @@ func (tk *talking) endedAfterItsResumes(run, text string) {
 	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'`, run); n != 1 {
 		tk.t.Errorf("%d run.completed, want 1:\n%s", n, tk.describeRuns())
 	}
-	if _, unparked := tk.parkCycles(run); unparked != delivery.StoppedResumes {
-		tk.t.Errorf("%d resumes before the hand-over, want %d", unparked, delivery.StoppedResumes)
+	if n := tk.unparks(run); n != delivery.StoppedResumes {
+		tk.t.Errorf("%d resumes before the hand-over, want %d", n, delivery.StoppedResumes)
 	}
-	if got := tk.parks(run); got != wantParks() {
-		tk.t.Errorf("parks (stops in a row:resume after s) %q, want %q", got, wantParks())
+	var want []string
+	for i := 1; i <= delivery.StoppedResumes; i++ {
+		want = append(want, fmt.Sprintf("%d:%d", i, 5<<(i-1)))
+	}
+	if got, want := tk.parks(run), strings.Join(want, " "); got != want {
+		tk.t.Errorf("parks (stops in a row:resume after s) %q, want %q", got, want)
 	}
 	// One successor, created in the transaction that ended the Run: its
 	// run.created and the ended Run's run.completed share a transaction id.
@@ -135,19 +132,15 @@ func (tk *talking) endedAfterItsResumes(run, text string) {
 }
 
 // A lost talker whose every resume is lost again is not resumed in a tight
-// loop: its resumes back off, waiting longer each time, and after
-// delivery.StoppedResumes of them it is ended once as any talker lux
-// cannot resume is (EndConductor, EndBrainstorm), its unread message
-// handed to the next.
+// loop: its resumes back off, and after delivery.StoppedResumes of them it
+// is ended once, its unread message handed to the next.
 func TestALostConductorWhoseResumesAreLostIsNotResumedInALoop(t *testing.T) {
 	for _, kind := range []string{"conductor", "brainstorm"} {
 		t.Run(kind, func(t *testing.T) {
-			tk, run, _ := lostEveryResume(t, kind)
+			tk, run := lostEveryResume(t, kind)
 			tk.pumpFor(4 * time.Second)
-			parked, unparked := tk.parkCycles(run)
-			t.Logf("in 4 s: %d run.parked, %d run.unparked", parked, unparked)
-			if unparked > 1 {
-				t.Fatalf("%d park/unpark cycles in 4 s: the lost Run is resumed in a loop\n%s", unparked, tk.describeRuns())
+			if n := tk.unparks(run); n > 1 {
+				t.Fatalf("%d park/unpark cycles in 4 s: the lost Run is resumed in a loop\n%s", n, tk.describeRuns())
 			}
 			// Past the budget it is ended, once, as a Run lux cannot resume.
 			tk.syncer.RetryAhead = time.Hour
@@ -156,19 +149,12 @@ func TestALostConductorWhoseResumesAreLostIsNotResumedInALoop(t *testing.T) {
 	}
 }
 
-// Round 1 (dude#537): a resume that reaches running, and is lost before
-// its agent reads anything, did not count: lux's running ended the
-// streak, and a flapping host resumed the conductor every 5 s for ever.
-// Only the agent taking a turn ends it.
+// A resume that runs and is lost before its agent reads anything counts:
+// in round 1 lux's running ended the streak, and a flapping host resumed
+// the conductor every 5 s for ever. Only the agent taking a turn ends it.
 func TestALostConductorWhoseResumesRunThenAreLostIsEndedAfterItsResumes(t *testing.T) {
 	tk, run := talkers(t)["conductor"](t)
 	tk.syncer.RetryAhead = time.Hour
-	tk.lux.InputGate = make(chan struct{})
-	t.Cleanup(func() {
-		if tk.lux.InputGate != nil {
-			tk.releaseInput()
-		}
-	})
 	tk.messageUnread(run, "did the build pass?")
 	id := tk.luxRunOf(run)
 	// Each resume runs, and is lost as dude reads that it does, before the
@@ -226,7 +212,7 @@ func (f *failingResumes) Resume(ctx context.Context, id string, in lux.ResumeInp
 // a conductor whose resume calls failed three times, then whose every
 // resume is lost, still has its three resumes before it is ended.
 func TestALostConductorsFailedResumeCallsAreNotItsStops(t *testing.T) {
-	tk, run, _ := lostEveryResume(t, "conductor")
+	tk, run := lostEveryResume(t, "conductor")
 	f := &failingResumes{Client: tk.syncer.Lux, n: 3}
 	tk.syncer.Lux = f
 	tk.syncer.RetryAhead = time.Hour
@@ -241,16 +227,15 @@ func TestALostConductorsFailedResumeCallsAreNotItsStops(t *testing.T) {
 // One lost once whose resume then comes back resumes as before, and its
 // budget starts again: lost again later, it is resumed again.
 func TestALostConductorThatComesBackResumesAndItsBudgetResets(t *testing.T) {
-	tk, run, label := lostEveryResume(t, "conductor")
-	tk.lux.LoseStarts(label, 1)
+	tk, run := lostEveryResume(t, "conductor")
+	tk.lux.LoseStarts("dude.run="+run, 1)
 	tk.syncer.RetryAhead = time.Hour
 	tk.resumedAnswering(run, "did the build pass?")
 	if n := tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND harness_state ? 'stoppedInARow'`, run); n != 0 {
 		t.Errorf("stops in a row still counted after a resume whose agent took its turn")
 	}
 	// Lost again, twice in a row, then back: the budget is whole again.
-	tk.lux.LoseStarts(label, delivery.StoppedResumes-1)
-	tk.lux.InputGate = make(chan struct{})
+	tk.lux.LoseStarts("dude.run="+run, delivery.StoppedResumes-1)
 	tk.messageUnread(run, "and the tests?")
 	tk.stopOnItsOwn(run, "lost")
 	tk.releaseInput()

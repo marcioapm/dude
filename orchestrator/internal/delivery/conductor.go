@@ -173,10 +173,9 @@ const luxResumable = `r.lux_state IN ('stopped', 'succeeded', 'failed', 'lost')`
 // more is queued for it. One lux can still resume is parked instead
 // (Parkable).
 //
-// Or lux could resume it, and did, StoppedResumes times in a row, and each
-// time it stopped again before its agent took a turn (dude#537: a Run lux
-// lost whose every resume is lost too, some after lux reported them
-// running): resumed again it would only stop again.
+// Or it was resumed StoppedResumes times in a row and each time stopped
+// again before its agent took a turn (resumesSpent; dude#537, a lost Run
+// whose every resume is lost too): resumed again it would only stop again.
 const Ending = `(` + Unasked + ` AND (r.lux_state IN ('cancelled', 'terminated')
 	OR (` + luxResumable + ` AND (r.agent_session_epoch = 0 OR ` + resumesSpent + `))))`
 
@@ -187,31 +186,25 @@ const Ending = `(` + Unasked + ` AND (r.lux_state IN ('cancelled', 'terminated')
 const Parkable = `(` + Unasked + ` AND ` + luxResumable + ` AND r.agent_session_epoch > 0 AND NOT ` + resumesSpent + `)`
 
 // StoppedResumes is how many times in a row a talker whose container
-// stopped on its own is parked to be resumed before it is ended
-// (EndConductor, EndBrainstorm) instead: each such park counts one
-// (StoppedInARow, the syncer's parkStopped, which also backs the resume
-// off as retryLater does), and its agent going busy after a resume — a
-// turn it took, not merely lux reporting the Run running — ends the
-// streak. Three, as a preview's Run may fail to start three times in a
-// row before dude stops starting it (servers' previewStartAttempts):
-// three resumes that stopped again before the agent took a turn (5, 10
-// and 20 s after each stop), and the next stop ends it.
+// stopped on its own is parked to be resumed (5, 10 and 20 s after each
+// stop) before the next such stop ends it (EndConductor, EndBrainstorm).
+// Only its agent taking a turn after a resume ends the streak, not lux
+// reporting the Run running. Three, as a preview's Run may fail to start
+// three times in a row (servers' previewStartAttempts).
 const StoppedResumes = 3
 
-// StoppedInARow (SQL, over runs r): the talker's parks after its container
-// stopped on its own, in a row with no turn of its agent's between
-// (harness_state's stoppedInARow: the syncer's parkStopped adds one, its
-// translator's busy clears it). Kept apart from runs.retry_failures, which
-// counts retryLater's failed calls.
+// StoppedInARow (SQL, over runs r): the talker's stops in a row with no
+// turn of its agent's between (harness_state's stoppedInARow: the
+// syncer's parkStopped adds one, its translator's busy clears it). Apart
+// from runs.retry_failures, retryLater's failed calls.
 const StoppedInARow = `COALESCE((r.harness_state->>'stoppedInARow')::int, 0)`
 
-// resumesSpent (SQL, over runs r): r was parked after its container
-// stopped StoppedResumes times in a row with no turn between. A constant,
-// as Ending and Parkable are (strconv.Itoa is not): StoppedResumes as its
-// one digit, which the guard below holds it to.
+// resumesSpent (SQL, over runs r): r was parked StoppedResumes times in a
+// row with no turn between. StoppedResumes is written as its one digit so
+// this stays a constant, as Ending and Parkable are (strconv.Itoa is not).
 const resumesSpent = `(` + StoppedInARow + ` >= ` + string(rune('0'+StoppedResumes)) + `)`
 
-// StoppedResumes is one digit (resumesSpent): 1 to 9, or this overflows.
+// Holds StoppedResumes to one digit (resumesSpent): 1 to 9, or this overflows.
 const _ uint = (9 - StoppedResumes) * (StoppedResumes - 1)
 
 // EndConductor completes a conductor that can no longer be resumed, and

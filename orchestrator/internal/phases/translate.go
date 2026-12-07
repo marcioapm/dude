@@ -356,10 +356,8 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		idle_nudged_at = CASE WHEN $11 THEN NULL ELSE idle_nudged_at END,
 		stuck_fingerprint = CASE WHEN $11 AND stuck_fingerprint LIKE 'silent:%' THEN NULL ELSE stuck_fingerprint END,
 		lux_cursor = COALESCE(NULLIF($12, ''), lux_cursor), lux_after_event = GREATEST(lux_after_event, $13),
-		-- The translator's own state, with the talker's stops in a row as
-		-- the row has them now (delivery.StoppedInARow): the syncer's
-		-- parkStopped writes that key, which a follower that loaded the
-		-- row before the park must not write back.
+		-- Keeps the row's stoppedInARow (parkStopped's), which a
+		-- follower that loaded the row before the park must not write back.
 		harness_state = $14::jsonb || CASE WHEN harness_state ? 'stoppedInARow'
 			THEN jsonb_build_object('stoppedInARow', harness_state->'stoppedInARow') ELSE '{}' END,
 		children = (CASE WHEN $17 THEN '{}'::jsonb ELSE children - $16::text[] END)
@@ -1113,12 +1111,9 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		clear(t.waitsOn)
 		t.facts = childFacts{clear: true}
 		t.resumeBusy(ctx, tx, s, epoch)
-		// The agent took a turn: a talker's stops in a row
-		// (delivery.StoppedInARow, parkStopped) are over — its resume
-		// worked, as lux reporting it running alone does not show (a
-		// resume can run and be lost again before its agent reads
-		// anything). Cleared here, in the batch's transaction; save keeps
-		// the key as this leaves it.
+		// The agent took a turn, so its resume worked: a talker's stops in
+		// a row (delivery.StoppedInARow) are over. Not on lux's running: a
+		// resume can run and be lost before its agent reads anything.
 		_, err := tx.Exec(ctx, `UPDATE runs SET agent_busy_at = COALESCE(agent_busy_at, now()), turn_done_at = NULL,
 			waiting_since = NULL, agent_active_at = now(), harness_state = harness_state - 'stoppedInARow' WHERE id = $1`, t.run.ID)
 		return err
