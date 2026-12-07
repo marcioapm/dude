@@ -454,7 +454,11 @@ func (t *translator) luxEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.F
 					`+backFromAway("(value->>'lastEventAt')::timestamptz")+`)) FROM jsonb_each(children)), '{}') ELSE children END,
 			left_running_at = CASE WHEN $2 = 'running' THEN NULL
 				WHEN lux_state = 'running' THEN now() ELSE left_running_at END,
-			status = CASE WHEN $2 = 'running' AND status IN ('scheduled', 'starting') THEN 'running'::run_status ELSE status END
+			status = CASE WHEN $2 = 'running' AND status IN ('scheduled', 'starting') THEN 'running'::run_status ELSE status END,
+			-- A talker running again ends its stops in a row (parkStopped,
+			-- delivery.StoppedResumes): the resume worked.
+			retry_failures = CASE WHEN $2 = 'running' AND `+talkerRow+` THEN 0 ELSE retry_failures END,
+			retry_due_at = CASE WHEN $2 = 'running' AND `+talkerRow+` THEN NULL ELSE retry_due_at END
 			WHERE id = $1`, t.run.ID, state); err != nil {
 			return err
 		}
