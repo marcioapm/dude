@@ -312,3 +312,21 @@ test("the largest attempt runs.attempt can hold is taken, and has no Runs", asyn
 test("an empty attempt is the whole task, as for any number parameter", async () => {
   expect((await get("/v1/tasks/wi_1/metrics?attempt=")).runs).toHaveLength(3);
 });
+
+test("a metrics read that outlasts its 15 s deadline is cancelled and answered 503, not a 500", async () => {
+  // Held from another connection, the task's table keeps task_metrics
+  // waiting until the request's statement_timeout cancels it.
+  let res: Response | undefined;
+  const started = performance.now();
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    res = await call("/v1/tasks/wi_1/metrics");
+  });
+  const took = performance.now() - started;
+  expect(res!.status).toBe(503);
+  expect(((await res!.json()) as { error: { code: string } }).error.code).toBe("metrics_timeout");
+  expect(took).toBeGreaterThan(14_000);
+  expect(took).toBeLessThan(25_000);
+  // The deadline was the request's transaction's alone.
+  expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
+}, 40_000);

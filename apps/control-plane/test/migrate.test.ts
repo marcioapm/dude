@@ -2470,3 +2470,107 @@ test("222 keeps one chat notice per task or epic and kind, each tenant's alone, 
     await sql.end();
   }
 }, 120_000);
+
+test("278 reads a Run's parked time in one pass, as before, and the metrics functions run without JIT", async () => {
+  const { url, sql } = await migratedBefore("278");
+  try {
+    await sql`INSERT INTO organizations (id, name, slug) VALUES ('org_278', 'o', 'o278')`;
+    await sql`INSERT INTO projects (id, organization_id, name, slug, key_prefix) VALUES ('prj_278', 'org_278', 'P', 'p278', 'P')`;
+    await sql`INSERT INTO tasks (id, organization_id, project_id, number, title, created_at)
+      VALUES ('wi_278', 'org_278', 'prj_278', 1, 'T', '2026-01-01T00:00:00Z'), ('wi_278_big', 'org_278', 'prj_278', 2, 'Big', '2026-01-01T00:00:00Z')`;
+    const T0 = "2026-01-01T00:00:00Z";
+    // Each Run ran 100 minutes; its park/unpark events, in cursor order, [kind, minutes after the start].
+    const runs: Record<string, Array<["run.parked" | "run.unparked", number]>> = {
+      run_pairs: [["run.parked", 10], ["run.unparked", 20], ["run.parked", 30], ["run.unparked", 45]],
+      // Two parks in a row: each ends at the next unpark after it.
+      run_twice: [["run.parked", 10], ["run.parked", 15], ["run.unparked", 20]],
+      // An unpark with no park before it counts nothing.
+      run_stray: [["run.unparked", 5], ["run.parked", 10], ["run.unparked", 20]],
+      // A park never unparked ends when the Run did.
+      run_open: [["run.parked", 90]],
+      // An unpark recorded later but stamped earlier: the earliest stamp after the park.
+      run_skew: [["run.parked", 30], ["run.unparked", 50], ["run.unparked", 40]],
+      run_none: [],
+    };
+    let n = 0;
+    for (const [id, marks] of Object.entries(runs)) {
+      await sql`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, created_at, started_at, ended_at, status)
+        VALUES (${id}, 'org_278', 'prj_278', 'wi_278', 1, ${T0}, ${T0}, ${T0}::timestamptz + interval '100 minutes', 'completed')`;
+      for (const [kind, min] of marks) {
+        await sql`INSERT INTO events (id, organization_id, event_type, run_id, task_id, actor_type, actor_id, source, occurred_at)
+          VALUES (${`evt_278_${++n}`}, 'org_278', ${kind}, ${id}, 'wi_278', 'system', 'orchestrator', 'orchestrator',
+                  ${T0}::timestamptz + make_interval(mins => ${min}))`;
+      }
+    }
+    // Still running, parked for the last 30 of its 60 minutes: until now.
+    await sql`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, created_at, started_at, status)
+      VALUES ('run_live', 'org_278', 'prj_278', 'wi_278', 1, now() - interval '60 minutes', now() - interval '60 minutes', 'running')`;
+    await sql`INSERT INTO events (id, organization_id, event_type, run_id, task_id, actor_type, actor_id, source, occurred_at)
+      VALUES ('evt_278_live', 'org_278', 'run.parked', 'run_live', 'wi_278', 'system', 'orchestrator', 'orchestrator', now() - interval '30 minutes')`;
+
+    const read = async () => Object.fromEntries((await sql`
+      SELECT r.id, m.parked_seconds AS parked, m.active_seconds AS active
+      FROM runs r CROSS JOIN LATERAL run_metrics(r.id) m WHERE r.id <> 'run_live' ORDER BY r.id`)
+      .map((r: { id: string; parked: number; active: number }) => [r.id, [r.parked, r.active]]));
+    const live = async () => {
+      const [m] = await sql`SELECT parked_seconds AS parked, active_seconds AS active FROM run_metrics('run_live')`;
+      return m as { parked: number; active: number };
+    };
+    const want = {
+      run_none: [0, 6000],
+      run_open: [600, 5400],
+      run_pairs: [1500, 4500],
+      run_skew: [600, 5400],
+      run_stray: [600, 5400],
+      run_twice: [900, 5100],
+    };
+    // 233's correlated reading gives these numbers...
+    const before = await read();
+    expect(before).toEqual(want);
+    const [taskBefore] = await sql`SELECT active_seconds FROM task_metrics('wi_278')`;
+
+    expect((await migrate(url, { log: () => {} })).applied).toEqual(await listFrom("278_linear_run_metrics.sql"));
+    // ...and 278's single pass gives the same.
+    expect(await read()).toEqual(before);
+    const after = await live();
+    expect(after.parked).toBeGreaterThan(1795);
+    expect(after.parked).toBeLessThan(1830);
+    expect(after.active).toBeGreaterThan(1795);
+    expect(after.active).toBeLessThan(1830);
+    const [taskAfter] = await sql`SELECT active_seconds FROM task_metrics('wi_278')`;
+    // The live Run's half hour moves with the clock; the rest is exact.
+    expect(Math.abs(taskAfter!.active_seconds - taskBefore!.active_seconds)).toBeLessThan(30);
+
+    // One Run parked and unparked 10,000 times (4 s parked of every 10):
+    // the correlated min() read O(n²) index entries; the pass reads each once.
+    await sql`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, created_at, started_at, ended_at, status)
+      VALUES ('run_big', 'org_278', 'prj_278', 'wi_278_big', 1, ${T0}, ${T0}, ${T0}::timestamptz + interval '100000 seconds', 'completed')`;
+    await sql`INSERT INTO events (id, organization_id, event_type, run_id, task_id, actor_type, actor_id, source, occurred_at)
+      SELECT 'evt_278_big_' || i || '_' || k, 'org_278', CASE k WHEN 0 THEN 'run.parked' ELSE 'run.unparked' END, 'run_big', 'wi_278_big',
+             'system', 'orchestrator', 'orchestrator', ${T0}::timestamptz + make_interval(secs => i * 10 + k * 4)
+      FROM generate_series(0, 9999) i, generate_series(0, 1) k ORDER BY i, k`;
+    await sql`ANALYZE events`;
+    let started = performance.now();
+    const [big] = await sql`SELECT parked_seconds, active_seconds FROM run_metrics('run_big')`;
+    const runMs = performance.now() - started;
+    expect(big).toEqual({ parked_seconds: 40000, active_seconds: 60000 });
+    started = performance.now();
+    const [bigTask] = await sql`SELECT active_seconds, runs FROM task_metrics('wi_278_big')`;
+    const taskMs = performance.now() - started;
+    expect(bigTask).toEqual({ active_seconds: 60000, runs: "1" });
+    console.log(`278: run_metrics over 10,000 park/unpark pairs in ${runMs.toFixed(0)} ms, task_metrics in ${taskMs.toFixed(0)} ms`);
+    expect(runMs).toBeLessThan(5000);
+    expect(taskMs).toBeLessThan(5000);
+
+    expect([...await sql`SELECT p.proname, p.proconfig, p.prorows FROM pg_proc p
+      WHERE p.proname IN ('run_metrics', 'task_metrics', 'attempt_metrics', 'epic_metrics') ORDER BY p.proname`]).toEqual([
+      { proname: "attempt_metrics", proconfig: ["jit=off"], prorows: 1 },
+      { proname: "epic_metrics", proconfig: ["jit=off"], prorows: 1 },
+      { proname: "run_metrics", proconfig: ["jit=off"], prorows: 1 },
+      { proname: "task_metrics", proconfig: ["jit=off"], prorows: 1 },
+    ]);
+    expect((await migrate(url, { log: () => {} })).applied).toEqual([]);
+  } finally {
+    await sql.end();
+  }
+}, 120_000);
