@@ -339,12 +339,13 @@ test("a metrics read that outlasts its 15 s deadline is cancelled and answered 5
 test("a metrics read an operator cancels is not taken for the deadline", async () => {
   // pg_cancel_backend is SQLSTATE 57014 too, "due to user request": an
   // internal error, not metrics_timeout.
-  const errors = console.error;
-  console.error = () => {};
-  try {
-    let res: Response | undefined;
-    await owner.begin(async (tx) => {
-      await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+  let res!: Response;
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    // The 500 it answers is logged as an unhandled error; not here.
+    const errors = console.error;
+    console.error = () => {};
+    try {
       const pending = call("/v1/tasks/wi_1/metrics");
       let cancelled = false;
       for (let i = 0; i < 100 && !cancelled; i++) {
@@ -356,11 +357,11 @@ test("a metrics read an operator cancels is not taken for the deadline", async (
       }
       expect(cancelled).toBe(true);
       res = await pending;
-    });
-    expect(res!.status).toBe(500);
-    expect(((await res!.json()) as { error: { code: string } }).error.code).toBe("internal");
-  } finally {
-    console.error = errors;
-  }
+    } finally {
+      console.error = errors;
+    }
+  });
+  expect(res.status).toBe(500);
+  expect(((await res.json()) as { error: { code: string } }).error.code).toBe("internal");
   expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
 }, 20_000);

@@ -30,12 +30,10 @@ async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => 
       return fn(scope);
     });
   } catch (err) {
-    // SQLSTATE 57014, query_canceled (Bun puts it in errno), is also an
-    // operator's pg_cancel_backend or a client's cancel request: only the
-    // deadline is a temporary refusal. PostgreSQL tells them apart by the
-    // message alone ("canceling statement due to statement timeout" against
-    // "... due to user request"), as migrate.test.ts reads it; and within
-    // this transaction the only statement_timeout is the one set above.
+    // SQLSTATE 57014 (Bun's errno) is also an operator's or a client's
+    // cancel; PostgreSQL tells the deadline apart by its message alone
+    // ("... due to statement timeout", not "... due to user request"), as
+    // attempt-metrics.test.ts pins. Only the deadline is a 503.
     if (err instanceof SQL.PostgresError && err.errno === "57014" && err.message.includes("statement timeout")) {
       throw new HttpError(503, `the metrics took longer than ${METRICS_TIMEOUT} to read; try again later`, "metrics_timeout");
     }

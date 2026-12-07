@@ -2476,9 +2476,9 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
   try {
     await sql`INSERT INTO organizations (id, name, slug) VALUES ('org_278', 'o', 'o278')`;
     await sql`INSERT INTO projects (id, organization_id, name, slug, key_prefix) VALUES ('prj_278', 'org_278', 'P', 'p278', 'P')`;
-    await sql`INSERT INTO tasks (id, organization_id, project_id, number, title, created_at)
-      VALUES ('wi_278', 'org_278', 'prj_278', 1, 'T', '2026-01-01T00:00:00Z'), ('wi_278_big', 'org_278', 'prj_278', 2, 'Big', '2026-01-01T00:00:00Z')`;
     const T0 = "2026-01-01T00:00:00Z";
+    await sql`INSERT INTO tasks (id, organization_id, project_id, number, title, created_at)
+      VALUES ('wi_278', 'org_278', 'prj_278', 1, 'T', ${T0}), ('wi_278_big', 'org_278', 'prj_278', 2, 'Big', ${T0})`;
     // Each Run ran 100 minutes; its park/unpark events, in cursor order, [kind, minutes after the start].
     const runs: Record<string, Array<["run.parked" | "run.unparked", number]>> = {
       run_pairs: [["run.parked", 10], ["run.unparked", 20], ["run.parked", 30], ["run.unparked", 45]],
@@ -2512,16 +2512,10 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
       SELECT r.id, m.parked_seconds AS parked, m.active_seconds AS active
       FROM runs r CROSS JOIN LATERAL run_metrics(r.id) m WHERE r.id <> 'run_live' ORDER BY r.id`)
       .map((r: { id: string; parked: number; active: number }) => [r.id, [r.parked, r.active]]));
-    const live = async () => {
-      const [m] = await sql`SELECT parked_seconds AS parked, active_seconds AS active FROM run_metrics('run_live')`;
-      return m as { parked: number; active: number };
-    };
     /**
-     * run_metrics' body as the function runs it: planned generically for its
-     * parameter, under the function's own SET clauses, with work_mem small
-     * enough that a sort of the Run's events would show in temp blocks. The
-     * plan's nodes, flattened. A guard on the plan's structure, not its exact
-     * tree: no node types beyond Sort are named, no timing is asserted.
+     * The nodes, flattened, of run_metrics' body planned as the function runs
+     * it: generically for its parameter, under its own SET clauses, with
+     * work_mem small enough that a sort of the Run's events would spill.
      */
     const runMetricsPlan = async (run: string) => {
       const plan = await sql.begin(async (tx) => {
@@ -2563,7 +2557,7 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
     expect((await migrate(url, { log: () => {} })).applied).toEqual(await listFrom("278_linear_run_metrics.sql"));
     // ...and 278's single pass gives the same.
     expect(await read()).toEqual(before);
-    const after = await live();
+    const [after] = await sql`SELECT parked_seconds AS parked, active_seconds AS active FROM run_metrics('run_live')`;
     expect(after.parked).toBeGreaterThan(1795);
     expect(after.parked).toBeLessThan(1830);
     expect(after.active).toBeGreaterThan(1795);
@@ -2572,13 +2566,10 @@ test("278 reads a Run's parked time in one pass, as before, and the metrics func
     // The live Run's half hour moves with the clock; the rest is exact.
     expect(Math.abs(taskAfter!.active_seconds - taskBefore!.active_seconds)).toBeLessThan(30);
 
-    // One Run parked and unparked 10,000 times (4 s parked of every 10). Not
-    // production's scale (a Run with 222k pairs), and no timing is asserted:
-    // the exact figures, and a plan that is a single pass. 233's correlated
-    // min() read the events once per park; 278 reads them once, in cursor
-    // order from events_run_parking_idx, with nothing sorted or spilled. The
-    // planner could still choose a sort (enable_sort off only prices it out),
-    // so the shape is checked here, where a change to it would show.
+    // One Run parked and unparked 10,000 times (4 s parked of every 10). No
+    // timing is asserted: the exact figures, and a plan that reads the events
+    // once, in cursor order from events_run_parking_idx, sorting and spilling
+    // nothing (enable_sort off only prices a sort out).
     await sql`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, created_at, started_at, ended_at, status)
       VALUES ('run_big', 'org_278', 'prj_278', 'wi_278_big', 1, ${T0}, ${T0}, ${T0}::timestamptz + interval '100000 seconds', 'completed')`;
     await sql`INSERT INTO events (id, organization_id, event_type, run_id, task_id, actor_type, actor_id, source, occurred_at)
