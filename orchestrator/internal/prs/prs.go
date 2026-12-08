@@ -152,6 +152,9 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 	// its grace is CI yet to start, not a green light; past it, unknown is
 	// what it says — a commit CI skips (path filters, [skip ci]) — or the
 	// pull request would wait on it forever.
+	// Stored on the database's clock (now() in the update), as the other
+	// writers of head_seen_at and workflow_dispatches.dispatched_at do: a
+	// pending check compares the two (delivery's checkPendingTx).
 	headSeenAt := time.Now()
 	newHead := status.HeadSHA != pr.HeadSHA
 	if !newHead && pr.HeadSeenAt != nil {
@@ -356,12 +359,12 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		}
 		tag, err := tx.Exec(ctx, `UPDATE pull_requests SET state = $2::pull_request_state, checks = $3::check_state,
 			review = $4::review_state, head_sha = $5, last_polled_at = now(), feedback_cursor = $6, updated_at = now(),
-			had_ci = $8, head_seen_at = $7, mergeable_state = $9, behind_by = $10, checks_json = $11::jsonb,
+			had_ci = $8, head_seen_at = CASE WHEN $7::boolean OR head_seen_at IS NULL THEN now() ELSE head_seen_at END, mergeable_state = $9, behind_by = $10, checks_json = $11::jsonb,
 			reviews_json = $12::jsonb, unresolved_threads = $13, checks_pending_since = $15,
 			merged_at = CASE WHEN $2 = 'merged' THEN COALESCE(merged_at, now()) ELSE merged_at END,
 			closed_at = CASE WHEN $2 = 'closed' THEN COALESCE(closed_at, now()) ELSE closed_at END,
 			merge_commit_sha = CASE WHEN $2 = 'merged' THEN COALESCE(merge_commit_sha, CASE WHEN $16 ~ '^[0-9a-f]{40,64}$' THEN $16 END) ELSE merge_commit_sha END
-			WHERE id = $1 AND updated_at = $14`, pr.ID, status.State, status.Checks, status.Review, status.HeadSHA, cursor, headSeenAt, hadCI,
+			WHERE id = $1 AND updated_at = $14`, pr.ID, status.State, status.Checks, status.Review, status.HeadSHA, cursor, newHead, hadCI,
 			status.Mergeable, status.BehindBy, checksJSON, reviewsJSON, status.UnresolvedThreads, pr.UpdatedAt, pendingSince, status.MergeSHA)
 		if err != nil {
 			return err

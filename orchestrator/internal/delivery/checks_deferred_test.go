@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // At the second ask about a deferred check, once the pull request is open,
@@ -60,7 +61,10 @@ func TestGoldenDeferredChecks(t *testing.T) {
 	policy.asked["gh workflow run bench.yml"] = map[string]int64{"h": 7}
 	policy.asks[7] = &dischargeAsk{}
 	goldenTexts(t, "deferred-checks", [][2]string{
-		{"wake", deferredWakeLine(anchor, asked)},
+		{"wake", deferredWakeLine(anchor, asked, true)},
+		{"wake-without-run-workflow", deferredWakeLine(anchor, asked, false)},
+		{"wake-asked-again", deferredWakeLine(anchor, ChecksAsked{Turn: 42, Discharge: asked.Discharge, Check: asked.Check[:1],
+			PendingOn: []string{"wfd_1"}}, true)},
 		{"item-conducted", deferredItem(s, "h").Detail},
 		{"item-no-conductor", deferredItem(policy, "h").Detail},
 		{"escalation", deferredEscalation(s, "h", true)["message"].(string)},
@@ -124,7 +128,7 @@ func TestADischargeEscalationNamesTheOpenAskThatSettlesIt(t *testing.T) {
 		return escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: detail})
 	}
 	const settles = "A backed decide_checks answer to the open second checks ask (runId run_impl, turn 42, ask " + key +
-		") at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it. " +
+		") at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it; so does pending on the run_workflow dispatch you started for a check, still running (dude asks again when it ends). " +
 		"Waive is for a check that was not kept; a reject still goes to the person."
 	d := deferredEscalation(overdue(), "h", true)
 	if got := fmt.Sprint(d["asks"]); got != fmt.Sprint([]DischargeOpenAsk{{"run_impl", 42, key}}) {
@@ -180,7 +184,58 @@ func TestADischargeEscalationNamesOnlyItsOwnCurrentAsk(t *testing.T) {
 	s.asks[11].Overdue = true
 	l := escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: deferredEscalation(s, "h", true)})
 	if !strings.Contains(l, "A backed decide_checks answer to each open second checks ask (runId run_impl, turn 42, ask k7; runId run_impl, turn 43, ask k11)") ||
-		!strings.Contains(l, "keep the checks, then answer each.") {
+		!strings.Contains(l, "keep the checks, then answer each;") {
 		t.Errorf("the wake for two asks:\n%s", l)
+	}
+}
+
+// A pending answer is the latest said about its check only until a newer
+// one: a later backed or reject answer replaces it, so the check stands
+// kept or rejected, not pending on the old dispatch. While pending, the
+// gate's timer is the pending bound, not the ask's (long past) deadline.
+func TestANewerAnswerReplacesAPendingOne(t *testing.T) {
+	until := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	state := func() *deferredState {
+		s := newDeferredState()
+		s.conducted = true
+		s.checks = []deferredCheck{{RunID: "run_impl", Turn: 42, Command: "bench", Reason: "later"}}
+		s.asked["bench"] = map[string]int64{"h": 7}
+		s.asks[7] = &dischargeAsk{Key: "k7", RunID: "run_impl", Turn: 42, Overdue: true, Deadline: until.Add(-24 * time.Hour)}
+		s.answer(7, "h", []ConductedCheck{{Command: "bench", Verdict: VerdictPending, DispatchID: "wfd_1", Reason: "running"}},
+			map[string]time.Time{"wfd_1": until})
+		return s
+	}
+	s := state()
+	if got := s.standing(s.checks[0], "h"); got != deferredPending {
+		t.Fatalf("pending: %s", got)
+	}
+	if got := s.deadline("h"); !got.Equal(until) {
+		t.Errorf("the timer while pending: %v, want the pending bound %v", got, until)
+	}
+	if s.asks[7].Answered {
+		t.Error("a pending answer answered the ask")
+	}
+	for verdict, want := range map[string]string{VerdictBacked: deferredKept, VerdictReject: deferredRejected} {
+		s := state()
+		s.answer(7, "h", []ConductedCheck{{Command: "bench", Verdict: verdict, Reason: "wfd_1 completed"}}, nil)
+		if _, ok := s.pending["bench"]; ok {
+			t.Errorf("%s left the check pending", verdict)
+		}
+		// The old dispatch ending changes nothing now.
+		for c, p := range s.pending {
+			p.Ended = true
+			s.pending[c] = p
+		}
+		if got := s.standing(s.checks[0], "h"); got != want {
+			t.Errorf("%s after pending: %s, want %s", verdict, got, want)
+		}
+	}
+	// A newer ask at these heads (the re-ask): pending on the older one
+	// holds nothing; that ask's own deadline does.
+	s = state()
+	s.asked["bench"]["h"] = 9
+	s.asks[9] = &dischargeAsk{Key: "k7", RunID: "run_impl", Turn: 42, Deadline: until.Add(-time.Hour)}
+	if got := s.standing(s.checks[0], "h"); got != deferredAsked {
+		t.Errorf("re-asked: %s", got)
 	}
 }

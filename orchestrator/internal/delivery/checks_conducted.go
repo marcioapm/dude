@@ -44,8 +44,12 @@ const (
 	VerdictPreexisting  = "preexisting"
 	VerdictDeferred     = "deferred"
 	VerdictReject       = "reject"
-	MissingNone         = "none"
-	MissingFound        = "missing"
+	// VerdictPending: at a second ask only, a deferred check whose
+	// run_workflow dispatch (DispatchID) is still running. The ask waits
+	// on that dispatch, and is asked again when it ends (checks_deferred).
+	VerdictPending = "pending"
+	MissingNone    = "none"
+	MissingFound   = "missing"
 )
 
 // ChecksAnswerWait is how long the gate waits for the conductor's verdict
@@ -81,6 +85,9 @@ type ChecksAsked struct {
 	// the pull request is open (AskDeferredTx): each check's Result is
 	// CheckDeferred, its Evidence the conductor's reason for deferring it.
 	Discharge *ChecksDischarge `json:"discharge,omitempty"`
+	// PendingOn: a second ask asked again, on the same key and heads,
+	// because dispatches pending answers waited on ended (their ids).
+	PendingOn []string `json:"pendingOn,omitempty"`
 }
 
 // ConductedCheck is the conductor's verdict on one reported check.
@@ -90,6 +97,8 @@ type ConductedCheck struct {
 	Reason  string `json:"reason"`
 	// The waiver's cursor a same_as_waived verdict cites.
 	WaiverCursor int64 `json:"waiverCursor,omitempty"`
+	// The running run_workflow dispatch a pending verdict waits on.
+	DispatchID string `json:"dispatchId,omitempty"`
 }
 
 // ConductedMissing is the conductor's verdict on whether a check is
@@ -311,13 +320,17 @@ func checkVerdicts(asked *ChecksAsked, in DecideChecks) error {
 		case CheckDeferred:
 			// The second ask, once the pull request is open: the later
 			// phase has come, so deferring again is no verdict. Backed
-			// cites the evidence it was kept by.
-			allowed = []string{VerdictBacked, VerdictReject}
+			// cites the evidence it was kept by; pending names the
+			// running dispatch that will (checked by conductDischargeTx).
+			allowed = []string{VerdictBacked, VerdictReject, VerdictPending}
 		case CheckPass:
 		default:
 			allowed = []string{VerdictReject}
 		}
 		if !slices.Contains(allowed, v.Verdict) {
+			if v.Verdict == VerdictPending && asked.Discharge == nil && c.Result == CheckNotRun {
+				return refusef(rChecksPendingFirstAsk, c.Command)
+			}
 			return refusef(rChecksVerdictNotAllowed, v.Verdict, c.Command, c.Result, strings.Join(allowed, ", "))
 		}
 		if v.Verdict == VerdictPreexisting && len(asked.Bases) == 0 {
