@@ -40,6 +40,9 @@ checks:
 - This block reports your checks to people; before publishing, the commands this Run and its subagents ran after your latest commit, with how each ended, are what backs it. A report that is missing, unparseable or not backed comes back to you. With no conductor deciding the delivery, dude says visibly that the checks were not verified.
 - A check that fails for a reason you believe predates your change (missing generated code, a dependency, an error count that was there before): show it. Run the same command in a separate checkout (for example a git worktree) of the commit of the target branch this task builds on, the merge base of your starting commit and that branch, and report `fail` with both results in `evidence`. Not the commit you started from and not with your change set aside: that commit holds this task's earlier work. dude passes it only when the recorded output shows the same failure at the task's base and none in files this task changed; a failure the task brought in must be fixed.
 - Manual or browser checks of how the interface behaves are the tester's: report them `not-run` with that reason, and do not work around a missing browser.
+{{if .Granted "!run_workflow" "!github_check_log" -}}
+{{template "contracts/workflow-check" .}}
+{{end -}}
 {{if or .Child (.Granted "ask_conductor") -}}
 {{template "contracts/failed-check" .}}
 {{- end}}

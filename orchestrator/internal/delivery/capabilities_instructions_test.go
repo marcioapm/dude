@@ -513,3 +513,36 @@ func TestThePeersAndSmallestProcessLinesFollowTheirTools(t *testing.T) {
 		}
 	}
 }
+
+// A Run without GitHub is told so, and how to report what only a workflow
+// can run; a Run with GitHub (the conductor, the brainstorm) is not, nor is
+// a writer granted a GitHub tool.
+func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
+	const none = "This Run has no GitHub access:"
+	const check = "A check only a GitHub workflow can run"
+	for _, role := range PromptRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
+		hasGitHub := defaults.Tool("run_workflow") || defaults.Tool("github_check_log")
+		writer := role == "implementer" || role == "fixer" || role == "simplifier"
+		for name, in := range instructionRuns(role, &defaults) {
+			got := Instructions(role, "correctness", in)
+			if strings.Contains(got, none) == hasGitHub {
+				t.Errorf("%s (GitHub %v): told it has no GitHub %v", name, hasGitHub, !hasGitHub)
+			}
+			if strings.Contains(got, check) != (writer && !hasGitHub) {
+				t.Errorf("%s: workflow-only check line %v", name, !(writer && !hasGitHub))
+			}
+		}
+		if role == RoleConductor || role == RoleBrainstorm {
+			if !hasGitHub {
+				t.Errorf("%s: its defaults grant no GitHub", role)
+			}
+			continue
+		}
+		withGitHub := capabilities.Of(append(slices.Clone(capabilities.Defaults[toolRoleOf(role)]), capabilities.GitHubRead)...)
+		got := Instructions(role, "correctness", InstructionsInput{Tools: true, CLI: true, Grants: &withGitHub})
+		if strings.Contains(got, none) || strings.Contains(got, check) {
+			t.Errorf("%s granted GitHub reads: still told it has no GitHub", role)
+		}
+	}
+}

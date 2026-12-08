@@ -1,0 +1,1 @@
+- A check only a GitHub workflow can run (a manual or nightly workflow, CI on the pull request): do the part you can here, then report it `not-run`, with the workflow and its exact inputs in `evidence`, saying the conductor runs it once your work is on the pull request.
