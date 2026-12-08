@@ -124,7 +124,7 @@ func TestADischargeEscalationNamesTheOpenAskThatSettlesIt(t *testing.T) {
 		return escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: detail})
 	}
 	const settles = "A backed decide_checks answer to the open second checks ask (runId run_impl, turn 42, ask " + key +
-		") at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it. " +
+		") at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it; so does pending on the run_workflow dispatch you started for a check, still running (dude asks again when it ends). " +
 		"Waive is for a check that was not kept; a reject still goes to the person."
 	d := deferredEscalation(overdue(), "h", true)
 	if got := fmt.Sprint(d["asks"]); got != fmt.Sprint([]DischargeOpenAsk{{"run_impl", 42, key}}) {
@@ -180,7 +180,7 @@ func TestADischargeEscalationNamesOnlyItsOwnCurrentAsk(t *testing.T) {
 	s.asks[11].Overdue = true
 	l := escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: deferredEscalation(s, "h", true)})
 	if !strings.Contains(l, "A backed decide_checks answer to each open second checks ask (runId run_impl, turn 42, ask k7; runId run_impl, turn 43, ask k11)") ||
-		!strings.Contains(l, "keep the checks, then answer each.") {
+		!strings.Contains(l, "keep the checks, then answer each;") {
 		t.Errorf("the wake for two asks:\n%s", l)
 	}
 }

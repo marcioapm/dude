@@ -393,3 +393,52 @@ func TestAPendingCheckWhoseRunDudeCannotSeeStillWaits(t *testing.T) {
 		t.Fatalf("%d pending-ended signals after the run completed, want 1", n)
 	}
 }
+
+// Pending after the ask's deadline, once the discharge escalation is
+// raised: it settles that escalation as a late backed answer does (no
+// person need settle a check whose run is still going), the task is back
+// in review, and the run's end asks the conductor again as before.
+func TestALatePendingAnswerSettlesTheDischargeEscalation(t *testing.T) {
+	w, task := pendingWorld(t)
+	_, _, key := w.secondAsk(task)
+	id, run := w.benchDispatched(task)
+	w.overdueDischarge(task)
+	if status, out := w.answerPending(task, key, id); status != 200 {
+		t.Fatalf("the late pending answer: %d %v", status, out)
+	}
+	w.until("the escalation settled", func() bool {
+		w.pump()
+		return w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND workflow_type = 'task.delivery' AND state ? 'escalation'`, task) == 0
+	})
+	if got := w.str(`SELECT COALESCE(string_agg(payload->>'action' || ': ' || (payload->>'note'), ' | '), '') FROM events
+		WHERE task_id = $1 AND event_type = 'task.decided'`, task); !strings.HasPrefix(got, "resolved: Resolved by the conductor's answer: every deferred check not kept") ||
+		!strings.Contains(got, "is pending on a workflow run still going") {
+		t.Errorf("the escalation's settling: %q", got)
+	}
+	if s := w.taskStatus(task); s != "review" {
+		t.Errorf("the task is %s once settled, want review", s)
+	}
+	for range 4 {
+		w.sync()
+		w.supervise()
+		w.reweigh(task)
+		w.pump()
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND workflow_type = 'task.delivery' AND state ? 'escalation'`, task); n != 0 {
+		t.Fatal("escalated again while pending")
+	}
+	if raised, asked := w.dischargeRaised(task); raised != 1 || asked != 0 {
+		t.Errorf("%d discharge escalations raised, %d asked of a person, want 1 and 0", raised, asked)
+	}
+	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", "success" })
+	w.until("the conductor asked again on the same ask", func() bool {
+		w.supervise()
+		w.sync()
+		w.pump()
+		return len(w.deferredWakes(task)) == 2
+	})
+	if status, out := w.answerAsk(task, key, delivery.VerdictBacked, "dispatch "+id+" of bench.yml completed: success"); status != 200 {
+		t.Fatalf("backed: %d %v", status, out)
+	}
+	w.untilReady(task, "ready to merge once kept")
+}

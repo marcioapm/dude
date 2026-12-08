@@ -815,8 +815,10 @@ func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *Checks
 // dischargeKeptTx says the open discharge escalation needs no person any
 // more: read from the stored gate facts as the weigh reads them (the
 // delivery's pull requests prIDs still open), every deferred check of the
-// attempt is kept at their heads (a backed answer there, however late).
-// why says so, for the record.
+// attempt is kept at their heads (a backed answer there, however late),
+// or every one not kept is pending on a dispatch still running
+// (deferredPending: a pending answer, however late). why says so, for the
+// record.
 func dischargeKeptTx(ctx context.Context, tx pgx.Tx, taskID string, prIDs []string) (kept bool, why string, err error) {
 	if len(prIDs) == 0 {
 		// None of the delivery's: nil would read every pull request of the task.
@@ -829,8 +831,19 @@ func dischargeKeptTx(ctx context.Context, tx pgx.Tx, taskID string, prIDs []stri
 		return false, "", err
 	}
 	id := headsID(gateHeads(open))
-	if len(c.deferred.outstanding(id)) > 0 {
-		return false, "", nil
+	// A check answered pending on a dispatch still running (however late)
+	// needs no person now either: dude asks the conductor again when it
+	// ends, and that ask's deadline, or the pending bound, holds.
+	var pending []deferredCheck
+	for _, ch := range c.deferred.outstanding(id) {
+		if c.deferred.standing(ch, id) != deferredPending {
+			return false, "", nil
+		}
+		pending = append(pending, ch)
+	}
+	if len(pending) > 0 {
+		return true, fmt.Sprintf("Resolved by the conductor's answer: every deferred check not kept at the pull requests' heads (%s) is pending on a workflow run still going, "+
+			"and dude asks the conductor again when it ends, so no person need settle it now.", strings.Join(deferredCommands(pending), ", ")), nil
 	}
 	if len(c.deferred.checks) == 0 {
 		return true, "Resolved: no deferred check is outstanding any more (a later turn ran it and the checks gate passed it), so no person need settle it.", nil
