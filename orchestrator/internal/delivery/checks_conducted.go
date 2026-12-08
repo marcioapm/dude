@@ -328,7 +328,7 @@ func checkVerdicts(asked *ChecksAsked, in DecideChecks) error {
 			allowed = []string{VerdictReject}
 		}
 		if !slices.Contains(allowed, v.Verdict) {
-			if v.Verdict == VerdictPending && asked.Discharge == nil {
+			if v.Verdict == VerdictPending && asked.Discharge == nil && c.Result == CheckNotRun {
 				return refusef(rChecksPendingFirstAsk, c.Command)
 			}
 			return refusef(rChecksVerdictNotAllowed, v.Verdict, c.Command, c.Result, strings.Join(allowed, ", "))

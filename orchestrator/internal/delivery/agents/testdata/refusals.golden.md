@@ -2006,3 +2006,7 @@ dispatch %s ran on %s, not on the task branch (%s) of a repository the ask names
 
 dispatch %s was sent before dude saw the pull request reach %s: dude cannot tell that its run is at this head, so it takes no pending on it. If the run predates this head, dispatch the workflow again, then answer pending with the new dispatch; if it ran this head, answer backed, citing it, once it ends
 
+## refusals/delivery/checks/pending-other-repo
+
+dispatch %s ran in %s, a repository whose pull request this ask names no head for (it asks at %s): it keeps nothing at these heads. Answer pending with a dispatch on the task branch of one of those, backed with evidence at the heads, or reject
+

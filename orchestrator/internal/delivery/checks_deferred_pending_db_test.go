@@ -3,10 +3,13 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/marciomartins/dude/orchestrator/internal/forge"
 )
 
 // pendingFixture is deferredFixture whose implementer deferred two checks
@@ -196,5 +199,93 @@ func TestTwoChecksPendingOnTwoDispatchesEndingTogether(t *testing.T) {
 	_, s = f.weigh("h1")
 	if it := deferredItem(s, headsID(map[string]string{"web": "h1"})); !it.OK {
 		t.Fatalf("the deferred item: %s", it.Detail)
+	}
+}
+
+// pendingEndedSignals counts the delivery's signals that a dispatch a
+// check is pending on has ended.
+func (f *deferredFixture) pendingEndedSignals() int {
+	return countEvents(f.t, f.owner, `SELECT count(*) FROM workflow_signals WHERE workflow_run_id = 'wf_d' AND idempotency_key LIKE 'pending-ended:%'`)
+}
+
+// A dispatch whose POST GitHub refused (failed: no workflow ran) or that
+// dude ends unknown when the POST fails otherwise has ended for a check
+// pending on it (were it pending while reserved): the delivery weighs
+// again at once, and the weigh asks again. One that was never sent goes
+// from the table, and so ends it too.
+func TestADispatchEndedByItsPostEndsAPendingCheck(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		posted bool
+		err    error
+	}{
+		{"refused", true, &forge.Error{Status: 422, Message: "Unexpected inputs"}},
+		{"unknown", true, errors.New("connection reset")},
+		{"not sent", false, errors.New("no token")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPendingFixture(t)
+			f.exec(`UPDATE workflow_dispatches SET state = 'dispatching', run_id = NULL WHERE id = 'wfd_e2e'`)
+			key := f.ask("h1")
+			if err := f.decide(key, [3]string{"bench", VerdictBacked, ""}, [3]string{"e2e", VerdictPending, "wfd_e2e"}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := f.app.InOrg(ctx, f.org, func(tx pgx.Tx) error {
+				_, err := EndDispatchTx(ctx, tx, DispatchCheck{id: "wfd_e2e", ref: RunRef{Org: f.org, ProjectID: "prj_d", TaskID: "wi_d", RunID: "run_c"},
+					workflow: "e2e.yml", branch: "dude/wi_d/attempt-1"}, DispatchDone{Posted: c.posted}, c.err)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.pendingEndedSignals(); n != 1 {
+				t.Fatalf("%d pending-ended signals, want 1", n)
+			}
+			if asked, _ := f.weigh("h1"); !asked {
+				t.Fatal("not asked again once the dispatch ended")
+			}
+		})
+	}
+}
+
+// Failed reads of a pending check's run end nothing: DispatchFailedTx
+// counts them up to cannot_see, and no signal says the dispatch ended.
+func TestFailedSupervisorPassesEndNoPendingCheck(t *testing.T) {
+	f := newPendingFixture(t)
+	key := f.ask("h1")
+	if err := f.decide(key, [3]string{"bench", VerdictBacked, ""}, [3]string{"e2e", VerdictPending, "wfd_e2e"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for range DispatchCannotSeeReads + 1 {
+		if err := f.app.InOrg(ctx, f.org, func(tx pgx.Tx) error {
+			return DispatchFailedTx(ctx, tx, f.org, "wfd_e2e", errors.New("settle failed"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countEvents(t, f.owner, `SELECT count(*) FROM workflow_dispatches WHERE id = 'wfd_e2e' AND outcome = 'cannot_see'`); n != 1 {
+		t.Fatal("not cannot_see after the failed passes")
+	}
+	if n := f.pendingEndedSignals(); n != 0 {
+		t.Fatalf("%d pending-ended signals after failed passes", n)
+	}
+	if asked, _ := f.weigh("h1"); asked {
+		t.Fatal("asked again on a run dude cannot see")
+	}
+}
+
+// Pending on a dispatch in a repository the ask names no head for is
+// refused, naming the repositories it asks at.
+func TestPendingOnAnotherRepositorysDispatchIsRefused(t *testing.T) {
+	f := newPendingFixture(t)
+	f.exec(`INSERT INTO repositories (id, organization_id, project_id, name, url, default_branch) VALUES ('repo_api', $1, 'prj_d', 'api', 'git://x/api.git', 'main')`, f.org)
+	f.exec(`INSERT INTO workflow_dispatches (id, organization_id, task_id, repository_id, workflow, ref, state, run_id)
+		VALUES ('wfd_api', $1, 'wi_d', 'repo_api', 'e2e.yml', 'dude/wi_d/attempt-1', 'bound', 3)`, f.org)
+	key := f.ask("h1")
+	var r Refusal
+	if err := f.decide(key, [3]string{"bench", VerdictBacked, ""}, [3]string{"e2e", VerdictPending, "wfd_api"}); !errors.As(err, &r) ||
+		r.Msg != fmt.Sprintf(rChecksPendingOtherRepo, "wfd_api", "api", "web") {
+		t.Fatalf("pending on another repository's dispatch: %v", err)
 	}
 }

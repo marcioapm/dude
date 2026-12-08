@@ -61,7 +61,10 @@ func TestGoldenDeferredChecks(t *testing.T) {
 	policy.asked["gh workflow run bench.yml"] = map[string]int64{"h": 7}
 	policy.asks[7] = &dischargeAsk{}
 	goldenTexts(t, "deferred-checks", [][2]string{
-		{"wake", deferredWakeLine(anchor, asked)},
+		{"wake", deferredWakeLine(anchor, asked, true)},
+		{"wake-without-run-workflow", deferredWakeLine(anchor, asked, false)},
+		{"wake-asked-again", deferredWakeLine(anchor, ChecksAsked{Turn: 42, Discharge: asked.Discharge, Check: asked.Check[:1],
+			PendingOn: []string{"wfd_1"}}, true)},
 		{"item-conducted", deferredItem(s, "h").Detail},
 		{"item-no-conductor", deferredItem(policy, "h").Detail},
 		{"escalation", deferredEscalation(s, "h", true)["message"].(string)},

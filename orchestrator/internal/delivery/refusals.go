@@ -270,6 +270,7 @@ const (
 	rChecksPendingNoDispatch                = "pending for %q needs dispatchId: the run_workflow dispatch you started for it, still running on the ask's heads"
 	rChecksPendingNoSuchDispatch            = "%q is not a run_workflow dispatch of this task: pending names one you started for this task (pull_requests lists them)"
 	rChecksPendingNotAtHeads                = "dispatch %s ran on %s, not on the task branch (%s) of a repository the ask names heads for: it keeps nothing at these heads. Answer backed with evidence at the heads, or reject"
+	rChecksPendingOtherRepo                 = "dispatch %s ran in %s, a repository whose pull request this ask names no head for (it asks at %s): it keeps nothing at these heads. Answer pending with a dispatch on the task branch of one of those, backed with evidence at the heads, or reject"
 	rChecksPendingOlderHead                 = "dispatch %s was sent before dude saw the pull request reach %s: dude cannot tell that its run is at this head, so it takes no pending on it. If the run predates this head, dispatch the workflow again, then answer pending with the new dispatch; if it ran this head, answer backed, citing it, once it ends"
 	rChecksPendingEnded                     = "dispatch %s has ended (%s): it is not pending. Read its outcome and answer backed, citing it, or reject"
 	rChecksPendingAgain                     = "this ask was answered pending on dispatch %s already, and dude asked again when it ended: answer backed, citing its outcome, or reject"

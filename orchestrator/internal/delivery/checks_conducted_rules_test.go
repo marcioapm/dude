@@ -37,6 +37,14 @@ func TestCheckVerdictsPendingOnlyAtASecondAsk(t *testing.T) {
 	if err := checkVerdicts(first, in); err == nil || !strings.Contains(err.Error(), "pending is only for a deferred check at a second checks wake") {
 		t.Fatalf("pending at a first ask: %v", err)
 	}
+	// For a pass or a fail at a first ask, pending is just no verdict:
+	// the refusal names the ones there are.
+	for result, want := range map[string]string{CheckPass: "backed, unbacked", CheckFail: "preexisting, reject"} {
+		other := &ChecksAsked{Check: []Check{{Command: "gh workflow run bench.yml", Result: result}}}
+		if err := checkVerdicts(other, in); err == nil || !strings.Contains(err.Error(), "is not a verdict for") || !strings.Contains(err.Error(), want) {
+			t.Errorf("pending for a %s: %v", result, err)
+		}
+	}
 	second := &ChecksAsked{Check: []Check{{Command: "gh workflow run bench.yml", Result: CheckDeferred}}, Discharge: &ChecksDischarge{Key: "k"}}
 	if err := checkVerdicts(second, in); err != nil {
 		t.Fatalf("pending at a second ask: %v", err)

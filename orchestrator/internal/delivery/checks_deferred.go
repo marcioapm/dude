@@ -88,7 +88,6 @@ type dischargeAsk struct {
 	Turn              int64
 	Deadline          time.Time
 	Overdue, Answered bool
-	Heads             map[string]string
 }
 
 // pendingAnswer is a pending verdict at a second ask: the check waits on
@@ -209,7 +208,7 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 				// command, changes nothing.
 			}
 		case EvRunChecksAsked:
-			s.asks[cursor] = &dischargeAsk{Key: dis.Key, RunID: runID, Turn: p.Turn, Deadline: p.Deadline, Overdue: overdue, Heads: dis.Heads}
+			s.asks[cursor] = &dischargeAsk{Key: dis.Key, RunID: runID, Turn: p.Turn, Deadline: p.Deadline, Overdue: overdue}
 			for _, c := range p.Checks {
 				command := strings.TrimSpace(c.Command)
 				if s.asked[command] == nil {
@@ -502,7 +501,7 @@ func askDeferredTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads map
 		return false, err
 	}
 	// Marked asked, as the next read would read it (cursor -1: this ask).
-	s.asks[-1] = &dischargeAsk{Key: key, RunID: anchor.RunID, Turn: anchor.Turn, Deadline: asked.Deadline, Heads: heads}
+	s.asks[-1] = &dischargeAsk{Key: key, RunID: anchor.RunID, Turn: anchor.Turn, Deadline: asked.Deadline}
 	for _, c := range ask {
 		if s.asked[c.Command] == nil {
 			s.asked[c.Command] = map[string]int64{}
@@ -527,7 +526,11 @@ func recordDischargeAskTx(ctx context.Context, tx pgx.Tx, org, taskID string, an
 	if _, err := ledger.Append(ctx, tx, ref.Event(EvRunChecksAsked, ledger.ActorSystem, payload)); err != nil {
 		return err
 	}
-	_, err := RecordWakeTx(ctx, tx, org, taskID, WakeChecks, wakeKey, deferredWakeLine(anchor, *asked))
+	dispatches, err := conductorMayTx(ctx, tx, org, taskID, "run_workflow")
+	if err != nil {
+		return err
+	}
+	_, err = RecordWakeTx(ctx, tx, org, taskID, WakeChecks, wakeKey, deferredWakeLine(anchor, *asked, dispatches))
 	return err
 }
 
@@ -613,7 +616,8 @@ func reaskPendingTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads ma
 // answer, the heads, and one line per check with the conductor's own
 // reason for deferring it. Asked again at a pending dispatch's end, it
 // names the dispatch.
-func deferredWakeLine(anchor deferredCheck, asked ChecksAsked) string {
+// Pending is offered only to a conductor that may dispatch (run_workflow).
+func deferredWakeLine(anchor deferredCheck, asked ChecksAsked, dispatches bool) string {
 	type check struct{ Command, Reason string }
 	checks := make([]check, len(asked.Check))
 	for i, c := range asked.Check {
@@ -626,10 +630,11 @@ func deferredWakeLine(anchor deferredCheck, asked ChecksAsked) string {
 	return render(checksDeferredWake, struct {
 		RunID, Heads, Ask, Wait, PendingOn string
 		Ended                              int
+		Dispatches                         bool
 		Turn                               int64
 		Checks                             []check
 	}{anchor.RunID, strings.Join(heads, ", "), asked.Discharge.Key, ChecksWaitWords(), strings.Join(asked.PendingOn, " and "),
-		len(asked.PendingOn), anchor.Turn, checks})
+		len(asked.PendingOn), dispatches, anchor.Turn, checks})
 }
 
 // deliveryHeadsTx is the task's delivery (nil for none) and the heads of
@@ -800,7 +805,9 @@ func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *Checks
 		branch = d.Branch(taskID)
 	}
 	switch {
-	case !inAsk || branch == "" || ref != branch:
+	case !inAsk:
+		return time.Time{}, refusef(rChecksPendingOtherRepo, c.DispatchID, repo, strings.Join(slices.Sorted(maps.Keys(asked.Discharge.Heads)), ", "))
+	case branch == "" || ref != branch:
 		return time.Time{}, refusef(rChecksPendingNotAtHeads, c.DispatchID, ref, branch)
 	case seen != nil && at.Before(*seen):
 		return time.Time{}, refusef(rChecksPendingOlderHead, c.DispatchID, short(head))

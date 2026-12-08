@@ -412,19 +412,33 @@ func postRefused(err error) bool {
 // unknown, "may or may not", never sent again; the call's refusal is what
 // tells the conductor (its outcome is marked told, no wake besides).
 func EndDispatchTx(ctx context.Context, tx pgx.Tx, c DispatchCheck, done DispatchDone, err error) (error, error) {
+	// Ended, a check answered pending on it (were it listed meanwhile)
+	// is asked about again.
+	ended := DispatchRow{ID: c.id, taskID: c.ref.TaskID}
 	if !done.Posted {
 		_, derr := tx.Exec(ctx, `DELETE FROM workflow_dispatches WHERE id = $1 AND state = $2`, c.id, DispatchDispatching)
+		if derr == nil {
+			derr = pendingDispatchEndedTx(ctx, tx, c.ref.Org, ended)
+		}
 		return err, derr
 	}
 	said := clip(oneLine(err.Error()), 1000)
 	if postRefused(err) {
 		_, uerr := tx.Exec(ctx, `UPDATE workflow_dispatches SET state = $2, last_error = $3, reason = 'GitHub refused the dispatch'
 			WHERE id = $1 AND state = $4`, c.id, DispatchFailed, said, DispatchDispatching)
+		if uerr == nil {
+			ended.State = DispatchFailed
+			uerr = pendingDispatchEndedTx(ctx, tx, c.ref.Org, ended)
+		}
 		return refusef(rGithubDidNotDo, err), uerr
 	}
 	_, uerr := tx.Exec(ctx, `UPDATE workflow_dispatches SET state = $2, outcome = $2, woken_outcome = $2,
 			reason = $3, last_error = $4
 		WHERE id = $1 AND state = $5`, c.id, DispatchUnknown, dispatchMaybe, said, DispatchDispatching)
+	if uerr == nil {
+		ended.State, ended.Outcome = DispatchUnknown, DispatchUnknown
+		uerr = pendingDispatchEndedTx(ctx, tx, c.ref.Org, ended)
+	}
 	if uerr != nil {
 		return err, uerr
 	}
@@ -478,6 +492,9 @@ func RecordDispatchTx(ctx context.Context, tx pgx.Tx, org string, c DispatchChec
 			return DispatchRecorded{}, err
 		}
 		d.State, d.Outcome, d.Reason = DispatchUnknown, DispatchUnknown, dispatchNoRunID
+		if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
+			return DispatchRecorded{}, err
+		}
 		if !late {
 			if err := deliverDispatchTx(ctx, tx, org, d); err != nil {
 				return DispatchRecorded{}, err
@@ -756,9 +773,8 @@ func DispatchFailedTx(ctx context.Context, tx pgx.Tx, org, id string, err error)
 		WHERE id = $1`, d.ID, d.FailedRead, d.failing, d.LastError, d.Outcome, d.readAfter); err != nil {
 		return err
 	}
-	if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
-		return err
-	}
+	// No pendingDispatchEndedTx: a failed read ends nothing (at most
+	// cannot_see, which is no end for a check pending on the run).
 	return deliverDispatchTx(ctx, tx, org, d)
 }
 
@@ -825,6 +841,12 @@ func seen(d *DispatchRow, r forge.RunState, now time.Time) {
 // a conductor's defaults when it has none) is granted github_branch_runs,
 // which the wake of an unknown run points to.
 func conductorMayReadBranchRunsTx(ctx context.Context, tx pgx.Tx, org, taskID string) (bool, error) {
+	return conductorMayTx(ctx, tx, org, taskID, "github_branch_runs")
+}
+
+// conductorMayTx: the task's conductor (as conductorMayReadBranchRunsTx
+// reads it) is granted tool.
+func conductorMayTx(ctx context.Context, tx pgx.Tx, org, taskID, tool string) (bool, error) {
 	a := capabilities.Agent{Role: RoleConductor, Org: org}
 	err := tx.QueryRow(ctx, `SELECT COALESCE(r.id, ''), t.project_id FROM tasks t LEFT JOIN LATERAL (SELECT id FROM runs
 		WHERE task_id = t.id AND role = $2 ORDER BY created_at DESC LIMIT 1) r ON true WHERE t.id = $1`, taskID, RoleConductor).
@@ -833,7 +855,7 @@ func conductorMayReadBranchRunsTx(ctx context.Context, tx pgx.Tx, org, taskID st
 		return false, err
 	}
 	grants, err := capabilities.Resolve(ctx, tx, a)
-	return err == nil && grants.Tool("github_branch_runs"), err
+	return err == nil && grants.Tool(tool), err
 }
 
 type workflowFacts struct {
