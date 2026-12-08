@@ -469,6 +469,11 @@ export function SettingsGallerySection({ mode }: { readonly mode: PaneMode }) {
           <ReviewerDemo />
         </Panes>
       </Block>
+      <Block id="s-pr-checks" title="PullRequestPanel: a long list of checks" note="Skipped checks ran nothing: never a row, counted after the line in muted ink, their names in its title. Of the checks that ran, eight show, what needs looking at first — failed, stopped short, running, passed — and the rest open in place behind Show N more (“passing” when that is all they are).">
+        <Panes mode={mode}>
+          <ChecksDemo />
+        </Panes>
+      </Block>
       <Block id="s-pr-conflict" title="PullRequestPanel: a conflict with its base" note="The base by name, in mono. For the owner the line ends in Resolve conflicts; while dude resolves it the line says so, attention-toned, and offers nothing; anyone else reads whom it waits on.">
         <Panes mode={mode}>
           <ConflictDemo />
@@ -587,6 +592,43 @@ function ReviewerDemo() {
             { login: "acme/platform", state: "REQUESTED", team: true },
           ] }}
         factActions={{ reviews: <Button size="sm" variant="quiet">Request review</Button> }} />
+    </Col>
+  );
+}
+
+/** A monorepo's CI: most jobs skipped by path filters, two failing, one cancelled, two still running. */
+const MANY_CHECKS = [
+  ...["webhooker", "previewer", "exporter", "notifyman", "scheduler", "engine", "collector", "transformer", "lakeman", "backup"].map((name) => ({ name, status: "completed", conclusion: "skipped" })),
+  ...Array.from({ length: 6 }, (_, i) => ({ name: `web / unit tests (shard ${i + 1}/6)`, status: "completed", conclusion: "success", durationMs: 380_000 + i * 21_000 })),
+  { name: "web / e2e (chromium)", status: "in_progress", conclusion: null },
+  { name: "check-sql", status: "completed", conclusion: "failure", durationMs: 73_000 },
+  { name: "web / static checks", status: "completed", conclusion: "success", durationMs: 328_000 },
+  { name: "integration", status: "completed", conclusion: "failure", durationMs: 43_000 },
+  { name: "build-images", status: "queued", conclusion: null },
+  { name: "plan", status: "completed", conclusion: "success", durationMs: 109_000 },
+  { name: "Scan", status: "completed", conclusion: "success", durationMs: 56_000 },
+  { name: "CodeRabbit", status: "completed", conclusion: "neutral" },
+  { name: "deploy-preview", status: "completed", conclusion: "cancelled" },
+].map((c) => ({ ...c, url: "#" }));
+/** Nothing failed or running, one cancelled: not green. */
+const STOPPED_CHECKS = [
+  { name: "lint", status: "completed", conclusion: "success", durationMs: 41_000 },
+  { name: "deploy-preview", status: "completed", conclusion: "cancelled" },
+  { name: "web", status: "completed", conclusion: "skipped" },
+];
+/** Every job filtered out by path. */
+const SKIPPED_CHECKS = ["webhooker", "previewer", "exporter"].map((name) => ({ name, status: "completed", conclusion: "skipped" }));
+
+function ChecksDemo() {
+  return (
+    <Col>
+      <Label>Two failing, one cancelled, two running, the rest behind Show more</Label>
+      <PullRequestPanel pr={{ number: 6158, url: "#", title: "Scheduler retries a lost lease once", repositoryName: "control-plane", headBranch: "dude/cp-41/attempt-1",
+        state: "open", review: "pending", baseBranch: "main", mergeable: "clean", checks: MANY_CHECKS }} />
+      <Label>Finished, one cancelled</Label>
+      <PullRequestPanel pr={{ number: 6159, url: "#", title: "Docs for the lease retry", repositoryName: "control-plane", state: "open", review: "pending", checks: STOPPED_CHECKS }} />
+      <Label>Every check skipped</Label>
+      <PullRequestPanel pr={{ number: 6160, url: "#", title: "README typo", repositoryName: "control-plane", state: "open", review: "pending", checks: SKIPPED_CHECKS }} />
     </Col>
   );
 }

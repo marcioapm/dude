@@ -101,6 +101,25 @@
   flex: 1;
   min-width: 0;
 }
+/* "Show N more": under the rows, at their names' indent. */
+.checks li.moreRow {
+  padding-left: calc(12px + var(--ds-space-8));
+}
+.more {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-4);
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--ds-color-text-secondary);
+  cursor: pointer;
+}
+.more:hover {
+  color: var(--ds-color-text-strong);
+  text-decoration: underline;
+}
 /* What opens under a line (asking for a review): at its text's indent. */
 .under {
   display: flex;

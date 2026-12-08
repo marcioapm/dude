@@ -1,5 +1,5 @@
 import type { HTMLAttributes, ReactNode } from "react";
-import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
+import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prCheckRank, prCheckSkipped, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
 import { cx } from "../util/cx.ts";
 import { Icon, type IconName } from "../icons/index.tsx";
 import { Tooltip } from "../primitives/Tooltip.tsx";
@@ -58,12 +58,15 @@ export function prFacts(pr: PrChipPullRequest): string[] {
   if (pr.state === "merged") out.push("Merged");
   if (pr.state === "closed") out.push("Closed without merging");
   if (typeof pr.checks !== "string") {
-    const checks = prActualChecks(pr.checks);
+    // As the panel counts them: a skipped check ran nothing.
+    const checks = prActualChecks(pr.checks).filter((c) => !prCheckSkipped(c));
     const diagnostic = prCheckDiagnostic(pr.checks);
     const failing = checks.filter(prCheckFailed);
     const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
+    const passed = checks.filter((c) => prCheckRank(c) === 3).length;
     if (failing.length > 0) out.push(`Checks: ${failing.map((c) => c.name).join(", ")} failing`);
     else if (done < checks.length) out.push(`Checks: running (${done} of ${checks.length} done)`);
+    else if (passed < checks.length) out.push(`Checks: ${passed} of ${checks.length} passed`);
     else if (checks.length > 0) out.push(diagnostic ? `Checks: ${checks.length} readable passing` : `Checks: all ${checks.length} passing`);
     if (diagnostic) out.push(prCheckDiagnosticReason(diagnostic));
   } else {

@@ -1,5 +1,5 @@
-import type { HTMLAttributes, ReactNode } from "react";
-import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticFix, prCheckDiagnosticReason, prCheckFailed, prChecksSummary, prReviewSummary, reviewWords } from "@dude/domain";
+import { useState, type HTMLAttributes, type ReactNode } from "react";
+import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticFix, prCheckDiagnosticReason, prCheckRank, prCheckSkipped, prChecksSummary, prReviewSummary, reviewWords, type PrCheck } from "@dude/domain";
 import { cx } from "../util/cx.ts";
 import { formatDuration } from "../util/format.ts";
 import { Icon, type IconName } from "../icons/index.tsx";
@@ -67,48 +67,43 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
   // Checks: by name when the forge sent them, else the one word.
   if (typeof pr.checks !== "string") {
     // A diagnostic entry is no check: it is the warning below, not a row.
-    const checks = prActualChecks(pr.checks);
+    // A skipped one ran nothing: counted apart after the line, never a row.
+    const actual = prActualChecks(pr.checks);
+    const skipped = actual.filter(prCheckSkipped);
+    const checks = actual.filter((c) => !prCheckSkipped(c));
     const diagnostic = prCheckDiagnostic(pr.checks);
-    const failing = checks.filter(prCheckFailed);
-    const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
+    const ranked = (rank: number) => checks.filter((c) => prCheckRank(c) === rank).length;
+    const [failing, stopped, running, passed] = [ranked(0), ranked(1), ranked(2), ranked(3)];
     // None yet on this head (a fix just pushed): CI has not reported, which
-    // is not passing.
+    // is not passing. All skipped: CI reported, and nothing ran.
     const none = checks.length === 0;
     const summary = none
-      ? diagnostic ? "No checks could be read" : "No checks reported on this commit yet"
-      : failing.length > 0
-        ? `${failing.length} of ${checks.length} checks failing`
-        : done < checks.length
-          ? `Checks running · ${done} of ${checks.length} done`
-          : diagnostic ? `${checks.length} readable ${checks.length === 1 ? "check" : "checks"} passing` : `All ${checks.length} checks passing`;
-    // Green only when every check could be read.
-    const green = !none && failing.length === 0 && done === checks.length && !diagnostic;
+      ? diagnostic ? "No checks could be read" : skipped.length > 0 ? "No checks ran on this commit" : "No checks reported on this commit yet"
+      : failing > 0
+        ? `${failing} of ${checksWord(checks.length)} failing`
+        : running > 0
+          ? `Checks running · ${checks.length - running} of ${checks.length} done`
+          : stopped > 0
+            ? `${passed} of ${checksWord(checks.length)} passed`
+            : diagnostic ? `${checksWord(checks.length, "readable ")} passing` : `All ${checksWord(checks.length)} passing`;
+    // Green only when every check that ran passed and every check could be read.
+    const green = !none && passed === checks.length && !diagnostic;
     facts.push({
       kind: "checks",
-      tone: none && !diagnostic ? "neutral" : failing.length > 0 ? "bad" : green ? "ok" : "attention",
-      glyph: none ? "circle" : failing.length > 0 ? "circle-x" : done < checks.length || diagnostic ? "circle-dotted" : "circle-check",
-      text: <b>{summary}</b>,
-      children:
-        checks.length > 0 ? (
-          <ul className={styles["checks"]}>
-            {checks.map((c) => {
-              const bad = prCheckFailed(c);
-              const running = c.status.toLowerCase() !== "completed";
-              return (
-                <li key={c.name}>
-                  <Icon name={bad ? "cross" : running ? "circle-dotted" : "check"} size={12} className={cx(styles["glyph"], styles[bad ? "bad" : running ? "attention" : "ok"])} />
-                  <span className={styles["checkName"]}>{c.name}</span>
-                  {c.durationMs ? <span className={styles["muted"]}>{formatDuration(c.durationMs)}</span> : null}
-                  {c.url ? (
-                    <a href={c.url} target="_blank" rel="noreferrer">
-                      log
-                    </a>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        ) : undefined,
+      tone: none && !diagnostic ? "neutral" : failing > 0 ? "bad" : green ? "ok" : "attention",
+      // Once nothing runs, one stopped short is the rows' stop, not the running ring.
+      glyph: none ? "circle" : failing > 0 ? "circle-x" : green ? "circle-check" : stopped > 0 && running === 0 ? "stop" : "circle-dotted",
+      text: (
+        <>
+          <b>{summary}</b>
+          {skipped.length > 0 ? (
+            <span className={styles["muted"]} title={`Skipped: ${skipped.map((c) => c.name).join(", ")}`} data-testid="pr-checks-skipped">
+              {" "}· {skipped.length} skipped
+            </span>
+          ) : null}
+        </>
+      ),
+      children: checks.length > 0 ? <CheckRows checks={checks} /> : undefined,
     });
     if (diagnostic) {
       const fix = prCheckDiagnosticFix(diagnostic);
@@ -199,7 +194,7 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
           return (
             <li key={i} data-fact={f.kind}>
               <span className={styles["fact"]}>
-                <Icon name={f.glyph} size={14} className={cx(styles["glyph"], styles[f.tone])} />
+                <Icon name={f.glyph} size={14} className={cx(styles["glyph"], styles[f.tone])} data-tone={f.tone} />
                 <span className={styles["factText"]}>{f.text}</span>
                 {f.trailing}
                 {last && !quiet ? factActions?.[last] : null}
@@ -214,4 +209,72 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
       {note ? <p className={styles["note"]}>{note}</p> : null}
     </section>
   );
+}
+
+/** "1 check", "26 readable checks". */
+function checksWord(n: number, kind = ""): string {
+  return `${n} ${kind}${n === 1 ? "check" : "checks"}`;
+}
+
+/** How many check rows show before "Show N more". */
+export const CHECK_ROWS_SHOWN = 8;
+
+/** A row's mark, by its rank: failed, stopped short, running, passed. */
+const CHECK_MARK = [
+  { glyph: "cross", tone: "bad" },
+  { glyph: "stop", tone: "attention" },
+  { glyph: "circle-dotted", tone: "attention" },
+  { glyph: "check", tone: "ok" },
+] as const satisfies ReadonlyArray<{ glyph: IconName; tone: Tone }>;
+
+/**
+ * The checks that ran, what needs looking at first: failed, stopped short,
+ * running, passed (the forge's order within each). Eight show; the rest
+ * open in place behind "Show N more", and fold back with "Show fewer".
+ */
+function CheckRows({ checks }: { readonly checks: ReadonlyArray<PrCheck> }) {
+  const [open, setOpen] = useState(false);
+  const ordered = checks.map((c, i) => ({ c, i, rank: prCheckRank(c) })).sort((a, b) => a.rank - b.rank || a.i - b.i);
+  // Under the cap there is nothing to open, and a list that shrank under it
+  // and grew back comes back folded.
+  const expanded = open && ordered.length > CHECK_ROWS_SHOWN;
+  if (open && !expanded) setOpen(false);
+  const shown = expanded ? ordered : ordered.slice(0, CHECK_ROWS_SHOWN);
+  const hidden = ordered.slice(shown.length);
+  return (
+    <ul className={styles["checks"]}>
+      {shown.map(({ c, i, rank }) => {
+        const mark = CHECK_MARK[rank];
+        const word = checkRowWord(c, rank);
+        return (
+          <li key={i} data-rank={rank}>
+            <Icon name={mark.glyph} size={12} className={cx(styles["glyph"], styles[mark.tone])} data-tone={mark.tone} />
+            <span className={styles["checkName"]}>{c.name}</span>
+            {word ? <span className={styles["muted"]}>{word}</span> : c.durationMs ? <span className={styles["muted"]}>{formatDuration(c.durationMs)}</span> : null}
+            {c.url ? (
+              <a href={c.url} target="_blank" rel="noreferrer">
+                log
+              </a>
+            ) : null}
+          </li>
+        );
+      })}
+      {ordered.length > CHECK_ROWS_SHOWN ? (
+        <li className={styles["moreRow"]}>
+          <button type="button" className={styles["more"]} aria-expanded={expanded} onClick={() => setOpen(!expanded)} data-testid="pr-checks-more">
+            {expanded ? "Show fewer" : `Show ${hidden.length} more${hidden.every((h) => h.rank === 3) ? " passing" : ""}`}
+            <Icon name={expanded ? "chevron-up" : "chevron-down"} size={12} />
+          </button>
+        </li>
+      ) : null}
+    </ul>
+  );
+}
+
+/** Stopped short says how; not yet running says what it waits in (queued, waiting for an approval). */
+function checkRowWord(c: PrCheck, rank: number): string | null {
+  const status = c.status.toLowerCase();
+  if (rank === 1) return (c.conclusion ?? "").toLowerCase().replaceAll("_", " ");
+  if (rank === 2) return status === "in_progress" ? "running" : status.replaceAll("_", " ");
+  return null;
 }

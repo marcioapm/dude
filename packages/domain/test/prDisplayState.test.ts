@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CHECK_RUNS_FORBIDDEN, PR_DISPLAY_STATES, prActualChecks, prCheckDiagnostic, prCheckDiagnosticFix, prCheckDiagnosticReason, prCheckFailed, prCheckSchema, prChecksSummary, prDisplayState, prReviewSummary, type PrCheck, type PrDisplayInput } from "../src/hierarchy.ts";
+import { CHECK_RUNS_FORBIDDEN, PR_DISPLAY_STATES, prActualChecks, prCheckDiagnostic, prCheckDiagnosticFix, prCheckDiagnosticReason, prCheckFailed, prCheckRank, prCheckSchema, prCheckSkipped, prChecksSummary, prDisplayState, prReviewSummary, type PrCheck, type PrDisplayInput } from "../src/hierarchy.ts";
 
 const open = (over: Partial<PrDisplayInput> = {}): PrDisplayInput => ({ state: "open", checks: "passing", review: "approved", ...over });
 const check = (name: string, status: string, conclusion: string | null): PrCheck => ({ name, status, conclusion });
@@ -67,6 +67,21 @@ describe("prChecksSummary", () => {
       expect(prChecksSummary([check("e2e", "completed", c)])).toBe("pending");
       expect(prCheckFailed(check("e2e", "completed", c))).toBe(false);
     }
+  });
+});
+
+describe("prCheckSkipped and prCheckRank", () => {
+  test("only a finished run whose conclusion is skipped was skipped", () => {
+    expect(prCheckSkipped(check("lint", "completed", "skipped"))).toBe(true);
+    expect(prCheckSkipped(check("lint", "COMPLETED", "SKIPPED"))).toBe(true);
+    for (const c of ["success", "neutral", "failure", "cancelled", null]) expect(prCheckSkipped(check("lint", "completed", c))).toBe(false);
+    expect(prCheckSkipped(check("lint", "queued", "skipped"))).toBe(false);
+  });
+  test("failed, then stopped short, then running, then passed", () => {
+    for (const c of ["failure", "timed_out", "startup_failure"]) expect(prCheckRank(check("e2e", "completed", c))).toBe(0);
+    for (const c of ["cancelled", "action_required", "stale"]) expect(prCheckRank(check("e2e", "completed", c))).toBe(1);
+    for (const s of ["queued", "in_progress", "waiting"]) expect(prCheckRank(check("e2e", s, null))).toBe(2);
+    for (const c of ["success", "neutral", "skipped"]) expect(prCheckRank(check("e2e", "completed", c))).toBe(3);
   });
 });
 
