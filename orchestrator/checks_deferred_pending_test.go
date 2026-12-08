@@ -10,6 +10,7 @@ package orchestrator_test
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -322,5 +323,73 @@ func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 	}
 	if n := len(w.deferredWakes(task)); n != 2 {
 		t.Fatalf("%d second asks' wakes after the old run ended, want 2", n)
+	}
+}
+
+// pendingEndedSignals counts the task's delivery's signals that a
+// dispatch a check is pending on has ended.
+func (w *world) pendingEndedSignals(task string) int {
+	return w.count(`SELECT count(*) FROM workflow_signals s JOIN workflow_runs r ON r.id = s.workflow_run_id
+		WHERE r.task_id = $1 AND s.idempotency_key LIKE 'pending-ended:%'`, task)
+}
+
+// readsFailing has every read of GitHub run fail (502), or none.
+func (w *world) readsFailing(run int64, on bool) {
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = nil
+		if on {
+			path := fmt.Sprintf("/actions/runs/%d", run)
+			s.Intercept = func(r *http.Request) int {
+				if strings.Contains(r.URL.Path, path) {
+					return http.StatusBadGateway
+				}
+				return 0
+			}
+		}
+	})
+}
+
+// "Cannot see" is no end: three failed reads of a run still going mark
+// the dispatch cannot_see, and the run keeps going. The check pending on
+// it is not asked again nor escalated, and pending on it is still taken;
+// no signal says it ended. The run is seen again, then completes: then
+// dude asks again, once.
+func TestAPendingCheckWhoseRunDudeCannotSeeStillWaits(t *testing.T) {
+	w, task := pendingWorld(t)
+	_, _, key := w.secondAsk(task)
+	id, run := w.benchDispatched(task)
+	w.readsFailing(run, true)
+	for range delivery.DispatchCannotSeeReads {
+		w.supervise()
+	}
+	if o := w.str(`SELECT COALESCE(outcome, '') FROM workflow_dispatches WHERE id = $1`, id); o != delivery.DispatchCannotSee {
+		t.Fatalf("the dispatch's outcome after %d failed reads: %q", delivery.DispatchCannotSeeReads, o)
+	}
+	if status, out := w.answerPending(task, key, id); status != 200 {
+		t.Fatalf("pending on a run dude cannot see: %d %v", status, out)
+	}
+	w.askWaitPassed(task)
+	w.noDischargeWhile(task, "pending on a run dude cannot see")
+	if n := len(w.deferredWakes(task)); n != 1 {
+		t.Fatalf("%d second asks' wakes while the run cannot be seen, want 1", n)
+	}
+	if n := w.pendingEndedSignals(task); n != 0 {
+		t.Fatalf("%d pending-ended signals while the run cannot be seen", n)
+	}
+	w.readsFailing(run, false)
+	w.supervise()
+	if n := w.pendingEndedSignals(task); n != 0 {
+		t.Fatalf("%d pending-ended signals with the run in progress", n)
+	}
+	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", "success" })
+	w.until("the conductor asked again on the same ask", func() bool {
+		w.supervise()
+		w.sync()
+		w.pump()
+		return len(w.deferredWakes(task)) == 2
+	})
+	w.supervise()
+	if n := w.pendingEndedSignals(task); n != 1 {
+		t.Fatalf("%d pending-ended signals after the run completed, want 1", n)
 	}
 }

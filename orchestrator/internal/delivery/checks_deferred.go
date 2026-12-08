@@ -101,8 +101,8 @@ type pendingAnswer struct {
 	Dispatch  string
 	AskCursor int64
 	Until     time.Time
-	// Ended: the dispatch reached a terminal outcome (or is no longer
-	// followed); Overdue: Until has passed.
+	// Ended: the dispatch has ended (dispatchEndedSQL; cannot_see is no
+	// end) or is gone; Overdue: Until has passed.
 	Ended, Overdue bool
 }
 
@@ -272,8 +272,7 @@ func readPendingTx(ctx context.Context, tx pgx.Tx, s *deferredState) error {
 		return err
 	}
 	ended := map[string]bool{}
-	rows, err := tx.Query(ctx, `SELECT d.id, d.outcome IS NOT NULL OR d.state NOT IN ($2, $3)
-		FROM workflow_dispatches d WHERE d.id = ANY($1)`, ids, DispatchDispatching, DispatchBound)
+	rows, err := tx.Query(ctx, `SELECT d.id, `+dispatchEndedSQL+` FROM workflow_dispatches d WHERE d.id = ANY($1)`, ids)
 	if err != nil {
 		return err
 	}
@@ -771,11 +770,12 @@ func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *Checks
 	var repo, ref, state, outcome string
 	var at time.Time
 	var seen *time.Time
-	err := tx.QueryRow(ctx, `SELECT r.name, d.ref, d.state, COALESCE(d.outcome, ''), d.dispatched_at,
+	var ended bool
+	err := tx.QueryRow(ctx, `SELECT r.name, d.ref, d.state, COALESCE(d.outcome, ''), d.dispatched_at, `+dispatchEndedSQL+`,
 			(SELECT max(pr.head_seen_at) FROM pull_requests pr WHERE pr.task_id = d.task_id AND pr.repository_id = d.repository_id
 				AND pr.state IN ('open', 'draft'))
 		FROM workflow_dispatches d JOIN repositories r ON r.id = d.repository_id WHERE d.id = $1 AND d.task_id = $2`,
-		c.DispatchID, taskID).Scan(&repo, &ref, &state, &outcome, &at, &seen)
+		c.DispatchID, taskID).Scan(&repo, &ref, &state, &outcome, &at, &ended, &seen)
 	if db.IsNotFound(err) {
 		return time.Time{}, refusef(rChecksPendingNoSuchDispatch, c.DispatchID)
 	}
@@ -792,7 +792,9 @@ func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *Checks
 		return time.Time{}, refusef(rChecksPendingNotAtHeads, c.DispatchID, ref, branch)
 	case seen != nil && at.Before(*seen):
 		return time.Time{}, refusef(rChecksPendingOlderHead, c.DispatchID, short(head))
-	case outcome != "" || state != DispatchDispatching && state != DispatchBound:
+	case ended:
+		// cannot_see is no end: dude cannot read the run now, which may
+		// still be going.
 		return time.Time{}, refusef(rChecksPendingEnded, c.DispatchID, cmp.Or(outcome, state))
 	}
 	// Pending once per dispatch: refused when dude already asked this key

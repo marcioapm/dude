@@ -677,12 +677,27 @@ func SettleDispatchTx(ctx context.Context, tx pgx.Tx, org, id string, read Dispa
 	return deliverDispatchTx(ctx, tx, org, d)
 }
 
-// pendingDispatchEndedTx: d reached a terminal outcome while a deferred
-// check is answered pending on it (checks_deferred), so the delivery
-// waiting on its pull requests weighs readiness again (gateMoved), which
-// asks the conductor again on that ask. Once per outcome, as its wake.
+// dispatchEndedSQL (SQL, on workflow_dispatches d): the dispatch has
+// ended for a check pending on it: no longer reserved nor bound to a
+// running run, or its outcome completed or unknown. cannot_see is no end:
+// the run may still be going, and the next good read clears it; a run
+// that stays unseen holds the check until its bound (WaitMaxDeadline).
+// outcome is NULL while none: COALESCE, as NULL IN (...) is NULL.
+const dispatchEndedSQL = `(d.state NOT IN ('` + DispatchDispatching + `', '` + DispatchBound + `')
+	OR COALESCE(d.outcome, '') IN ('` + DispatchCompleted + `', '` + DispatchUnknown + `'))`
+
+// ended is dispatchEndedSQL on d as stored.
+func (d DispatchRow) ended() bool {
+	return d.State != DispatchDispatching && d.State != DispatchBound || d.Outcome == DispatchCompleted || d.Outcome == DispatchUnknown
+}
+
+// pendingDispatchEndedTx: d has ended (DispatchRow.ended) while a
+// deferred check is answered pending on it (checks_deferred), so the
+// delivery waiting on its pull requests weighs readiness again
+// (gateMoved), which asks the conductor again on that ask. Once per
+// outcome, as its wake.
 func pendingDispatchEndedTx(ctx context.Context, tx pgx.Tx, org string, d DispatchRow) error {
-	if d.Outcome == "" {
+	if !d.ended() {
 		return nil
 	}
 	var pending bool
