@@ -617,3 +617,20 @@ func TestWhoRunsAWorkflowOnlyCheckHoldsWithoutAConductor(t *testing.T) {
 		t.Error("the brainstorm is told a workflow is the conductor's alone")
 	}
 }
+
+// A reviewer says a workflow it could not run in its reply, not as a
+// finding (a finding goes to a fixer, who has no GitHub either); an
+// investigator says it in its report.
+func TestWhereAWorkflowNotRunIsSaid(t *testing.T) {
+	for role, want := range map[string]string{
+		"reviewer":     "Then say in your reply, not as a finding, that it was not run",
+		"investigator": "Then say in your report that it was not run",
+	} {
+		defaults := capabilities.Default(role)
+		for name, in := range instructionRuns(role, &defaults) {
+			if got := Instructions(role, "correctness", in); !strings.Contains(got, want) {
+				t.Errorf("%s: not told %q", name, want)
+			}
+		}
+	}
+}
