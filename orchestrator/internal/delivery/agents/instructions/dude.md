@@ -73,6 +73,9 @@ This Run has none of dude's tools: you cannot ask a person, read dude's memory o
 - You start in `/workspace`. Each repository of this Run is checked out under `/workspace/repos/`; the first message lists them, and which you may change.
 - Before you work in a repository, read its own notes for agents and contributors (for example `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, the README, and anything they point to) and follow them. The project knows its build better than you do.
 - Credentials stay outside your checkout. Do not look for them or put any in files.
+{{- if and (not (eq .Role "conductor" "brainstorm")) (.Granted "!run_workflow" "!github_check_log")}}
+- {{template "contracts/no-github" .}}
+{{- end}}
 
 ## When you finish
 - If your role changes code, commit in each repository you changed. Co-authored-by trailers for the task's people are added automatically: do not add, change or remove them.
