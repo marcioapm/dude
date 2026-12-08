@@ -14,7 +14,7 @@ import { Markdown } from "../src/components/Markdown.tsx";
 import { PersonAvatar, PersonAvatarStack } from "../src/components/PersonAvatar.tsx";
 import { PR_DISPLAY_SPECS, PrChip, prFacts, type PrChipPullRequest } from "../src/components/PrChip.tsx";
 import { ProjectAvatar } from "../src/components/ProjectAvatar.tsx";
-import { PullRequestPanel } from "../src/components/PullRequestPanel.tsx";
+import { CHECK_ROWS_SHOWN, PullRequestPanel } from "../src/components/PullRequestPanel.tsx";
 import { StatusBadge } from "../src/components/StatusBadge.tsx";
 import { StatusMark } from "../src/components/StatusMark.tsx";
 import { ICON_NAMES } from "../src/icons/index.tsx";
@@ -226,6 +226,56 @@ describe("PullRequestPanel", () => {
     const h = html(<PullRequestPanel pr={conflicting} conflict={{ waitingFor: "Ana Ribeiro" }} />);
     expect(baseLine(h)).toBe("Conflicts with mainWaiting for Ana Ribeiro");
     expect((h.match(/data-testid="pr-conflict-waiting"/g) ?? []).length).toBe(1);
+  });
+});
+
+describe("PullRequestPanel checks", () => {
+  type Check = { name: string; status: string; conclusion: string | null; durationMs?: number };
+  const done = (name: string, conclusion: string): Check => ({ name, status: "completed", conclusion });
+  const panel = (checks: Check[]) => html(<PullRequestPanel pr={{ number: 9, url: "#", title: "t", repositoryName: "r", state: "open", review: "pending", checks }} />);
+  const rows = (h: string) => [...h.matchAll(/<li data-rank="(\d)">([^]*?)<\/li>/g)].map((m) => ({ rank: Number(m[1]), text: text(m[2]!) }));
+  const line = (h: string) => { const at = h.indexOf('data-fact="checks">'); return text(h.slice(at, h.indexOf("<ul", at) === -1 ? h.indexOf("</li>", at) : h.indexOf("<ul", at))).replace('data-fact="checks">', ""); };
+  const passed = (n: number, from = 0) => Array.from({ length: n }, (_, i) => done(`ok-${from + i}`, "success"));
+  const skipped = (n: number) => Array.from({ length: n }, (_, i) => done(`skip-${i}`, "skipped"));
+
+  test("skipped checks are no rows and no part of the count: a muted count after the line, their names in its title", () => {
+    const h = panel([...skipped(3), done("unit", "success"), done("lint", "failure")]);
+    expect(rows(h).map((r) => r.text)).toEqual(["lint", "unit"]);
+    expect(line(h)).toBe("1 of 2 checks failing · 3 skipped");
+    expect(h).toContain('title="Skipped: skip-0, skip-1, skip-2"');
+    expect(line(panel([...skipped(2), done("unit", "success")]))).toBe("All 1 checks passing · 2 skipped");
+    expect(line(panel([done("unit", "success")]))).toBe("All 1 checks passing");
+  });
+
+  test("all skipped: CI reported and nothing ran, said as such, not green and not a list", () => {
+    const h = panel(skipped(4));
+    expect(line(h)).toBe("No checks ran on this commit · 4 skipped");
+    expect(rows(h)).toEqual([]);
+    expect(h).toMatch(/data-fact="checks"[^]*?data-icon="circle"/);
+  });
+
+  test("failed, then stopped short, then running, then passed, the forge's order kept within each", () => {
+    const h = panel([done("p1", "success"), { name: "r1", status: "in_progress", conclusion: null }, done("f1", "failure"), done("c1", "cancelled"),
+      { name: "q1", status: "queued", conclusion: null }, done("f2", "timed_out"), done("p2", "neutral")]);
+    expect(rows(h).map((r) => r.text.replace(/log$/, ""))).toEqual(["f1", "f2", "c1cancelled", "r1running", "q1queued", "p1", "p2"]);
+  });
+
+  test("eight rows, the rest behind Show N more, which says passing only when that is all they are", () => {
+    const fails = Array.from({ length: 9 }, (_, i) => done(`f-${i}`, "failure"));
+    const h = panel([...skipped(5), ...passed(20), ...fails]);
+    expect(rows(h).length).toBe(CHECK_ROWS_SHOWN);
+    expect(rows(h).every((r) => r.rank === 0)).toBe(true);
+    expect(text(h)).toContain("Show 21 more");
+    expect(text(h)).not.toContain("more passing");
+    expect(text(panel([done("f", "failure"), ...passed(10)]))).toContain("Show 3 more passing");
+    // At the cap or under it, no button.
+    expect(panel(passed(CHECK_ROWS_SHOWN))).not.toContain("pr-checks-more");
+  });
+
+  test("a finished run that stopped short is not green", () => {
+    const h = panel([done("unit", "success"), done("e2e", "cancelled")]);
+    expect(line(h)).toBe("1 of 2 checks passed");
+    expect(h).toMatch(/data-fact="checks"[^]*?data-icon="circle-dotted"/);
   });
 });
 

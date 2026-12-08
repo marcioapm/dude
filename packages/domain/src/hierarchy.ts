@@ -1310,6 +1310,27 @@ export function prCheckFailed(check: PrCheck): boolean {
   return prCheckState(check) === "failing";
 }
 
+/**
+ * Whether a check run was skipped: its workflow's condition was false, so
+ * nothing ran. It passes, but it says nothing about the change, so the
+ * panel counts it apart and never lists it.
+ */
+export function prCheckSkipped(check: PrCheck): boolean {
+  return check.status.toLowerCase() === "completed" && (check.conclusion ?? "").toLowerCase() === "skipped";
+}
+
+/**
+ * Where a check run sorts in a list read for what needs looking at: failed,
+ * then stopped short (cancelled, waiting on a person, superseded), then
+ * running or queued, then passed. Equal ranks keep the forge's order.
+ */
+export function prCheckRank(check: PrCheck): 0 | 1 | 2 | 3 {
+  const state = prCheckState(check);
+  if (state === "failing") return 0;
+  if (state === "passing") return 3;
+  return check.status.toLowerCase() === "completed" ? 1 : 2;
+}
+
 /** The checks' verdict: one failing run outweighs pending ones, which outweigh all green. */
 export function prChecksSummary(checks: PrDisplayInput["checks"]): PullRequest["checkState"] {
   if (typeof checks === "string") return checks;

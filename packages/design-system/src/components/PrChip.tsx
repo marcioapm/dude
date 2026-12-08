@@ -1,5 +1,5 @@
 import type { HTMLAttributes, ReactNode } from "react";
-import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
+import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prCheckSkipped, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
 import { cx } from "../util/cx.ts";
 import { Icon, type IconName } from "../icons/index.tsx";
 import { Tooltip } from "../primitives/Tooltip.tsx";
@@ -58,7 +58,8 @@ export function prFacts(pr: PrChipPullRequest): string[] {
   if (pr.state === "merged") out.push("Merged");
   if (pr.state === "closed") out.push("Closed without merging");
   if (typeof pr.checks !== "string") {
-    const checks = prActualChecks(pr.checks);
+    // As the panel counts them: a skipped check ran nothing.
+    const checks = prActualChecks(pr.checks).filter((c) => !prCheckSkipped(c));
     const diagnostic = prCheckDiagnostic(pr.checks);
     const failing = checks.filter(prCheckFailed);
     const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
