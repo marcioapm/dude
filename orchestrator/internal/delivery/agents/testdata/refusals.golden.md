@@ -2004,5 +2004,5 @@ dispatch %s ran on %s, not on the task branch (%s) of a repository the ask names
 
 ## refusals/delivery/checks/pending-older-head
 
-dispatch %s started before the pull request reached %s, so it runs an older head and keeps nothing at this one: dispatch the workflow again, then answer pending with the new dispatch
+dispatch %s was sent before dude saw the pull request reach %s: dude cannot tell that its run is at this head, so it takes no pending on it. If the run predates this head, dispatch the workflow again, then answer pending with the new dispatch; if it ran this head, answer backed, citing it, once it ends
 

@@ -299,6 +299,11 @@ func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 		return len(w.deferredWakes(task)) == 2
 	})
 	_, _, second := w.secondAsk(task)
+	// The new head is stamped on the database's clock, as dispatched_at
+	// is: in the sync's own update, with last_polled_at.
+	if n := w.count(`SELECT count(*) FROM pull_requests WHERE task_id = $1 AND head_sha = $2 AND head_seen_at = last_polled_at`, task, h2); n != 1 {
+		t.Fatalf("head_seen_at of H2 is not the database's now() of the sync that saw it")
+	}
 	if second == first {
 		t.Fatalf("one ask %s at both heads", first)
 	}
@@ -310,7 +315,7 @@ func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 		t.Fatalf("the answer to the old ask: %d %v", status, out)
 	}
 	if status, out := w.answerPending(task, second, id); status != 422 ||
-		!strings.Contains(fmt.Sprint(out["error"]), "started before the pull request reached "+h2[:7]) {
+		!strings.Contains(fmt.Sprint(out["error"]), "was sent before dude saw the pull request reach "+h2[:7]+": dude cannot tell that its run is at this head") {
 		t.Fatalf("pending at H2 on the run at H1: %d %v", status, out)
 	}
 	// The old run's end asks nothing again at the new heads.
