@@ -514,22 +514,33 @@ func TestThePeersAndSmallestProcessLinesFollowTheirTools(t *testing.T) {
 	}
 }
 
+// The lines a Run without GitHub reads, as they render.
+const (
+	noGitHubLine     = "This Run has no GitHub access:"
+	workflowCheck    = "A check the task asks for that only a GitHub workflow can run"
+	workflowExempt   = "or is the tester's or a GitHub workflow's, as above."
+	failedCheck      = "- A failed check or one that will not run is a problem to solve before you finish"
+	readerWorkflow   = "When the task asks for a workflow only GitHub can run"
+	conductorRunsIt  = "the conductor, or a person when none decides the task, runs it"
+	brainstormRule   = "The agents that write a task's code have no GitHub:"
+	brainstormNoCrit = "write no acceptance criterion that only an agent with GitHub could meet"
+)
+
+var writerRoles = []string{"implementer", "fixer", "simplifier"}
+
 // A Run without GitHub is told so, and how to report what only a workflow
-// can run; a Run with GitHub (the conductor, the brainstorm) is not, nor is
-// a writer granted a GitHub tool.
+// can run; a Run with GitHub (the conductor, the brainstorm) is not.
 func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
-	const none = "This Run has no GitHub access:"
-	const check = "A check the task asks for that only a GitHub workflow can run"
 	for _, role := range PromptRoles {
 		defaults := capabilities.Default(toolRoleOf(role))
 		hasGitHub := defaults.Tool("run_workflow") || defaults.Tool("github_check_log")
-		writer := role == "implementer" || role == "fixer" || role == "simplifier"
+		writer := slices.Contains(writerRoles, role)
 		for name, in := range instructionRuns(role, &defaults) {
 			got := Instructions(role, "correctness", in)
-			if strings.Contains(got, none) == hasGitHub {
+			if strings.Contains(got, noGitHubLine) == hasGitHub {
 				t.Errorf("%s (GitHub %v): told it has no GitHub %v", name, hasGitHub, !hasGitHub)
 			}
-			if strings.Contains(got, check) != (writer && !hasGitHub) {
+			if strings.Contains(got, workflowCheck) != (writer && !defaults.Tool("run_workflow")) {
 				t.Errorf("%s: workflow-only check line %v", name, !(writer && !hasGitHub))
 			}
 		}
@@ -537,26 +548,162 @@ func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
 			if !hasGitHub {
 				t.Errorf("%s: its defaults grant no GitHub", role)
 			}
-			continue
 		}
-		withGitHub := capabilities.Of(append(slices.Clone(capabilities.Defaults[toolRoleOf(role)]), capabilities.GitHubRead)...)
-		got := Instructions(role, "correctness", InstructionsInput{Tools: true, CLI: true, Grants: &withGitHub})
-		if strings.Contains(got, none) || strings.Contains(got, check) {
-			t.Errorf("%s granted GitHub reads: still told it has no GitHub", role)
+	}
+}
+
+// The GitHub capabilities, each found by a tool the lines are gated on.
+func gitHubCapabilities(t *testing.T) []capabilities.Capability {
+	t.Helper()
+	var out []capabilities.Capability
+	for _, c := range capabilities.All {
+		if slices.Contains(c.Tools, "run_workflow") || slices.Contains(c.Tools, "github_check_log") {
+			out = append(out, c)
+		}
+	}
+	for _, tool := range []string{"run_workflow", "github_check_log"} {
+		if !slices.ContainsFunc(out, func(c capabilities.Capability) bool { return c.Key == capabilityUnlocking(tool) }) {
+			t.Fatalf("no capability unlocks %s", tool)
+		}
+	}
+	return out
+}
+
+// Either half of the no-GitHub gate lifts the no-GitHub line: any
+// capability unlocking run_workflow or github_check_log, added alone to a
+// Run's defaults. The workflow-only check line and the failed-check
+// exemption are gated on run_workflow alone: a writer that can read CI but
+// not dispatch a workflow still needs them.
+func TestEachGitHubToolAloneLiftsItsLines(t *testing.T) {
+	for _, c := range gitHubCapabilities(t) {
+		dispatches := slices.Contains(c.Tools, "run_workflow")
+		for _, role := range []string{"implementer", "fixer", "simplifier", "reviewer", "investigator", "qa_browser"} {
+			g := capabilities.Of(append(slices.Clone(capabilities.Defaults[toolRoleOf(role)]), c.Key)...)
+			writer := slices.Contains(writerRoles, role)
+			for name, in := range instructionRuns(role, &g) {
+				got := Instructions(role, "correctness", in)
+				if strings.Contains(got, noGitHubLine) {
+					t.Errorf("%s granted %s: told it has no GitHub", name, c.Key)
+				}
+				if strings.Contains(got, readerWorkflow) {
+					t.Errorf("%s granted %s: told to say a workflow was not run", name, c.Key)
+				}
+				if want := writer && !dispatches; strings.Contains(got, workflowCheck) != want {
+					t.Errorf("%s granted %s: workflow-only check line %v, want %v", name, c.Key, !want, want)
+				}
+				if want := writer && !dispatches; strings.Contains(got, workflowExempt) != want {
+					t.Errorf("%s granted %s: failed-check exemption %v, want %v", name, c.Key, !want, want)
+				}
+			}
+		}
+	}
+}
+
+// A writer without run_workflow may leave a workflow-only check unsolved,
+// in the child form and the other; a writer with it, and no other role,
+// reads no such exemption.
+func TestTheFailedCheckExemptionIsAWritersWithoutRunWorkflow(t *testing.T) {
+	dispatch := capabilityUnlocking("run_workflow")
+	for _, role := range PromptRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
+		with := capabilities.Of(append(slices.Clone(capabilities.Defaults[toolRoleOf(role)]), dispatch)...)
+		without := defaults.Without(dispatch)
+		for _, c := range []struct {
+			g    capabilities.Grants
+			want bool
+		}{{without, slices.Contains(writerRoles, role)}, {with, false}} {
+			for _, child := range []bool{false, true} {
+				if child && (role == RoleConductor || role == RoleBrainstorm) {
+					continue
+				}
+				g := c.g
+				in := InstructionsInput{Tools: true, CLI: true, Child: child, Grants: &g, BlockingSeverities: []string{"blocking", "high"}}
+				got := Instructions(role, "correctness", in)
+				if c.want && !strings.Contains(got, failedCheck) {
+					t.Fatalf("%s child %v: no failed-check line", role, child)
+				}
+				form := "Reporting `fail` or `not-run` here does not pause the Run."
+				if child {
+					form = "If you cannot solve it, report it here as `fail` or `not-run`"
+				}
+				if c.want && !strings.Contains(got, form) {
+					t.Errorf("%s child %v: not the failed-check line's own form", role, child)
+				}
+				if strings.Contains(got, workflowExempt) != c.want {
+					t.Errorf("%s child %v run_workflow %v: failed-check exemption %v, want %v", role, child, g.Tool("run_workflow"), !c.want, c.want)
+				}
+			}
+		}
+	}
+}
+
+// The reviewer's and investigator's sentence is theirs alone; a session's
+// investigator has no conductor to name, a task's has. The conductor and
+// the brainstorm are never told they have no GitHub, even granted none:
+// the role exclusion holds apart from the grant gate.
+func TestTheNoGitHubLineIsScopedByRole(t *testing.T) {
+	for _, role := range PromptRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
+		want := role == "reviewer" || role == "investigator"
+		for name, in := range instructionRuns(role, &defaults) {
+			if got := Instructions(role, "correctness", in); strings.Contains(got, readerWorkflow) != want {
+				t.Errorf("%s: the reviewer's and investigator's sentence %v, want %v", name, !want, want)
+			}
+		}
+	}
+	inv := capabilities.Default("investigator")
+	for _, c := range []struct {
+		in   InstructionsInput
+		want bool
+	}{
+		{InstructionsInput{Tools: true, CLI: true, Child: true, SessionChild: true, Grants: &inv}, false},
+		{InstructionsInput{Tools: true, CLI: true, Child: true, Grants: &inv}, true},
+		{InstructionsInput{Tools: true, CLI: true, Grants: &inv}, true},
+	} {
+		got := Instructions("investigator", "correctness", c.in)
+		if !strings.Contains(got, readerWorkflow) {
+			t.Errorf("investigator child %v session %v: no workflow sentence", c.in.Child, c.in.SessionChild)
+		}
+		if strings.Contains(got, conductorRunsIt) != c.want {
+			t.Errorf("investigator child %v session %v: conductor clause %v, want %v", c.in.Child, c.in.SessionChild, !c.want, c.want)
+		}
+	}
+	for _, role := range []string{RoleConductor, RoleBrainstorm} {
+		none := capabilities.Default(role).Without(capabilities.GitHubRead, capabilities.Conduct)
+		if none.Tool("run_workflow") || none.Tool("github_check_log") {
+			t.Fatalf("%s without GitHub still has a GitHub tool", role)
+		}
+		for name, in := range instructionRuns(role, &none) {
+			if got := Instructions(role, "correctness", in); strings.Contains(got, noGitHubLine) {
+				t.Errorf("%s granted no GitHub: told it has none", name)
+			}
 		}
 	}
 }
 
 // The brainstorm writes the GitHub steps of a task it would have filed as
-// the conductor's, with or without its tools.
+// the conductor's: with or without its tools, without propose and the
+// session tools, and with a project prompt in place of its stance.
 func TestTheBrainstormWritesWorkflowWorkAsTheConductors(t *testing.T) {
-	const rule = "The agents that write a task's code have no GitHub:"
-	for _, in := range []InstructionsInput{{Tools: true, CLI: true, Anywhere: true}, {}} {
-		if got := Instructions(RoleBrainstorm, "", in); !strings.Contains(got, rule) {
-			t.Errorf("tools %v: the brainstorm is not told writers have no GitHub", in.Tools)
+	bare := capabilities.Default(RoleBrainstorm).Without(capabilities.Session, capabilities.SessionName,
+		capabilities.SessionAgents, capabilities.SessionCheckout)
+	if bare.Tool("propose") {
+		t.Fatal("the brainstorm without its session tools can still propose")
+	}
+	for name, in := range map[string]InstructionsInput{
+		"tools":            {Tools: true, CLI: true, Anywhere: true},
+		"no tools":         {},
+		"project replaces": {Tools: true, CLI: true, Anywhere: true, ProjectPromptMode: "replace", ProjectPrompt: "x"},
+		"no session tools": {Tools: true, CLI: true, Anywhere: true, Grants: &bare},
+	} {
+		got := Instructions(RoleBrainstorm, "", in)
+		for _, want := range []string{brainstormRule, brainstormNoCrit} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: the brainstorm is not told %q", name, want)
+			}
 		}
 	}
-	if got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, CLI: true}); strings.Contains(got, rule) {
+	if got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, CLI: true}); strings.Contains(got, brainstormRule) {
 		t.Error("the conductor reads the brainstorm's task-writing rule")
 	}
 }
@@ -627,6 +774,20 @@ func TestWhereAWorkflowNotRunIsSaid(t *testing.T) {
 		"investigator": "Then say in your report that it was not run",
 	} {
 		defaults := capabilities.Default(role)
+		for name, in := range instructionRuns(role, &defaults) {
+			if got := Instructions(role, "correctness", in); !strings.Contains(got, want) {
+				t.Errorf("%s: not told %q", name, want)
+			}
+		}
+	}
+}
+
+// A workflow-only check's command is the workflow's file name, the same on
+// every turn: a deferral holds for the exact command text it was given.
+func TestAWorkflowOnlyChecksCommandIsTheWorkflowsFile(t *testing.T) {
+	const want = "Its `command` is the workflow's file name (for example `nightly.yml`); keep that same command on later turns."
+	for _, role := range writerRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
 		for name, in := range instructionRuns(role, &defaults) {
 			if got := Instructions(role, "correctness", in); !strings.Contains(got, want) {
 				t.Errorf("%s: not told %q", name, want)
