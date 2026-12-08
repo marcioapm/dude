@@ -519,7 +519,7 @@ func TestThePeersAndSmallestProcessLinesFollowTheirTools(t *testing.T) {
 // a writer granted a GitHub tool.
 func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
 	const none = "This Run has no GitHub access:"
-	const check = "A check only a GitHub workflow can run"
+	const check = "A check the task asks for that only a GitHub workflow can run"
 	for _, role := range PromptRoles {
 		defaults := capabilities.Default(toolRoleOf(role))
 		hasGitHub := defaults.Tool("run_workflow") || defaults.Tool("github_check_log")
@@ -558,5 +558,39 @@ func TestTheBrainstormWritesWorkflowWorkAsTheConductors(t *testing.T) {
 	}
 	if got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, CLI: true}); strings.Contains(got, rule) {
 		t.Error("the conductor reads the brainstorm's task-writing rule")
+	}
+}
+
+// The pull request's own CI runs without the Run: no Run without GitHub is
+// told to report it as a check, and each that is told of workflow-only
+// checks is told it is not one (a not-run report of it would loop a
+// delivery no conductor decides, and ask a conductor each time).
+func TestNoRunReportsThePullRequestsCIAsACheck(t *testing.T) {
+	const own = "The pull request's own CI runs without you"
+	for _, role := range PromptRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
+		for name, in := range instructionRuns(role, &defaults) {
+			in.SessionChild = false
+			got := Instructions(role, "correctness", in)
+			for _, line := range strings.Split(got, "\n") {
+				if !strings.Contains(line, "only a GitHub workflow") && !strings.Contains(line, "only GitHub can run") {
+					continue
+				}
+				rest := strings.ReplaceAll(line, own, "")
+				for _, bad := range []string{"CI on the pull request", "pull request's CI", "CI of the pull request"} {
+					if strings.Contains(rest, bad) {
+						t.Errorf("%s: a workflow-only check is %q: %s", name, bad, line)
+					}
+				}
+			}
+			told := strings.Contains(got, "A check the task asks for that only a GitHub workflow can run") ||
+				strings.Contains(got, "When the task asks for a workflow only GitHub can run")
+			if told && !strings.Contains(got, own) {
+				t.Errorf("%s: told of workflow-only checks, not that the pull request's CI is not one", name)
+			}
+			if told != slices.Contains([]string{"implementer", "fixer", "simplifier", "reviewer", "investigator"}, role) {
+				t.Errorf("%s: told of workflow-only checks %v", name, told)
+			}
+		}
 	}
 }
