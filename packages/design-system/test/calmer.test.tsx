@@ -177,13 +177,13 @@ describe("checks that cannot be read", () => {
     // Never the permission GitHub does not offer fine-grained tokens.
     expect(none).not.toContain("Checks: Read");
     const failing = seen(<PullRequestPanel pr={pr([lint, denied], "ci_red")} />);
-    expect(failing).toContain("1 of 1 checks failing");
+    expect(failing).toContain("1 of 1 check failing");
     expect(failing).toContain(prCheckDiagnosticFix(CHECK_RUNS_FORBIDDEN)!);
   });
 
   test("without a diagnostic the panel is as before", () => {
     const h = seen(<PullRequestPanel pr={pr([codeRabbit], "ready")} />);
-    expect(h).toContain("All 1 checks passing");
+    expect(h).toContain("All 1 check passing");
     expect(h).not.toContain("classic token");
   });
 });
@@ -235,6 +235,9 @@ describe("PullRequestPanel checks", () => {
   const panel = (checks: Check[]) => html(<PullRequestPanel pr={{ number: 9, url: "#", title: "t", repositoryName: "r", state: "open", review: "pending", checks }} />);
   const rows = (h: string) => [...h.matchAll(/<li data-rank="(\d)">([^]*?)<\/li>/g)].map((m) => ({ rank: Number(m[1]), text: text(m[2]!) }));
   const line = (h: string) => { const at = h.indexOf('data-fact="checks">'); return text(h.slice(at, h.indexOf("<ul", at) === -1 ? h.indexOf("</li>", at) : h.indexOf("<ul", at))).replace('data-fact="checks">', ""); };
+  // The checks line's own glyph: the first svg in the fact's first span, with its tone.
+  const mark = (h: string) => { const m = h.match(/data-fact="checks"><span[^>]*><svg([^>]*)>/)?.[1] ?? ""; return { icon: m.match(/data-icon="([^"]+)"/)?.[1], tone: m.match(/data-tone="([^"]+)"/)?.[1] }; };
+  const rowMarks = (h: string) => [...h.matchAll(/<li data-rank="\d">\s*<svg([^>]*)>/g)].map((m) => `${m[1]!.match(/data-icon="([^"]+)"/)?.[1]}/${m[1]!.match(/data-tone="([^"]+)"/)?.[1]}`);
   const passed = (n: number, from = 0) => Array.from({ length: n }, (_, i) => done(`ok-${from + i}`, "success"));
   const skipped = (n: number) => Array.from({ length: n }, (_, i) => done(`skip-${i}`, "skipped"));
 
@@ -243,15 +246,15 @@ describe("PullRequestPanel checks", () => {
     expect(rows(h).map((r) => r.text)).toEqual(["lint", "unit"]);
     expect(line(h)).toBe("1 of 2 checks failing · 3 skipped");
     expect(h).toContain('title="Skipped: skip-0, skip-1, skip-2"');
-    expect(line(panel([...skipped(2), done("unit", "success")]))).toBe("All 1 checks passing · 2 skipped");
-    expect(line(panel([done("unit", "success")]))).toBe("All 1 checks passing");
+    expect(line(panel([...skipped(2), done("unit", "success")]))).toBe("All 1 check passing · 2 skipped");
+    expect(line(panel([done("unit", "success")]))).toBe("All 1 check passing");
   });
 
   test("all skipped: CI reported and nothing ran, said as such, not green and not a list", () => {
     const h = panel(skipped(4));
     expect(line(h)).toBe("No checks ran on this commit · 4 skipped");
     expect(rows(h)).toEqual([]);
-    expect(h).toMatch(/data-fact="checks"[^]*?data-icon="circle"/);
+    expect(mark(h)).toEqual({ icon: "circle", tone: "neutral" });
   });
 
   test("failed, then stopped short, then running, then passed, the forge's order kept within each", () => {
@@ -272,10 +275,34 @@ describe("PullRequestPanel checks", () => {
     expect(panel(passed(CHECK_ROWS_SHOWN))).not.toContain("pr-checks-more");
   });
 
-  test("a finished run that stopped short is not green", () => {
-    const h = panel([done("unit", "success"), done("e2e", "cancelled")]);
+  test("a finished run that stopped short is not green: attention, with the rows' stop, and the chip says the same", () => {
+    const checks = [done("unit", "success"), done("e2e", "cancelled")];
+    const h = panel(checks);
     expect(line(h)).toBe("1 of 2 checks passed");
-    expect(h).toMatch(/data-fact="checks"[^]*?data-icon="circle-dotted"/);
+    expect(mark(h)).toEqual({ icon: "stop", tone: "attention" });
+    expect(rowMarks(h)).toEqual(["stop/attention", "check/ok"]);
+    expect(prFacts({ number: 9, url: "#", repositoryName: "r", state: "open", review: "pending", checks })[0]).toBe("Checks: 1 of 2 passed");
+    // Still running beside it: the running ring, attention.
+    expect(mark(panel([...checks, { name: "lint", status: "in_progress", conclusion: null }]))).toEqual({ icon: "circle-dotted", tone: "attention" });
+    expect(mark(panel([done("unit", "success")]))).toEqual({ icon: "circle-check", tone: "ok" });
+    expect(mark(panel([done("unit", "failure")]))).toEqual({ icon: "circle-x", tone: "bad" });
+  });
+
+  test("a run not yet started says what it waits in; only one in progress is running", () => {
+    const h = panel([{ name: "deploy", status: "waiting", conclusion: null }, { name: "e2e", status: "in_progress", conclusion: null }, { name: "lint", status: "queued", conclusion: null }]);
+    expect(rows(h).map((r) => r.text)).toEqual(["deploywaiting", "e2erunning", "lintqueued"]);
+  });
+
+  test("the chip's tooltip counts as the panel does: skipped is no check", () => {
+    const chip = (checks: Check[]) => prFacts({ number: 9, url: "#", repositoryName: "r", state: "open", review: "pending", checks }).filter((f) => f.startsWith("Checks:"));
+    expect(chip([done("s", "skipped"), done("unit", "success")])).toEqual(["Checks: all 1 passing"]);
+    expect(chip(skipped(3))).toEqual([]);
+  });
+
+  test("only skipped checks and one dude cannot read: it says it cannot read them, not that none ran", () => {
+    const denied = { name: "GitHub check runs", status: "unavailable", conclusion: "", diagnostic: CHECK_RUNS_FORBIDDEN };
+    const h = html(<PullRequestPanel pr={{ number: 9, url: "#", title: "t", repositoryName: "r", state: "open", review: "pending", checks: [done("s", "skipped"), denied] }} />);
+    expect(line(h)).toBe("No checks could be read · 1 skipped");
   });
 });
 

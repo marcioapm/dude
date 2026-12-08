@@ -82,18 +82,19 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
     const summary = none
       ? diagnostic ? "No checks could be read" : skipped.length > 0 ? "No checks ran on this commit" : "No checks reported on this commit yet"
       : failing > 0
-        ? `${failing} of ${checks.length} checks failing`
+        ? `${failing} of ${checksWord(checks.length)} failing`
         : done < checks.length
           ? `Checks running · ${done} of ${checks.length} done`
           : passed < checks.length
-            ? `${passed} of ${checks.length} checks passed`
-            : diagnostic ? `${checks.length} readable ${checks.length === 1 ? "check" : "checks"} passing` : `All ${checks.length} checks passing`;
+            ? `${passed} of ${checksWord(checks.length)} passed`
+            : diagnostic ? `${checks.length} readable ${checks.length === 1 ? "check" : "checks"} passing` : `All ${checksWord(checks.length)} passing`;
     // Green only when every check that ran passed and every check could be read.
     const green = !none && passed === checks.length && !diagnostic;
     facts.push({
       kind: "checks",
       tone: none && !diagnostic ? "neutral" : failing > 0 ? "bad" : green ? "ok" : "attention",
-      glyph: none ? "circle" : failing > 0 ? "circle-x" : green ? "circle-check" : "circle-dotted",
+      // Finished, nothing failed, and one stopped short: the rows' stop, not the running ring.
+      glyph: none ? "circle" : failing > 0 ? "circle-x" : green ? "circle-check" : done === checks.length && passed < checks.length ? "stop" : "circle-dotted",
       text: (
         <>
           <b>{summary}</b>
@@ -195,7 +196,7 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
           return (
             <li key={i} data-fact={f.kind}>
               <span className={styles["fact"]}>
-                <Icon name={f.glyph} size={14} className={cx(styles["glyph"], styles[f.tone])} />
+                <Icon name={f.glyph} size={14} className={cx(styles["glyph"], styles[f.tone])} data-tone={f.tone} />
                 <span className={styles["factText"]}>{f.text}</span>
                 {f.trailing}
                 {last && !quiet ? factActions?.[last] : null}
@@ -210,6 +211,11 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
       {note ? <p className={styles["note"]}>{note}</p> : null}
     </section>
   );
+}
+
+/** "1 check", "26 checks". */
+function checksWord(n: number): string {
+  return `${n} ${n === 1 ? "check" : "checks"}`;
 }
 
 /** How many check rows show before "Show N more". */
@@ -237,10 +243,12 @@ function CheckRows({ checks }: { readonly checks: ReadonlyArray<PrCheck> }) {
     <ul className={styles["checks"]}>
       {shown.map(({ c, i, rank }) => {
         const mark = CHECK_MARK[rank];
-        const word = rank === 1 ? (c.conclusion ?? "").toLowerCase().replaceAll("_", " ") : rank === 2 ? (c.status.toLowerCase() === "queued" ? "queued" : "running") : null;
+        // Stopped short says how; not yet running says what it waits in (queued, waiting for an approval).
+        const status = c.status.toLowerCase();
+        const word = rank === 1 ? (c.conclusion ?? "").toLowerCase().replaceAll("_", " ") : rank === 2 ? (status === "in_progress" ? "running" : status.replaceAll("_", " ")) : null;
         return (
           <li key={i} data-rank={rank}>
-            <Icon name={mark.glyph} size={12} className={cx(styles["glyph"], styles[mark.tone])} />
+            <Icon name={mark.glyph} size={12} className={cx(styles["glyph"], styles[mark.tone])} data-tone={mark.tone} />
             <span className={styles["checkName"]}>{c.name}</span>
             {word ? <span className={styles["muted"]}>{word}</span> : c.durationMs ? <span className={styles["muted"]}>{formatDuration(c.durationMs)}</span> : null}
             {c.url ? (
@@ -251,7 +259,7 @@ function CheckRows({ checks }: { readonly checks: ReadonlyArray<PrCheck> }) {
           </li>
         );
       })}
-      {open || hidden.length > 0 ? (
+      {ordered.length > CHECK_ROWS_SHOWN ? (
         <li className={styles["moreRow"]}>
           <button type="button" className={styles["more"]} aria-expanded={open} onClick={() => setOpen(!open)} data-testid="pr-checks-more">
             {open ? "Show fewer" : `Show ${hidden.length} more${hidden.every((h) => h.rank === 3) ? " passing" : ""}`}

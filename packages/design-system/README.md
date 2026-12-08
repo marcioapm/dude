@@ -1742,10 +1742,15 @@ here.
   ink, with their names in its title; all skipped reads "No checks ran on
   this commit", neutral. Of the checks that ran, eight rows show
   (`CHECK_ROWS_SHOWN`), failed first, then stopped short (cancelled,
-  waiting on a person — the word in muted ink), then running or queued,
-  then passed, the forge's order within each (`prCheckRank`). The rest
-  open in place behind "Show N more" ("Show N more passing" when that is
-  all they are) and fold back with "Show fewer".
+  waiting on a person, superseded — the word in muted ink), then running or queued,
+  then passed, the forge's order within each (`prCheckRank`). A row not
+  yet started says what it waits in ("queued", "waiting"); only one in
+  progress says "running". The rest open in place behind "Show N more"
+  ("Show N more passing" when that is all they are) and fold back with
+  "Show fewer". A finished run that stopped short (cancelled, waiting on
+  a person, superseded) is not green: "1 of 2 checks passed", attention,
+  with the rows' `stop` glyph — never the running ring once nothing runs.
+  The chip's tooltip counts the same way.
 - **Checks dude cannot read are said plainly**: "GitHub won't show dude
   this repository's checks", beneath it that a fine-grained token cannot
   read check runs and which token can, and a link to

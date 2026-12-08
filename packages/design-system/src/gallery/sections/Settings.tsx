@@ -608,13 +608,27 @@ const MANY_CHECKS = [
   { name: "plan", status: "completed", conclusion: "success", durationMs: 109_000 },
   { name: "Scan", status: "completed", conclusion: "success", durationMs: 56_000 },
   { name: "CodeRabbit", status: "completed", conclusion: "neutral" },
+  { name: "deploy-preview", status: "completed", conclusion: "cancelled" },
 ].map((c) => ({ ...c, url: "#" }));
+/** Nothing failed or running, one cancelled: not green. */
+const STOPPED_CHECKS = [
+  { name: "lint", status: "completed", conclusion: "success", durationMs: 41_000 },
+  { name: "deploy-preview", status: "completed", conclusion: "cancelled" },
+  { name: "web", status: "completed", conclusion: "skipped" },
+];
+/** Every job filtered out by path. */
+const SKIPPED_CHECKS = ["webhooker", "previewer", "exporter"].map((name) => ({ name, status: "completed", conclusion: "skipped" }));
 
 function ChecksDemo() {
   return (
     <Col>
+      <Label>Two failing, two running, the rest behind Show more</Label>
       <PullRequestPanel pr={{ number: 6158, url: "#", title: "Scheduler retries a lost lease once", repositoryName: "control-plane", headBranch: "dude/cp-41/attempt-1",
         state: "open", review: "pending", baseBranch: "main", mergeable: "clean", checks: MANY_CHECKS }} />
+      <Label>Finished, one cancelled</Label>
+      <PullRequestPanel pr={{ number: 6159, url: "#", title: "Docs for the lease retry", repositoryName: "control-plane", state: "open", review: "pending", checks: STOPPED_CHECKS }} />
+      <Label>Every check skipped</Label>
+      <PullRequestPanel pr={{ number: 6160, url: "#", title: "README typo", repositoryName: "control-plane", state: "open", review: "pending", checks: SKIPPED_CHECKS }} />
     </Col>
   );
 }

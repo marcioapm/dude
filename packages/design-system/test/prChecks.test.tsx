@@ -47,4 +47,23 @@ describe("PullRequestPanel checks, mounted", () => {
     expect(names().length).toBe(CHECK_ROWS_SHOWN);
     expect(more().textContent).toBe("Show 5 more passing");
   });
+
+  test("an opened list stays open when the task refreshes with new check objects, and re-sorts as one fails", async () => {
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    const render = (list: ReturnType<typeof done>[]) => root!.render(<PullRequestPanel pr={{ number: 9, url: "#", title: "t", repositoryName: "r", state: "open", review: "pending", checks: list }} />);
+    const checks = Array.from({ length: 12 }, (_, i) => done(`ok-${i}`, "success"));
+    await act(async () => render(checks));
+    const more = () => host!.querySelector<HTMLButtonElement>('[data-testid="pr-checks-more"]');
+    await act(async () => more()!.click());
+    // A poll: new objects, one check now failed.
+    await act(async () => render(checks.map((c) => (c.name === "ok-7" ? { ...c, conclusion: "failure" } : { ...c }))));
+    expect(more()!.textContent).toBe("Show fewer");
+    expect(host.querySelector("li[data-rank]")?.textContent).toContain("ok-7");
+    // CI starts again on a new push with three checks: every row shows, and no button is left to fold nothing.
+    await act(async () => render(checks.slice(0, 3)));
+    expect(host.querySelectorAll("li[data-rank]").length).toBe(3);
+    expect(more()).toBeNull();
+  });
 });

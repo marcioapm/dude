@@ -1,5 +1,5 @@
 import type { HTMLAttributes, ReactNode } from "react";
-import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prCheckSkipped, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
+import { prActualChecks, prCheckDiagnostic, prCheckDiagnosticReason, prCheckFailed, prCheckRank, prCheckSkipped, prChecksSummary, prDisplayState, prReviewSummary, type PrDisplayState } from "@dude/domain";
 import { cx } from "../util/cx.ts";
 import { Icon, type IconName } from "../icons/index.tsx";
 import { Tooltip } from "../primitives/Tooltip.tsx";
@@ -65,6 +65,7 @@ export function prFacts(pr: PrChipPullRequest): string[] {
     const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
     if (failing.length > 0) out.push(`Checks: ${failing.map((c) => c.name).join(", ")} failing`);
     else if (done < checks.length) out.push(`Checks: running (${done} of ${checks.length} done)`);
+    else if (checks.some((c) => prCheckRank(c) === 1)) out.push(`Checks: ${checks.filter((c) => prCheckRank(c) === 3).length} of ${checks.length} passed`);
     else if (checks.length > 0) out.push(diagnostic ? `Checks: ${checks.length} readable passing` : `Checks: all ${checks.length} passing`);
     if (diagnostic) out.push(prCheckDiagnosticReason(diagnostic));
   } else {
