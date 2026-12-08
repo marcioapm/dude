@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -1313,16 +1314,33 @@ func (s *Syncer) betweenTurns(ctx context.Context, r phaseRun) (bool, error) {
 // when lux keeps it to resume (delivery.Parkable): paused as its warm
 // period's end parks it, so the next message resumes the same lux Run,
 // under the lock its Chat takes. Says whether it parked it.
+//
+// Each park in a row counts one (delivery.StoppedInARow, cleared when the
+// resumed agent takes a turn: translate's activity) and backs the resume
+// off (stoppedWait, through next_attempt_at, which a message's resume
+// waits for too), so a Run whose every resume stops again (dude#537) is
+// not resumed in a loop; after delivery.StoppedResumes parks it is Ending
+// instead, and the next stop ends it. retry_failures stays retryLater's:
+// a failed lux call is not a stop.
 func (s *Syncer) parkStopped(ctx context.Context, r phaseRun) (bool, error) {
 	parked := false
 	err := s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
 		if err := s.lockChatOf(ctx, tx, r); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE runs r SET status = 'paused', dude_pause = $2, lux_stop_reason = $3,
-			control_requested_at = NULL, harness_state = r.harness_state - 'turnRetries', news_hold_at = NULL
-			WHERE r.id = $1 AND `+delivery.Parkable, r.ID, r.parkKind(), stopPause)
-		if err != nil || tag.RowsAffected() == 0 {
+		var attempt int
+		var after float64
+		err := tx.QueryRow(ctx, `UPDATE runs r SET status = 'paused', dude_pause = $2, lux_stop_reason = $3,
+			control_requested_at = NULL, news_hold_at = NULL,
+			harness_state = (r.harness_state - 'turnRetries') || jsonb_build_object('stoppedInARow', `+delivery.StoppedInARow+` + 1),
+			next_attempt_at = now() + `+stoppedWait+`
+			WHERE r.id = $1 AND `+delivery.Parkable+`
+			RETURNING `+delivery.StoppedInARow+`, extract(epoch FROM r.next_attempt_at - now())::float8`,
+			r.ID, r.parkKind(), stopPause, retryBase.Seconds(), retryMax.Seconds()).Scan(&attempt, &after)
+		if db.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		parked = true
@@ -1330,7 +1348,8 @@ func (s *Syncer) parkStopped(ctx context.Context, r phaseRun) (bool, error) {
 			return err
 		}
 		return s.event(ctx, tx, r, evParked, ledger.ActorSystem,
-			map[string]any{"reason": r.parkKind(), "message": "its container stopped (lux: " + r.LuxState + ")", "stopped": r.LuxState})
+			map[string]any{"reason": r.parkKind(), "message": "its container stopped (lux: " + r.LuxState + ")", "stopped": r.LuxState,
+				"stoppedInARow": attempt, "resumeAfter": math.Round(after)})
 	})
 	if parked {
 		s.unfollow(r.ID)
@@ -4511,6 +4530,11 @@ const retryStreak = `(CASE WHEN retry_due_at IS NOT NULL AND now() <= retry_due_
 // waited out.
 const retryWait = `GREATEST(LEAST(make_interval(secs => $2 * power(2, LEAST(` + retryStreak + ` - 1, 16))),
 	make_interval(secs => $3)), make_interval(secs => $4))`
+
+// stoppedWait is parkStopped's back-off, as retryWait is retryLater's:
+// retryBase ($4, in seconds) doubling with each earlier stop in a row
+// (delivery.StoppedInARow before the UPDATE adds one), up to retryMax ($5).
+const stoppedWait = `LEAST(make_interval(secs => $4 * power(2, LEAST(` + delivery.StoppedInARow + `, 16))), make_interval(secs => $5))`
 
 // retryLater backs a Run off after a failure that may pass. A lux Run lux
 // no longer has will not come back, whichever call found out: that fails
