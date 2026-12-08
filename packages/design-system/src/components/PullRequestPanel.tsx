@@ -72,10 +72,8 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
     const skipped = actual.filter(prCheckSkipped);
     const checks = actual.filter((c) => !prCheckSkipped(c));
     const diagnostic = prCheckDiagnostic(pr.checks);
-    const ranks = checks.map(prCheckRank);
-    const failing = ranks.filter((r) => r === 0).length;
-    const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
-    const passed = ranks.filter((r) => r === 3).length;
+    const ranked = (rank: number) => checks.filter((c) => prCheckRank(c) === rank).length;
+    const [failing, stopped, running, passed] = [ranked(0), ranked(1), ranked(2), ranked(3)];
     // None yet on this head (a fix just pushed): CI has not reported, which
     // is not passing. All skipped: CI reported, and nothing ran.
     const none = checks.length === 0;
@@ -83,18 +81,18 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
       ? diagnostic ? "No checks could be read" : skipped.length > 0 ? "No checks ran on this commit" : "No checks reported on this commit yet"
       : failing > 0
         ? `${failing} of ${checksWord(checks.length)} failing`
-        : done < checks.length
-          ? `Checks running · ${done} of ${checks.length} done`
-          : passed < checks.length
+        : running > 0
+          ? `Checks running · ${checks.length - running} of ${checks.length} done`
+          : stopped > 0
             ? `${passed} of ${checksWord(checks.length)} passed`
-            : diagnostic ? `${checks.length} readable ${checks.length === 1 ? "check" : "checks"} passing` : `All ${checksWord(checks.length)} passing`;
+            : diagnostic ? `${checksWord(checks.length, "readable ")} passing` : `All ${checksWord(checks.length)} passing`;
     // Green only when every check that ran passed and every check could be read.
     const green = !none && passed === checks.length && !diagnostic;
     facts.push({
       kind: "checks",
       tone: none && !diagnostic ? "neutral" : failing > 0 ? "bad" : green ? "ok" : "attention",
-      // Finished, nothing failed, and one stopped short: the rows' stop, not the running ring.
-      glyph: none ? "circle" : failing > 0 ? "circle-x" : green ? "circle-check" : done === checks.length && passed < checks.length ? "stop" : "circle-dotted",
+      // Once nothing runs, one stopped short is the rows' stop, not the running ring.
+      glyph: none ? "circle" : failing > 0 ? "circle-x" : green ? "circle-check" : stopped > 0 && running === 0 ? "stop" : "circle-dotted",
       text: (
         <>
           <b>{summary}</b>
@@ -213,9 +211,9 @@ export function PullRequestPanel({ pr, additions, deletions, actions, note, fact
   );
 }
 
-/** "1 check", "26 checks". */
-function checksWord(n: number): string {
-  return `${n} ${n === 1 ? "check" : "checks"}`;
+/** "1 check", "26 readable checks". */
+function checksWord(n: number, kind = ""): string {
+  return `${n} ${kind}${n === 1 ? "check" : "checks"}`;
 }
 
 /** How many check rows show before "Show N more". */
@@ -237,15 +235,17 @@ const CHECK_MARK = [
 function CheckRows({ checks }: { readonly checks: ReadonlyArray<PrCheck> }) {
   const [open, setOpen] = useState(false);
   const ordered = checks.map((c, i) => ({ c, i, rank: prCheckRank(c) })).sort((a, b) => a.rank - b.rank || a.i - b.i);
-  const shown = open ? ordered : ordered.slice(0, CHECK_ROWS_SHOWN);
+  // Under the cap there is nothing to open, and a list that shrank under it
+  // and grew back comes back folded.
+  const expanded = open && ordered.length > CHECK_ROWS_SHOWN;
+  if (open && !expanded) setOpen(false);
+  const shown = expanded ? ordered : ordered.slice(0, CHECK_ROWS_SHOWN);
   const hidden = ordered.slice(shown.length);
   return (
     <ul className={styles["checks"]}>
       {shown.map(({ c, i, rank }) => {
         const mark = CHECK_MARK[rank];
-        // Stopped short says how; not yet running says what it waits in (queued, waiting for an approval).
-        const status = c.status.toLowerCase();
-        const word = rank === 1 ? (c.conclusion ?? "").toLowerCase().replaceAll("_", " ") : rank === 2 ? (status === "in_progress" ? "running" : status.replaceAll("_", " ")) : null;
+        const word = checkRowWord(c, rank);
         return (
           <li key={i} data-rank={rank}>
             <Icon name={mark.glyph} size={12} className={cx(styles["glyph"], styles[mark.tone])} data-tone={mark.tone} />
@@ -261,12 +261,20 @@ function CheckRows({ checks }: { readonly checks: ReadonlyArray<PrCheck> }) {
       })}
       {ordered.length > CHECK_ROWS_SHOWN ? (
         <li className={styles["moreRow"]}>
-          <button type="button" className={styles["more"]} aria-expanded={open} onClick={() => setOpen(!open)} data-testid="pr-checks-more">
-            {open ? "Show fewer" : `Show ${hidden.length} more${hidden.every((h) => h.rank === 3) ? " passing" : ""}`}
-            <Icon name={open ? "chevron-up" : "chevron-down"} size={12} />
+          <button type="button" className={styles["more"]} aria-expanded={expanded} onClick={() => setOpen(!expanded)} data-testid="pr-checks-more">
+            {expanded ? "Show fewer" : `Show ${hidden.length} more${hidden.every((h) => h.rank === 3) ? " passing" : ""}`}
+            <Icon name={expanded ? "chevron-up" : "chevron-down"} size={12} />
           </button>
         </li>
       ) : null}
     </ul>
   );
+}
+
+/** Stopped short says how; not yet running says what it waits in (queued, waiting for an approval). */
+function checkRowWord(c: PrCheck, rank: number): string | null {
+  const status = c.status.toLowerCase();
+  if (rank === 1) return (c.conclusion ?? "").toLowerCase().replaceAll("_", " ");
+  if (rank === 2) return status === "in_progress" ? "running" : status.replaceAll("_", " ");
+  return null;
 }

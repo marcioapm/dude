@@ -596,7 +596,7 @@ function ReviewerDemo() {
   );
 }
 
-/** A monorepo's CI: most jobs skipped by path filters, two failing, two still running. */
+/** A monorepo's CI: most jobs skipped by path filters, two failing, one cancelled, two still running. */
 const MANY_CHECKS = [
   ...["webhooker", "previewer", "exporter", "notifyman", "scheduler", "engine", "collector", "transformer", "lakeman", "backup"].map((name) => ({ name, status: "completed", conclusion: "skipped" })),
   ...Array.from({ length: 6 }, (_, i) => ({ name: `web / unit tests (shard ${i + 1}/6)`, status: "completed", conclusion: "success", durationMs: 380_000 + i * 21_000 })),
@@ -622,7 +622,7 @@ const SKIPPED_CHECKS = ["webhooker", "previewer", "exporter"].map((name) => ({ n
 function ChecksDemo() {
   return (
     <Col>
-      <Label>Two failing, two running, the rest behind Show more</Label>
+      <Label>Two failing, one cancelled, two running, the rest behind Show more</Label>
       <PullRequestPanel pr={{ number: 6158, url: "#", title: "Scheduler retries a lost lease once", repositoryName: "control-plane", headBranch: "dude/cp-41/attempt-1",
         state: "open", review: "pending", baseBranch: "main", mergeable: "clean", checks: MANY_CHECKS }} />
       <Label>Finished, one cancelled</Label>

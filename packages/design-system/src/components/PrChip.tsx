@@ -63,9 +63,10 @@ export function prFacts(pr: PrChipPullRequest): string[] {
     const diagnostic = prCheckDiagnostic(pr.checks);
     const failing = checks.filter(prCheckFailed);
     const done = checks.filter((c) => c.status.toLowerCase() === "completed").length;
+    const passed = checks.filter((c) => prCheckRank(c) === 3).length;
     if (failing.length > 0) out.push(`Checks: ${failing.map((c) => c.name).join(", ")} failing`);
     else if (done < checks.length) out.push(`Checks: running (${done} of ${checks.length} done)`);
-    else if (checks.some((c) => prCheckRank(c) === 1)) out.push(`Checks: ${checks.filter((c) => prCheckRank(c) === 3).length} of ${checks.length} passed`);
+    else if (passed < checks.length) out.push(`Checks: ${passed} of ${checks.length} passed`);
     else if (checks.length > 0) out.push(diagnostic ? `Checks: ${checks.length} readable passing` : `Checks: all ${checks.length} passing`);
     if (diagnostic) out.push(prCheckDiagnosticReason(diagnostic));
   } else {
