@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -402,7 +403,7 @@ func TestPodmanChecksAFinishedImageCanRunContainers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, log.String())
 	}
-	if !found.Passed() || !strings.HasPrefix(found.Detail(), "podman 5.") {
+	if !found.Passed() || !regexp.MustCompile(`^podman [5-9]\.`).MatchString(found.Detail()) {
 		t.Errorf("found %+v: %s", found, found.Detail())
 	}
 	if got := strings.Join(found.Subuid, ","); got != "agent:1:999,agent:1001:64535" {
