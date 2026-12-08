@@ -108,7 +108,7 @@ func TestADeferredCheckPendingOnARunningWorkflowWaitsForIt(t *testing.T) {
 	_, _, key := w.secondAsk(task)
 	id, run := w.benchDispatched(task)
 	if status, out := w.answerPending(task, key, id); status != 200 {
-		t.Logf("pending on %s: %d %v", id, status, out)
+		t.Fatalf("pending on %s: %d %v", id, status, out)
 	}
 	w.askWaitPassed(task)
 	w.noDischargeWhile(task, "the workflow still running past the ask's wait")
@@ -235,6 +235,14 @@ func TestAPendingCheckPastItsBoundGoesToAPerson(t *testing.T) {
 	}
 	w.askWaitPassed(task)
 	w.noDischargeWhile(task, "pending within its bound")
+	// The delivery's own timer is the pending bound (no sync sees it
+	// pass), not the ask's deadline, long past.
+	if n := w.count(`SELECT count(*) FROM workflow_runs r, workflow_dispatches d WHERE r.task_id = $1 AND r.workflow_type = 'task.delivery'
+		AND d.id = $2 AND (r.state->>'reweighAt')::timestamptz BETWEEN d.dispatched_at + interval '24 hours' AND d.dispatched_at + interval '24 hours 10 seconds'`,
+		task, id); n != 1 {
+		t.Fatalf("the delivery's reweighAt is not the pending bound: %s", w.str(`SELECT COALESCE(state->>'reweighAt', 'none') FROM workflow_runs
+			WHERE task_id = $1 AND workflow_type = 'task.delivery'`, task))
+	}
 	mustExec(t, w.owner, `UPDATE events SET payload = jsonb_set(payload, ARRAY['pendingUntil', $3::text], to_jsonb(now() - interval '1 second'))
 		WHERE task_id = $1 AND event_type = $2 AND payload ? 'pendingUntil'`, task, delivery.EvRunChecksConducted, id)
 	w.until("the discharge escalation", func() bool {
@@ -282,8 +290,9 @@ func TestPendingIsRefusedOnADispatchThatIsNotThisChecksRunningOne(t *testing.T) 
 
 // The heads move while a check is pending: a new ask at the new heads,
 // as today. The old ask and its pending are moot: an answer to it is
-// refused, and the old run (dispatched before the new head) is no
-// pending at the new ask.
+// refused, the old run (dispatched before the new head) is no pending at
+// the new ask, and its end asks nothing again (the check stands on the
+// newest ask at the heads, which no pending answered).
 func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 	w, task := pendingWorld(t)
 	_, _, first := w.secondAsk(task)
@@ -326,6 +335,12 @@ func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 		w.reweigh(task)
 		w.pump()
 	}
+	// The old run's end was seen, and had the delivery weigh again...
+	if n := w.pendingEndedSignals(task); n != 1 {
+		t.Fatalf("%d pending-ended signals after the old run ended, want 1", n)
+	}
+	// ...which asks nothing again: the check stands on the ask at H2, not
+	// on the pending answer to the ask at H1.
 	if n := len(w.deferredWakes(task)); n != 2 {
 		t.Fatalf("%d second asks' wakes after the old run ended, want 2", n)
 	}

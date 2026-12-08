@@ -218,30 +218,11 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 				s.asked[command][heads] = cursor
 			}
 		case EvRunChecksConducted:
-			// An answer with a check pending answers it only once its
-			// dispatch ends and the conductor is asked again (or its
-			// bound passes): the ask is still open.
-			pendingOnly := false
-			for _, v := range p.Checks {
-				pendingOnly = pendingOnly || v.Verdict == VerdictPending
+			answers := make([]ConductedCheck, len(p.Checks))
+			for i, v := range p.Checks {
+				answers[i] = ConductedCheck{Command: v.Command, Verdict: v.Verdict, Reason: v.Reason, DispatchID: v.DispatchID}
 			}
-			if a := s.asks[p.AskCursor]; a != nil && !pendingOnly {
-				a.Answered = true
-			}
-			for _, v := range p.Checks {
-				command := strings.TrimSpace(v.Command)
-				s.latest[command] = dischargeAnswer{v.Verdict, v.Reason}
-				delete(s.pending, command)
-				switch v.Verdict {
-				case VerdictPending:
-					s.pending[command] = pendingAnswer{Dispatch: v.DispatchID, AskCursor: p.AskCursor, Until: p.PendingUntil[v.DispatchID]}
-				case VerdictBacked:
-					if s.backed[command] == nil {
-						s.backed[command] = map[string]bool{}
-					}
-					s.backed[command][heads] = true
-				}
-			}
+			s.answer(p.AskCursor, heads, answers, p.PendingUntil)
 		case EvRunChecksDecided:
 			for _, c := range p.Commands {
 				s.waived[strings.TrimSpace(c)] = true
@@ -253,6 +234,37 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 		return nil, err
 	}
 	return s, readPendingTx(ctx, tx, s)
+}
+
+// answer applies the conductor's answer to the ask at askCursor, at the
+// heads named heads: each check's verdict is the latest said about it,
+// and a newer verdict replaces an older pending one (a pending answer is
+// the latest said, or none). until: each pending dispatch's bound. An
+// answer with a check pending answers the ask only once its dispatch
+// ends and the conductor is asked again (or its bound passes): the ask
+// is still open.
+func (s *deferredState) answer(askCursor int64, heads string, checks []ConductedCheck, until map[string]time.Time) {
+	anyPending := false
+	for _, v := range checks {
+		anyPending = anyPending || v.Verdict == VerdictPending
+	}
+	if a := s.asks[askCursor]; a != nil && !anyPending {
+		a.Answered = true
+	}
+	for _, v := range checks {
+		command := strings.TrimSpace(v.Command)
+		s.latest[command] = dischargeAnswer{v.Verdict, v.Reason}
+		delete(s.pending, command)
+		switch v.Verdict {
+		case VerdictPending:
+			s.pending[command] = pendingAnswer{Dispatch: v.DispatchID, AskCursor: askCursor, Until: until[v.DispatchID]}
+		case VerdictBacked:
+			if s.backed[command] == nil {
+				s.backed[command] = map[string]bool{}
+			}
+			s.backed[command][heads] = true
+		}
+	}
 }
 
 // readPendingTx reads, for each check pending on a dispatch, whether that
