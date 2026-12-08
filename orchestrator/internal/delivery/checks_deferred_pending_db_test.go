@@ -289,3 +289,36 @@ func TestPendingOnAnotherRepositorysDispatchIsRefused(t *testing.T) {
 		t.Fatalf("pending on another repository's dispatch: %v", err)
 	}
 }
+
+// A completed run is read again for a while (DispatchFollowAfter): only
+// the pass that saw it end signals the delivery; a re-read of it signals
+// nothing (the signal row is cleared here, so a second would show).
+func TestOnlyThePassThatSeesARunEndSignals(t *testing.T) {
+	f := newPendingFixture(t)
+	key := f.ask("h1")
+	if err := f.decide(key, [3]string{"bench", VerdictBacked, ""}, [3]string{"e2e", VerdictPending, "wfd_e2e"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	settle := func(status string) {
+		t.Helper()
+		if err := f.app.InOrg(ctx, f.org, func(tx pgx.Tx) error {
+			return SettleDispatchTx(ctx, tx, f.org, "wfd_e2e", DispatchRead{Run: &forge.RunState{ID: 2, Attempt: 1, Status: status, Conclusion: "success"}})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settle("in_progress")
+	if n := f.pendingEndedSignals(); n != 0 {
+		t.Fatalf("%d pending-ended signals while running", n)
+	}
+	settle("completed")
+	if n := f.pendingEndedSignals(); n != 1 {
+		t.Fatalf("%d pending-ended signals once completed, want 1", n)
+	}
+	f.exec(`DELETE FROM workflow_signals WHERE workflow_run_id = 'wf_d'`)
+	settle("completed")
+	if n := f.pendingEndedSignals(); n != 0 {
+		t.Fatalf("a re-read of the completed run signalled again (%d)", n)
+	}
+}

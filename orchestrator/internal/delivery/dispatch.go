@@ -653,6 +653,7 @@ func SettleDispatchTx(ctx context.Context, tx pgx.Tx, org, id string, read Dispa
 		return err
 	}
 	now := time.Now().UTC()
+	before := d
 	switch {
 	case d.State == DispatchDispatching:
 		if now.Sub(d.At) > DispatchReservedFor {
@@ -688,8 +689,12 @@ func SettleDispatchTx(ctx context.Context, tx pgx.Tx, org, id string, read Dispa
 		d.failing, d.LastError, d.Outcome, d.woken, d.completed, d.readAfter); err != nil {
 		return err
 	}
-	if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
-		return err
+	// Only when this pass moved it: re-reading a dispatch already ended
+	// (a completed run is read for DispatchFollowAfter) signals nothing.
+	if d.State != before.State || d.Outcome != before.Outcome || d.Attempt != before.Attempt {
+		if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
+			return err
+		}
 	}
 	return deliverDispatchTx(ctx, tx, org, d)
 }
