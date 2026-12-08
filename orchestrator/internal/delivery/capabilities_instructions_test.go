@@ -594,3 +594,26 @@ func TestNoRunReportsThePullRequestsCIAsACheck(t *testing.T) {
 		}
 	}
 }
+
+// Who runs a workflow-only check is said so that it holds with or without
+// a conductor: a delivery no conductor decides rejects a not-run check, and
+// a person runs it.
+func TestWhoRunsAWorkflowOnlyCheckHoldsWithoutAConductor(t *testing.T) {
+	const who = "the conductor, or a person when none decides the task, runs it"
+	for _, role := range []string{"implementer", "fixer", "simplifier", "reviewer", "investigator"} {
+		defaults := capabilities.Default(toolRoleOf(role))
+		for name, in := range instructionRuns(role, &defaults) {
+			got := Instructions(role, "correctness", in)
+			if !strings.Contains(got, who) {
+				t.Errorf("%s: not told %q", name, who)
+			}
+			if strings.Contains(got, "the conductor runs it") || strings.Contains(got, "the task's conductor runs it") {
+				t.Errorf("%s: promised the conductor runs it", name)
+			}
+		}
+	}
+	got := Instructions(RoleBrainstorm, "", InstructionsInput{Tools: true, CLI: true, Anywhere: true})
+	if !strings.Contains(got, "are the task's conductor's, or a person's when no conductor decides it.") {
+		t.Error("the brainstorm is told a workflow is the conductor's alone")
+	}
+}
