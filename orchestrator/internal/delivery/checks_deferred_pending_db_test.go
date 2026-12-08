@@ -275,6 +275,39 @@ func TestFailedSupervisorPassesEndNoPendingCheck(t *testing.T) {
 	}
 }
 
+// Failed reads that make a pending check's dispatch cannot_see move its
+// outcome, yet end nothing: cannot_see is no end (DispatchRow.ended), so
+// no signal. The next good read, of the run completed, ends it: one.
+func TestCannotSeeOfAPendingChecksRunSignalsNothing(t *testing.T) {
+	f := newPendingFixture(t)
+	key := f.ask("h1")
+	if err := f.decide(key, [3]string{"bench", VerdictBacked, ""}, [3]string{"e2e", VerdictPending, "wfd_e2e"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	settle := func(read DispatchRead) {
+		t.Helper()
+		if err := f.app.InOrg(ctx, f.org, func(tx pgx.Tx) error {
+			return SettleDispatchTx(ctx, tx, f.org, "wfd_e2e", read)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range DispatchCannotSeeReads {
+		settle(DispatchRead{Err: errors.New("502")})
+	}
+	if n := countEvents(t, f.owner, `SELECT count(*) FROM workflow_dispatches WHERE id = 'wfd_e2e' AND outcome = 'cannot_see'`); n != 1 {
+		t.Fatal("not cannot_see after the failed reads")
+	}
+	if n := f.pendingEndedSignals(); n != 0 {
+		t.Fatalf("%d pending-ended signals at cannot_see", n)
+	}
+	settle(DispatchRead{Run: &forge.RunState{ID: 2, Attempt: 1, Status: "completed", Conclusion: "success"}})
+	if n := f.pendingEndedSignals(); n != 1 {
+		t.Fatalf("%d pending-ended signals once seen completed, want 1", n)
+	}
+}
+
 // Pending on a dispatch in a repository the ask names no head for is
 // refused, naming the repositories it asks at.
 func TestPendingOnAnotherRepositorysDispatchIsRefused(t *testing.T) {
