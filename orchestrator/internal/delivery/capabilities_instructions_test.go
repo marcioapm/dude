@@ -528,6 +528,10 @@ const (
 
 var writerRoles = []string{"implementer", "fixer", "simplifier"}
 
+// The roles told what a workflow-only check is: the writers, the reviewer
+// and the investigator.
+var workflowRoles = []string{"implementer", "fixer", "simplifier", "reviewer", "investigator"}
+
 // A Run without GitHub is told so, and how to report what only a workflow
 // can run; a Run with GitHub (the conductor, the brainstorm) is not.
 func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
@@ -540,8 +544,8 @@ func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
 			if strings.Contains(got, noGitHubLine) == hasGitHub {
 				t.Errorf("%s (GitHub %v): told it has no GitHub %v", name, hasGitHub, !hasGitHub)
 			}
-			if strings.Contains(got, workflowCheck) != (writer && !defaults.Tool("run_workflow")) {
-				t.Errorf("%s: workflow-only check line %v", name, !(writer && !hasGitHub))
+			if want := writer && !defaults.Tool("run_workflow"); strings.Contains(got, workflowCheck) != want {
+				t.Errorf("%s: workflow-only check line %v, want %v", name, !want, want)
 			}
 		}
 		if role == RoleConductor || role == RoleBrainstorm {
@@ -579,7 +583,7 @@ func TestEachGitHubToolAloneLiftsItsLines(t *testing.T) {
 		dispatches := slices.Contains(c.Tools, "run_workflow")
 		for _, role := range []string{"implementer", "fixer", "simplifier", "reviewer", "investigator", "qa_browser"} {
 			g := capabilities.Of(append(slices.Clone(capabilities.Defaults[toolRoleOf(role)]), c.Key)...)
-			writer := slices.Contains(writerRoles, role)
+			want := slices.Contains(writerRoles, role) && !dispatches
 			for name, in := range instructionRuns(role, &g) {
 				got := Instructions(role, "correctness", in)
 				if strings.Contains(got, noGitHubLine) {
@@ -588,10 +592,10 @@ func TestEachGitHubToolAloneLiftsItsLines(t *testing.T) {
 				if strings.Contains(got, readerWorkflow) {
 					t.Errorf("%s granted %s: told to say a workflow was not run", name, c.Key)
 				}
-				if want := writer && !dispatches; strings.Contains(got, workflowCheck) != want {
+				if strings.Contains(got, workflowCheck) != want {
 					t.Errorf("%s granted %s: workflow-only check line %v, want %v", name, c.Key, !want, want)
 				}
-				if want := writer && !dispatches; strings.Contains(got, workflowExempt) != want {
+				if strings.Contains(got, workflowExempt) != want {
 					t.Errorf("%s granted %s: failed-check exemption %v, want %v", name, c.Key, !want, want)
 				}
 			}
@@ -717,10 +721,9 @@ func TestNoRunReportsThePullRequestsCIAsACheck(t *testing.T) {
 	for _, role := range PromptRoles {
 		defaults := capabilities.Default(toolRoleOf(role))
 		for name, in := range instructionRuns(role, &defaults) {
-			in.SessionChild = false
 			got := Instructions(role, "correctness", in)
 			for _, line := range strings.Split(got, "\n") {
-				if !strings.Contains(line, "only a GitHub workflow") && !strings.Contains(line, "only GitHub can run") {
+				if !strings.Contains(line, workflowCheck) && !strings.Contains(line, readerWorkflow) {
 					continue
 				}
 				rest := strings.ReplaceAll(line, own, "")
@@ -730,12 +733,11 @@ func TestNoRunReportsThePullRequestsCIAsACheck(t *testing.T) {
 					}
 				}
 			}
-			told := strings.Contains(got, "A check the task asks for that only a GitHub workflow can run") ||
-				strings.Contains(got, "When the task asks for a workflow only GitHub can run")
+			told := strings.Contains(got, workflowCheck) || strings.Contains(got, readerWorkflow)
 			if told && !strings.Contains(got, own) {
 				t.Errorf("%s: told of workflow-only checks, not that the pull request's CI is not one", name)
 			}
-			if told != slices.Contains([]string{"implementer", "fixer", "simplifier", "reviewer", "investigator"}, role) {
+			if told != slices.Contains(workflowRoles, role) {
 				t.Errorf("%s: told of workflow-only checks %v", name, told)
 			}
 		}
@@ -746,13 +748,12 @@ func TestNoRunReportsThePullRequestsCIAsACheck(t *testing.T) {
 // a conductor: a delivery no conductor decides rejects a not-run check, and
 // a person runs it.
 func TestWhoRunsAWorkflowOnlyCheckHoldsWithoutAConductor(t *testing.T) {
-	const who = "the conductor, or a person when none decides the task, runs it"
-	for _, role := range []string{"implementer", "fixer", "simplifier", "reviewer", "investigator"} {
+	for _, role := range workflowRoles {
 		defaults := capabilities.Default(toolRoleOf(role))
 		for name, in := range instructionRuns(role, &defaults) {
 			got := Instructions(role, "correctness", in)
-			if !strings.Contains(got, who) {
-				t.Errorf("%s: not told %q", name, who)
+			if !strings.Contains(got, conductorRunsIt) {
+				t.Errorf("%s: not told %q", name, conductorRunsIt)
 			}
 			if strings.Contains(got, "the conductor runs it") || strings.Contains(got, "the task's conductor runs it") {
 				t.Errorf("%s: promised the conductor runs it", name)
@@ -806,7 +807,7 @@ func TestAWorkflowOnlyCheckIsDefinedOnce(t *testing.T) {
 			got := Instructions(role, "correctness", in)
 			n := strings.Count(got, "(a manual or nightly workflow)")
 			want := 0
-			if slices.Contains(writerRoles, role) || role == "reviewer" || role == "investigator" {
+			if slices.Contains(workflowRoles, role) {
 				want = 1
 			}
 			if n != want {
