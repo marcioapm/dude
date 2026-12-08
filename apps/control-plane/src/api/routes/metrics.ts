@@ -6,10 +6,40 @@
  * task's `?attempt=N` limits every figure to that attempt's Runs (073).
  */
 
+import { SQL } from "bun";
 import { costSplit, type CostProvenance } from "@dude/domain";
-import { withOrg } from "../../db/client.ts";
-import { intParam, json, notFound } from "../http.ts";
+import { type OrgScope, withOrg } from "../../db/client.ts";
+import { HttpError, intParam, json, notFound } from "../http.ts";
 import type { RequestContext, Router } from "../router.ts";
+
+/**
+ * How long one metrics query may run (dude#538). dude_app has no
+ * statement_timeout of its own, and a task with a pathological ledger once
+ * kept three of these reads going for six days after their callers had
+ * given up. Set for each request's transaction only, as the automations'
+ * run list sets jit; the role's default stays the sweepers' and the
+ * migrations'.
+ */
+const METRICS_TIMEOUT = "15s";
+
+/** A metrics read in the organisation's transaction, cut off at METRICS_TIMEOUT. */
+async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => Promise<T>): Promise<T> {
+  try {
+    return await withOrg(organizationId, async (scope) => {
+      await scope.sql.unsafe(`SET LOCAL statement_timeout = '${METRICS_TIMEOUT}'`);
+      return fn(scope);
+    });
+  } catch (err) {
+    // SQLSTATE 57014 (Bun's errno) is also an operator's or a client's
+    // cancel; PostgreSQL tells the deadline apart by its message alone
+    // ("... due to statement timeout", not "... due to user request"), as
+    // attempt-metrics.test.ts pins. Only the deadline is a 503.
+    if (err instanceof SQL.PostgresError && err.errno === "57014" && err.message.includes("statement timeout")) {
+      throw new HttpError(503, `the metrics took longer than ${METRICS_TIMEOUT} to read; try again later`, "metrics_timeout");
+    }
+    throw err;
+  }
+}
 
 const ms = (s: unknown) => (s === null || s === undefined ? null : Math.round(Number(s) * 1000));
 
@@ -45,7 +75,7 @@ const attemptParam = (ctx: RequestContext): number | null =>
 async function taskMetrics(ctx: RequestContext): Promise<Response> {
   const id = ctx.params.id!;
   const attempt = attemptParam(ctx);
-  const out = await withOrg(ctx.principal.organizationId, async ({ sql }) => {
+  const out = await withDeadline(ctx.principal.organizationId, async ({ sql }) => {
     const [task] = (attempt === null
       ? await sql`SELECT * FROM task_metrics(${id})`
       : await sql`SELECT * FROM attempt_metrics(${id}, ${attempt})`) as Array<Record<string, unknown>>;
@@ -75,7 +105,7 @@ async function taskMetrics(ctx: RequestContext): Promise<Response> {
 
 async function epicMetrics(ctx: RequestContext): Promise<Response> {
   const id = ctx.params.id!;
-  const out = await withOrg(ctx.principal.organizationId, async ({ sql }) => {
+  const out = await withDeadline(ctx.principal.organizationId, async ({ sql }) => {
     const found = (await sql`SELECT 1 FROM epics WHERE id = ${id}`) as unknown[];
     if (found.length === 0) return null;
     const [m] = (await sql`SELECT * FROM epic_metrics(${id})`) as Array<Record<string, unknown>>;

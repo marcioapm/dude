@@ -312,3 +312,56 @@ test("the largest attempt runs.attempt can hold is taken, and has no Runs", asyn
 test("an empty attempt is the whole task, as for any number parameter", async () => {
   expect((await get("/v1/tasks/wi_1/metrics?attempt=")).runs).toHaveLength(3);
 });
+
+test("a metrics read that outlasts its 15 s deadline is cancelled and answered 503, not a 500, for a task and an epic", async () => {
+  await owner`INSERT INTO epics (id, organization_id, project_id, title) VALUES ('ep_timeout', ${ORG}, ${PROJECT}, 'Slow') ON CONFLICT DO NOTHING`;
+  // Held from another connection, the tasks table keeps task_metrics and
+  // epic_metrics (which reads its tasks) waiting until each request's
+  // statement_timeout cancels it. Both wait at once, on the one lock.
+  let res: Response[] = [];
+  const started = performance.now();
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    res = await Promise.all([call("/v1/tasks/wi_1/metrics"), call("/v1/epics/ep_timeout/metrics")]);
+  });
+  const took = performance.now() - started;
+  for (const r of res) {
+    expect(r.status).toBe(503);
+    expect(((await r.json()) as { error: { code: string } }).error.code).toBe("metrics_timeout");
+  }
+  expect(took).toBeGreaterThan(14_000);
+  expect(took).toBeLessThan(25_000);
+  // The deadline was the request's transaction's alone.
+  expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
+  expect((await call("/v1/epics/ep_timeout/metrics")).status).toBe(200);
+}, 40_000);
+
+test("a metrics read an operator cancels is not taken for the deadline", async () => {
+  // pg_cancel_backend is SQLSTATE 57014 too, "due to user request": an
+  // internal error, not metrics_timeout.
+  let res!: Response;
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    // The 500 it answers is logged as an unhandled error; not here.
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      const pending = call("/v1/tasks/wi_1/metrics");
+      let cancelled = false;
+      for (let i = 0; i < 100 && !cancelled; i++) {
+        await Bun.sleep(50);
+        const [row] = await owner`SELECT count(*)::int AS n FROM (
+          SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+          WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock') c`;
+        cancelled = row.n > 0;
+      }
+      expect(cancelled).toBe(true);
+      res = await pending;
+    } finally {
+      console.error = errors;
+    }
+  });
+  expect(res.status).toBe(500);
+  expect(((await res.json()) as { error: { code: string } }).error.code).toBe("internal");
+  expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
+}, 20_000);
