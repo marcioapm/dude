@@ -795,3 +795,23 @@ func TestAWorkflowOnlyChecksCommandIsTheWorkflowsFile(t *testing.T) {
 		}
 	}
 }
+
+// What a workflow-only check is, is said once in a Run's file: in the
+// workflow-check line for a writer, in the no-GitHub line for a reviewer
+// and an investigator.
+func TestAWorkflowOnlyCheckIsDefinedOnce(t *testing.T) {
+	for _, role := range PromptRoles {
+		defaults := capabilities.Default(toolRoleOf(role))
+		for name, in := range instructionRuns(role, &defaults) {
+			got := Instructions(role, "correctness", in)
+			n := strings.Count(got, "(a manual or nightly workflow)")
+			want := 0
+			if slices.Contains(writerRoles, role) || role == "reviewer" || role == "investigator" {
+				want = 1
+			}
+			if n != want {
+				t.Errorf("%s: a workflow-only check defined %d times, want %d", name, n, want)
+			}
+		}
+	}
+}
