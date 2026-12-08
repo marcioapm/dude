@@ -262,6 +262,14 @@ rChecksNoBase                           refusals/delivery/checks/no-base
 rChecksWaiverCursor                     refusals/delivery/checks/waiver-cursor
 rChecksMissingVerdict                   refusals/delivery/checks/missing
 rChecksReasonLong                       refusals/delivery/checks/reason-long
+rChecksPendingFirstAsk                  refusals/delivery/checks/pending-first-ask
+rChecksPendingNoDispatch                refusals/delivery/checks/pending-no-dispatch
+rChecksPendingNoSuchDispatch            refusals/delivery/checks/pending-no-such-dispatch
+rChecksPendingNotAtHeads                refusals/delivery/checks/pending-not-at-heads
+rChecksPendingOtherRepo                 refusals/delivery/checks/pending-other-repo
+rChecksPendingOlderHead                 refusals/delivery/checks/pending-older-head
+rChecksPendingEnded                     refusals/delivery/checks/pending-ended
+rChecksPendingAgain                     refusals/delivery/checks/pending-again
 rDispatchWorkflowFile                   refusals/delivery/dispatch/workflow-file
 rDispatchNotTaskRepository              refusals/delivery/dispatch/not-task-repository
 rDispatchNotOnGitHub                    refusals/delivery/dispatch/not-on-github

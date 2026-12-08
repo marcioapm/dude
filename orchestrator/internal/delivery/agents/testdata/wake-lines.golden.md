@@ -96,7 +96,7 @@ Escalation: checks unverified. Actions: retry, waive, stop. Decide non-person-on
 
 ## escalated-checks-discharge
 
-Escalation: checks unverified. Actions: waive, stop. Decide non-person-only actions directly with decide_escalation and your note; explicit retries may extend rounds. Person-only actions need ask_person: one question, exactly one recommended choice, proposed reason where required; the owner's pick decides directly. A backed decide_checks answer to the open second checks ask (runId run_impl, turn 42, ask checks:run_impl:42:d1:0a1b2c3d4e5f) at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it. Waive is for a check that was not kept; a reject still goes to the person. The checks not verified: gh workflow run bench.yml: the conductor did not answer the ask to keep it by its deadline.
+Escalation: checks unverified. Actions: waive, stop. Decide non-person-only actions directly with decide_escalation and your note; explicit retries may extend rounds. Person-only actions need ask_person: one question, exactly one recommended choice, proposed reason where required; the owner's pick decides directly. A backed decide_checks answer to the open second checks ask (runId run_impl, turn 42, ask checks:run_impl:42:d1:0a1b2c3d4e5f) at the current heads settles this escalation by itself, with no person's waiver: keep the checks, then answer it; so does pending on the run_workflow dispatch you started for a check, still running (dude asks again when it ends). Waive is for a check that was not kept; a reject still goes to the person. The checks not verified: gh workflow run bench.yml: the conductor did not answer the ask to keep it by its deadline.
 
 ## escalation-answered
 
