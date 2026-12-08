@@ -285,8 +285,11 @@ describe("PullRequestPanel checks", () => {
     expect(mark(h)).toBe("stop/attention");
     expect(rowMarks(h)).toEqual(["stop/attention", "check/ok"]);
     expect(chip(checks)).toEqual(["Checks: 1 of 2 passed"]);
-    // Still running beside it: the running ring, attention.
-    expect(mark(panel([...checks, started("lint", "in_progress")]))).toBe("circle-dotted/attention");
+    // Still running beside it: running wins, in the line, its ring and the chip.
+    const mixed = [...checks, started("lint", "in_progress")];
+    expect(mark(panel(mixed))).toBe("circle-dotted/attention");
+    expect(line(panel(mixed))).toBe("Checks running · 2 of 3 done");
+    expect(chip(mixed)).toEqual(["Checks: running (2 of 3 done)"]);
     expect(mark(panel([done("unit", "success")]))).toBe("circle-check/ok");
     expect(mark(panel([done("unit", "failure")]))).toBe("circle-x/bad");
   });
