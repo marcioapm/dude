@@ -26,10 +26,16 @@ import type { RequestContext, Router } from "../router.ts";
  * slow ones together reach this one, which ends the session: PostgreSQL
  * terminates the connection (FATAL 25P04) and Bun's pool drops it and
  * opens another for the next request. A request holds a connection for at
- * most ~16 s instead of 30-45 s. Mutable only for
- * attempt-metrics.test.ts, which shortens both.
+ * most ~16 s instead of 30-45 s.
  */
-export const metricsDeadline = { statementMs: 15_000, transactionMs: 16_000 };
+type MetricsDeadline = Readonly<{ statementMs: number; transactionMs: number }>;
+const METRICS_DEADLINE: MetricsDeadline = Object.freeze({ statementMs: 15_000, transactionMs: 16_000 });
+let metricsDeadline = METRICS_DEADLINE;
+
+/** attempt-metrics.test.ts shortens the deadlines; none puts them back. */
+export function setMetricsDeadlineForTests(deadline?: MetricsDeadline): void {
+  metricsDeadline = deadline ? Object.freeze({ ...deadline }) : METRICS_DEADLINE;
+}
 
 /**
  * Bun's codes for a connection that went away under a query. Bun 1.4 does
@@ -42,7 +48,10 @@ const CONNECTION_LOST = new Set(["ERR_POSTGRES_CONNECTION_CLOSED", "ERR_POSTGRES
 /** A metrics read in the organisation's transaction, cut off at metricsDeadline. */
 async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => Promise<T>): Promise<T> {
   const { statementMs, transactionMs } = metricsDeadline;
-  // From the transaction's start, as the server's clock: not the wait for a connection.
+  // From just before the set_config, whose statement starts the server's
+  // transaction_timeout clock (not BEGIN, nor the wait for a connection):
+  // so elapsed here is never more than the server's, and a connection lost
+  // with elapsed >= transactionMs was lost after the server's deadline.
   let started = Infinity;
   try {
     return await withOrg(organizationId, async (scope) => {
@@ -56,25 +65,27 @@ async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => 
       return fn(scope);
     });
   } catch (err) {
-    if (err instanceof SQL.PostgresError && isDeadline(err, performance.now() - started, transactionMs)) {
-      throw new HttpError(503, `the metrics took longer than ${statementMs / 1000} s to read; try again later`, "metrics_timeout");
+    const fired = err instanceof SQL.PostgresError ? deadlineOf(err, performance.now() - started, transactionMs) : null;
+    if (fired) {
+      const limit = fired === "statement" ? `one query took longer than ${statementMs / 1000} s` : `the read took longer than ${transactionMs / 1000} s in all`;
+      throw new HttpError(503, `the metrics took too long to read (${limit}); try again later`, "metrics_timeout");
     }
     throw err;
   }
 }
 
 /**
- * Whether a metrics read failed on its deadline. SQLSTATE 57014 (Bun's
+ * Which deadline a metrics read failed on, if either. SQLSTATE 57014 (Bun's
  * errno) is also an operator's or a client's cancel; PostgreSQL tells the
  * statement deadline apart by its message alone ("... due to statement
  * timeout", not "... due to user request"), as attempt-metrics.test.ts
  * pins. The transaction deadline is 25P04 should Bun pass it on, else a
  * connection lost once the transaction's time was up.
  */
-function isDeadline(err: InstanceType<typeof SQL.PostgresError>, elapsedMs: number, transactionMs: number): boolean {
-  if (err.errno === "57014") return err.message.includes("statement timeout");
-  if (err.errno === "25P04") return true;
-  return CONNECTION_LOST.has(err.code) && elapsedMs >= transactionMs;
+function deadlineOf(err: InstanceType<typeof SQL.PostgresError>, elapsedMs: number, transactionMs: number): "statement" | "transaction" | null {
+  if (err.errno === "57014") return err.message.includes("statement timeout") ? "statement" : null;
+  if (err.errno === "25P04") return "transaction";
+  return CONNECTION_LOST.has(err.code) && elapsedMs >= transactionMs ? "transaction" : null;
 }
 
 const ms = (s: unknown) => (s === null || s === undefined ? null : Math.round(Number(s) * 1000));
