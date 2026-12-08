@@ -244,3 +244,84 @@ func TestALostConductorThatComesBackResumesAndItsBudgetResets(t *testing.T) {
 		t.Errorf("the Run was ended:\n%s", tk.describeRuns())
 	}
 }
+
+// ABS-38: a talker whose host was lost before it uploaded its snapshot.
+// lux reports the lost Run with a snapshot on no host and never uploaded
+// (GET's resume), and would end any resume of it lost again at once ("its
+// snapshot is no longer available"): it is not resumed at all, but ended
+// at once, its unread message handed to its one successor in the same
+// transaction, with no park and no unpark.
+func TestALostTalkerWhoseSnapshotIsGoneIsHandedOverWithoutAResume(t *testing.T) {
+	for _, kind := range []string{"conductor", "brainstorm"} {
+		t.Run(kind, func(t *testing.T) {
+			tk, run := talkers(t)[kind](t)
+			tk.syncer.RetryAhead = time.Hour
+			text := "did the build pass?"
+			tk.messageUnread(run, text)
+			id := tk.luxRunOf(run)
+			tk.lux.LoseBeforeUpload(id)
+			tk.releaseInput()
+			tk.until("the lost Run ended", func() bool {
+				return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
+			})
+			tk.until("a new Run to answer the message", func() bool {
+				next := tk.latest()
+				if next == run || next == "" {
+					return false
+				}
+				said := tk.said(next)
+				return len(said) > 0 && strings.Contains(said[len(said)-1], text)
+			})
+			tk.pumpFor(time.Second)
+			for _, r := range tk.lux.Runs() {
+				if r.ID == id && r.Resumed != 0 {
+					t.Errorf("lux Run %s resumed %d times, want none (calls %v)", id, r.Resumed, r.Calls)
+				}
+			}
+			if n, p := tk.unparks(run), tk.parks(run); n != 0 || p != "" {
+				t.Errorf("%d unparks, parks %q: want no park/unpark cycle", n, p)
+			}
+			if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'
+				AND payload->>'reason' LIKE '%state could not be recovered%'`, run); n != 1 {
+				t.Errorf("%d run.completed saying its state could not be recovered, want 1:\n%s", n, tk.describeRuns())
+			}
+			next := tk.latest()
+			if n := tk.count(`SELECT count(*) FROM runs n JOIN runs o ON o.id = $1
+				WHERE n.id <> o.id AND n.role = o.role AND n.created_at >= o.created_at
+				  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run); n != 1 {
+				t.Errorf("%d successors of the ended Run, want 1:\n%s", n, tk.describeRuns())
+			}
+			if n := tk.count(`SELECT count(*) FROM events c JOIN events n ON n.run_id = $2 AND n.event_type = 'run.created'
+				WHERE c.run_id = $1 AND c.event_type = 'run.completed' AND c.xmin::text = n.xmin::text`, run, next); n != 1 {
+				t.Errorf("the successor %s was not created in the transaction that ended %s", next, run)
+			}
+			if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.directive.failed' AND payload->>'nextRunId' = $2`,
+				run, next); n != 1 {
+				t.Errorf("%d of the ended Run's messages handed to %s, want 1", n, next)
+			}
+		})
+	}
+}
+
+// A lost talker lux still holds the snapshot of (uploaded: a spot reclaim,
+// a host lost after its upload) says so in GET's resume, and is resumed,
+// the same lux Run answering.
+func TestALostTalkerWhoseSnapshotWasUploadedIsResumed(t *testing.T) {
+	tk, run := talkers(t)["conductor"](t)
+	tk.syncer.RetryAhead = time.Hour
+	tk.messageUnread(run, "did the build pass?")
+	id := tk.luxRunOf(run)
+	tk.stopOnItsOwn(run, "lost")
+	lr, err := tk.syncer.Lux.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lr.Resume == nil || !lr.Resume.Uploaded || lr.SnapshotGone() {
+		t.Fatalf("lux's resume of a Run lost after its upload: %+v", lr.Resume)
+	}
+	tk.releaseInput()
+	tk.resumedAnswering(run, "did the build pass?")
+	if n := tk.unparks(run); n != 1 {
+		t.Errorf("%d resumes, want 1", n)
+	}
+}

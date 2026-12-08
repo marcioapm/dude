@@ -61,6 +61,36 @@ type Run struct {
 	Placement *ResumePlacement `json:"placement,omitempty"`
 	// A validateOnly resume's answer: lux would accept it.
 	Valid bool `json:"valid,omitempty"`
+	// On Get of a Run at rest (stopped, lost, failed, succeeded): what a
+	// resume would restore it from. nil from a lux that does not say.
+	Resume *Resumability `json:"resume,omitempty"`
+}
+
+// Resumability is lux's GET /v1/runs/{id} resume (lux's
+// apitypes.Resumability, filled in by its server's resumability): the
+// snapshot a resume restores, whether it reached the blob store, and the
+// hosts still holding a local copy.
+type Resumability struct {
+	Snapshot *string  `json:"snapshot,omitempty"`
+	Uploaded bool     `json:"uploaded"`
+	OnHosts  []string `json:"onHosts,omitempty"`
+	// Why a resume would be refused or wait, in lux's words: shown, never
+	// matched.
+	Blockers []string `json:"blockers,omitempty"`
+}
+
+// SnapshotGone says the Run's snapshot is in neither the blob store nor
+// on any host: its host was lost before it uploaded it (lux's hostsGone
+// marks such a snapshot unavailable and no host's copy). lux accepts a
+// resume of it, and its scheduler at once ends it lost again, "its
+// snapshot is no longer available" (lux internal/server/scheduler.go,
+// noHost and snapshotUnavailableReason; or waits on an upload that will
+// never come, "snapshot upload pending"): no resume can bring it back.
+// Read from lux's structured fields, not its blockers' words. A Run with
+// no snapshot (it restarts from scratch), or from a lux that does not say,
+// is not.
+func (r Run) SnapshotGone() bool {
+	return r.Resume != nil && r.Resume.Snapshot != nil && !r.Resume.Uploaded && len(r.Resume.OnHosts) == 0
 }
 
 // ResumePlacement is lux's answer to a resume's placement.poolId: the pool

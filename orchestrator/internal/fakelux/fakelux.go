@@ -268,8 +268,11 @@ type Run struct {
 	starts  int
 	command *workloadCommand
 	// Its next placement goes to another host (a migrate).
-	moveNext  bool
-	artifacts []*artifact
+	moveNext bool
+	// Its host was lost before it uploaded its snapshot (LoseBeforeUpload):
+	// nothing holds the snapshot any more.
+	snapshotGone bool
+	artifacts    []*artifact
 	// LegacyArtifacts only: written into $LUX_ARTIFACTS by the agent's
 	// turns and not yet collected.
 	published map[string]string
@@ -1491,6 +1494,26 @@ func (s *Server) Lose(id string) {
 	}
 }
 
+// LoseBeforeUpload is Lose with the host gone before it uploaded the Run's
+// snapshot (lux's hostsGone: no host's copy, never uploaded, unavailable).
+// GET says so in its resume, and every resume is lost again at once, as
+// lux's scheduler ends it (noHost: "its snapshot is no longer available").
+func (s *Server) LoseBeforeUpload(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if run := s.runs[id]; run != nil {
+		run.busy = false
+		run.snapshotGone = true
+		s.dropQueued(run)
+		s.setStateWith(run, "lost", "host lost: missed heartbeats")
+	}
+}
+
+// SnapshotUnavailableReason is lux's state reason for a resumed Run whose
+// snapshot no host or blob store holds (lux internal/server/scheduler.go,
+// snapshotUnavailableReason).
+const SnapshotUnavailableReason = "its snapshot is no longer available"
+
 // dropQueued is a harness gone with its process: input it took and the
 // agent never read is lost, and its request ids with it. lux dedupes input
 // only in the container's shim (internal/shim/shim.go, Shim.delivered,
@@ -1930,6 +1953,19 @@ func (s *Server) play(run *Run, epoch, start int, spec map[string]any, resumed b
 		defer finished(run.ID, epoch)
 	}
 	defer s.hold(epoch, holdOver)
+	if resumed {
+		s.mu.Lock()
+		gone := run.snapshotGone && !s.isClosed() && run.starting(epoch, start)
+		if gone {
+			// As lux's scheduler: unmetPrerequisite finds the snapshot
+			// unavailable, and noHost ends the Run lost before it places.
+			s.setStateWith(run, "lost", SnapshotUnavailableReason)
+		}
+		s.mu.Unlock()
+		if gone {
+			return
+		}
+	}
 	if sb, _ := spec["sandbox"].(map[string]any); s.NoNestedHost && sb["nestedContainers"] == true {
 		s.mu.Lock()
 		if !s.isClosed() {
@@ -2937,7 +2973,34 @@ func (s *Server) view(run *Run) map[string]any {
 	if u, ok := s.Usage[run.ID]; ok {
 		out["usage"] = u
 	}
+	if resume := s.resumability(run); resume != nil {
+		out["resume"] = resume
+	}
 	return out
+}
+
+// resumability is lux's GET resume of a Run at rest that ran: its latest
+// placement's snapshot, uploaded, or for LoseBeforeUpload's, on no host
+// and never uploaded, with lux's blocker. Callers hold s.mu.
+func (s *Server) resumability(run *Run) map[string]any {
+	if run.State != "stopped" && run.State != "lost" && run.State != "failed" && run.State != "succeeded" {
+		return nil
+	}
+	var ran *placement
+	for _, p := range run.placements {
+		if p.WorkloadStartedAt != nil {
+			ran = p
+		}
+	}
+	if ran == nil {
+		return nil
+	}
+	snap := fmt.Sprintf("snap_%s_%d", run.ID, ran.Epoch)
+	if run.snapshotGone {
+		return map[string]any{"snapshot": snap, "uploaded": false, "secretsHeld": false,
+			"blockers": []string{SnapshotUnavailableReason + ": resume --from-snapshot an older one if lux snapshots lists one available"}}
+	}
+	return map[string]any{"snapshot": snap, "uploaded": true, "onHosts": []string{ran.HostName}, "secretsHeld": false}
 }
 
 // generic: the spec's workload is a plain command, no agent (a branch
