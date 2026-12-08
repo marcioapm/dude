@@ -100,7 +100,7 @@ type pendingAnswer struct {
 	Dispatch  string
 	AskCursor int64
 	Until     time.Time
-	// Ended: the dispatch has ended (dispatchEndedSQL; cannot_see is no
+	// Ended: the dispatch has ended (DispatchRow.ended; cannot_see is no
 	// end) or is gone; Overdue: Until has passed.
 	Ended, Overdue bool
 }
@@ -283,14 +283,13 @@ func readPendingTx(ctx context.Context, tx pgx.Tx, s *deferredState) error {
 		return err
 	}
 	ended := map[string]bool{}
-	rows, err := tx.Query(ctx, `SELECT d.id, `+dispatchEndedSQL+` FROM workflow_dispatches d WHERE d.id = ANY($1)`, ids)
+	rows, err := tx.Query(ctx, `SELECT id, state, COALESCE(outcome, '') FROM workflow_dispatches WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return err
 	}
-	var id string
-	var end bool
-	if _, err := pgx.ForEachRow(rows, []any{&id, &end}, func() error {
-		ended[id] = end
+	var d DispatchRow
+	if _, err := pgx.ForEachRow(rows, []any{&d.ID, &d.State, &d.Outcome}, func() error {
+		ended[d.ID] = d.ended()
 		return nil
 	}); err != nil {
 		return err
@@ -580,12 +579,11 @@ func reaskPendingTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads ma
 		a := g.ask
 		var ended []string
 		for _, d := range g.ended {
-			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND event_type = 'run.checks.asked'
-				AND payload->'discharge'->>'key' = $2 AND payload->'pendingOn' ? $3)`, a.RunID, key, d).Scan(&exists); err != nil {
+			again, err := askedAgainAtTx(ctx, tx, taskID, key, d)
+			if err != nil {
 				return false, err
 			}
-			if !exists {
+			if !again {
 				ended = append(ended, d)
 			}
 		}
@@ -663,6 +661,11 @@ func deliveryHeadsTx(ctx context.Context, tx pgx.Tx, taskID string) (*Delivery, 
 	return d, heads, err
 }
 
+// dischargeAnsweredSQL (SQL, on the ask's event a): the conductor answered
+// the second ask a. A pending answer leaves it open (deferredState.answer).
+const dischargeAnsweredSQL = `EXISTS (SELECT 1 FROM events v WHERE v.run_id = a.run_id AND v.event_type = 'run.checks.conducted'
+	AND (v.payload->>'askCursor')::bigint = a.cursor AND NOT v.payload->'checks' @> '[{"verdict":"` + VerdictPending + `"}]')`
+
 // openDischargeTx is the second ask about runID's turn the conductor has
 // not answered, the one at the pull requests' heads first (the one an
 // answer is taken for), else the newest; nil for none.
@@ -674,9 +677,7 @@ func openDischargeTx(ctx context.Context, tx pgx.Tx, taskID, runID string, turn 
 	at, _ := json.Marshal(heads)
 	var raw []byte
 	err = tx.QueryRow(ctx, `SELECT a.payload FROM events a WHERE a.run_id = $1 AND a.event_type = 'run.checks.asked'
-		AND (a.payload->>'turn')::bigint = $2 AND a.payload ? 'discharge'
-		AND NOT EXISTS (SELECT 1 FROM events v WHERE v.run_id = a.run_id AND v.event_type = 'run.checks.conducted'
-			AND (v.payload->>'askCursor')::bigint = a.cursor AND NOT v.payload->'checks' @> '[{"verdict":"`+VerdictPending+`"}]')
+		AND (a.payload->>'turn')::bigint = $2 AND a.payload ? 'discharge' AND NOT `+dischargeAnsweredSQL+`
 		ORDER BY a.payload->'discharge'->'heads' = $3::jsonb DESC, a.cursor DESC LIMIT 1`, runID, turn, string(at)).Scan(&raw)
 	if err == pgx.ErrNoRows {
 		return nil, nil
@@ -702,10 +703,7 @@ func conductDischargeTx(ctx context.Context, tx pgx.Tx, ref RunRef, in DecideChe
 	var raw []byte
 	var askCursor int64
 	var answered bool
-	err := tx.QueryRow(ctx, `SELECT a.payload, a.cursor,
-			EXISTS (SELECT 1 FROM events v WHERE v.run_id = a.run_id AND v.event_type = 'run.checks.conducted'
-				AND (v.payload->>'askCursor')::bigint = a.cursor
-				AND NOT v.payload->'checks' @> '[{"verdict":"`+VerdictPending+`"}]')
+	err := tx.QueryRow(ctx, `SELECT a.payload, a.cursor, `+dischargeAnsweredSQL+`
 		FROM events a WHERE a.run_id = $1 AND a.event_type = 'run.checks.asked' AND a.payload->'discharge'->>'key' = $2
 			AND (a.payload->>'turn')::bigint = $3 ORDER BY a.cursor DESC LIMIT 1`,
 		in.RunID, strings.TrimSpace(in.Ask), in.Turn).Scan(&raw, &askCursor, &answered)
@@ -784,51 +782,57 @@ func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *Checks
 	if c.DispatchID == "" {
 		return time.Time{}, refusef(rChecksPendingNoDispatch, c.Command)
 	}
-	var repo, ref, state, outcome string
-	var at time.Time
+	var w DispatchRow
 	var seen *time.Time
-	var ended bool
-	err := tx.QueryRow(ctx, `SELECT r.name, d.ref, d.state, COALESCE(d.outcome, ''), d.dispatched_at, `+dispatchEndedSQL+`,
+	err := tx.QueryRow(ctx, `SELECT r.name, d.ref, d.state, COALESCE(d.outcome, ''), d.dispatched_at,
 			(SELECT max(pr.head_seen_at) FROM pull_requests pr WHERE pr.task_id = d.task_id AND pr.repository_id = d.repository_id
 				AND pr.state IN ('open', 'draft'))
 		FROM workflow_dispatches d JOIN repositories r ON r.id = d.repository_id WHERE d.id = $1 AND d.task_id = $2`,
-		c.DispatchID, taskID).Scan(&repo, &ref, &state, &outcome, &at, &ended, &seen)
+		c.DispatchID, taskID).Scan(&w.Repo, &w.Ref, &w.State, &w.Outcome, &w.At, &seen)
 	if db.IsNotFound(err) {
 		return time.Time{}, refusef(rChecksPendingNoSuchDispatch, c.DispatchID)
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	head, inAsk := asked.Discharge.Heads[repo]
+	head, inAsk := asked.Discharge.Heads[w.Repo]
 	branch := ""
 	if d != nil {
 		branch = d.Branch(taskID)
 	}
 	switch {
 	case !inAsk:
-		return time.Time{}, refusef(rChecksPendingOtherRepo, c.DispatchID, repo, strings.Join(slices.Sorted(maps.Keys(asked.Discharge.Heads)), ", "))
-	case branch == "" || ref != branch:
-		return time.Time{}, refusef(rChecksPendingNotAtHeads, c.DispatchID, ref, branch)
-	case seen != nil && at.Before(*seen):
+		return time.Time{}, refusef(rChecksPendingOtherRepo, c.DispatchID, w.Repo, strings.Join(slices.Sorted(maps.Keys(asked.Discharge.Heads)), ", "))
+	case branch == "" || w.Ref != branch:
+		return time.Time{}, refusef(rChecksPendingNotAtHeads, c.DispatchID, w.Ref, branch)
+	case seen != nil && w.At.Before(*seen):
 		return time.Time{}, refusef(rChecksPendingOlderHead, c.DispatchID, short(head))
-	case ended:
+	case w.ended():
 		// cannot_see is no end: dude cannot read the run now, which may
 		// still be going.
-		return time.Time{}, refusef(rChecksPendingEnded, c.DispatchID, cmp.Or(outcome, state))
+		return time.Time{}, refusef(rChecksPendingEnded, c.DispatchID, cmp.Or(w.Outcome, w.State))
 	}
 	// Pending once per dispatch: refused when dude already asked this key
 	// again at that dispatch's end. A re-ask at another dispatch's end
 	// lists the checks still pending on this one, answered pending again.
-	var again bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs r JOIN events a ON a.run_id = r.id WHERE r.task_id = $1
-		AND a.event_type = 'run.checks.asked' AND a.payload->'discharge'->>'key' = $2 AND a.payload->'pendingOn' ? $3)`,
-		taskID, asked.Discharge.Key, c.DispatchID).Scan(&again); err != nil {
+	again, err := askedAgainAtTx(ctx, tx, taskID, asked.Discharge.Key, c.DispatchID)
+	if err != nil {
 		return time.Time{}, err
 	}
 	if again {
 		return time.Time{}, refusef(rChecksPendingAgain, c.DispatchID)
 	}
-	return at.Add(WaitMaxDeadline), nil
+	return w.At.Add(WaitMaxDeadline), nil
+}
+
+// askedAgainAtTx: dude already asked key again at dispatch's end (a
+// run.checks.asked of key whose pendingOn names it).
+func askedAgainAtTx(ctx context.Context, tx pgx.Tx, taskID, key, dispatch string) (bool, error) {
+	var again bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs r JOIN events a ON a.run_id = r.id WHERE r.task_id = $1
+		AND a.event_type = 'run.checks.asked' AND a.payload->'discharge'->>'key' = $2 AND a.payload->'pendingOn' ? $3)`,
+		taskID, key, dispatch).Scan(&again)
+	return again, err
 }
 
 // dischargeKeptTx says the open discharge escalation needs no person any

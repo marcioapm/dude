@@ -95,13 +95,20 @@ func (w *world) answerDeferred(task, verdict, reason string) (int, map[string]an
 // answerAsk answers the second ask key names as the conductor.
 func (w *world) answerAsk(task, key, verdict, reason string) (int, map[string]any) {
 	w.t.Helper()
+	return w.answerAskWith(task, key, fmt.Sprintf(`{"command":%q,"verdict":%q,"reason":%q}`, fakeagent.DeferredCommand, verdict, reason))
+}
+
+// answerAskWith answers the newest second ask key names as the conductor,
+// check (JSON) its one verdict.
+func (w *world) answerAskWith(task, key, check string) (int, map[string]any) {
+	w.t.Helper()
 	row := w.rows(`SELECT run_id, payload->>'turn' FROM events WHERE task_id = $1 AND event_type = $2 AND payload->'discharge'->>'key' = $3
 		ORDER BY cursor DESC LIMIT 1`, task, delivery.EvRunChecksAsked, key)
 	if len(row) != 1 {
 		w.t.Fatalf("%d second asks keyed %s", len(row), key)
 	}
-	return w.as(task, "decide_checks", fmt.Sprintf(`{"runId":%q,"turn":%s,"ask":%q,"checks":[{"command":%q,"verdict":%q,"reason":%q}],"missing":{"verdict":"none","reason":"not asked"}}`,
-		row[0][0], row[0][1], key, fakeagent.DeferredCommand, verdict, reason))
+	return w.as(task, "decide_checks", fmt.Sprintf(`{"runId":%q,"turn":%s,"ask":%q,"checks":[%s],"missing":{"verdict":"none","reason":"not asked"}}`,
+		row[0][0], row[0][1], key, check))
 }
 
 // deferredWake is the second ask's wake line for the ask key, the pull

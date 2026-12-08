@@ -65,13 +65,33 @@ func (w *world) benchDispatched(task string) (string, int64) {
 // deferred check pending on dispatch.
 func (w *world) answerPending(task, key, dispatch string) (int, map[string]any) {
 	w.t.Helper()
-	row := w.rows(`SELECT run_id, payload->>'turn' FROM events WHERE task_id = $1 AND event_type = $2 AND payload->'discharge'->>'key' = $3
-		ORDER BY cursor DESC LIMIT 1`, task, delivery.EvRunChecksAsked, key)
-	if len(row) != 1 {
-		w.t.Fatalf("%d second asks keyed %s", len(row), key)
+	return w.answerAskWith(task, key, fmt.Sprintf(`{"command":%q,"verdict":"pending","reason":"bench.yml is still running","dispatchId":%q}`,
+		fakeagent.DeferredCommand, dispatch))
+}
+
+// pendingOnBench dispatches bench.yml for the deferred check (running)
+// and answers the task's newest second ask pending on it: the ask's key,
+// the dispatch's id and its GitHub run id.
+func (w *world) pendingOnBench(task string) (string, string, int64) {
+	w.t.Helper()
+	_, _, key := w.secondAsk(task)
+	id, run := w.benchDispatched(task)
+	if status, out := w.answerPending(task, key, id); status != 200 {
+		w.t.Fatalf("pending on %s: %d %v", id, status, out)
 	}
-	return w.as(task, "decide_checks", fmt.Sprintf(`{"runId":%q,"turn":%s,"ask":%q,"checks":[{"command":%q,"verdict":"pending","reason":"bench.yml is still running","dispatchId":%q}],"missing":{"verdict":"none","reason":"not asked"}}`,
-		row[0][0], row[0][1], key, fakeagent.DeferredCommand, dispatch))
+	return key, id, run
+}
+
+// untilAskedAgain waits, supervising and syncing, for the conductor asked
+// again on the same ask: the task's second checks wake.
+func (w *world) untilAskedAgain(task string) {
+	w.t.Helper()
+	w.until("the conductor asked again on the same ask", func() bool {
+		w.supervise()
+		w.sync()
+		w.pump()
+		return len(w.deferredWakes(task)) == 2
+	})
 }
 
 // askWaitPassed has the task's second asks' wait (ChecksAnswerWait from
@@ -105,11 +125,7 @@ func (w *world) noDischargeWhile(task, what string) {
 // the task is ready to merge.
 func TestADeferredCheckPendingOnARunningWorkflowWaitsForIt(t *testing.T) {
 	w, task := pendingWorld(t)
-	_, _, key := w.secondAsk(task)
-	id, run := w.benchDispatched(task)
-	if status, out := w.answerPending(task, key, id); status != 200 {
-		t.Fatalf("pending on %s: %d %v", id, status, out)
-	}
+	key, id, run := w.pendingOnBench(task)
 	w.askWaitPassed(task)
 	w.noDischargeWhile(task, "the workflow still running past the ask's wait")
 	if n := w.readyEvents(task); n != 0 {
@@ -121,12 +137,7 @@ func TestADeferredCheckPendingOnARunningWorkflowWaitsForIt(t *testing.T) {
 	// The run ends: the conductor is asked again on the same ask.
 	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", "success" })
 	// No reweigh: the dispatch's end alone has the delivery weigh again.
-	w.until("the conductor asked again on the same ask", func() bool {
-		w.supervise()
-		w.sync()
-		w.pump()
-		return len(w.deferredWakes(task)) == 2
-	})
+	w.untilAskedAgain(task)
 	if _, _, again := w.secondAsk(task); again != key {
 		t.Fatalf("asked again on %s, want the same ask %s", again, key)
 	}
@@ -155,20 +166,11 @@ func TestADeferredCheckPendingOnARunningWorkflowWaitsForIt(t *testing.T) {
 // the conductor asked again on the same ask: the ask's key.
 func (w *world) pendingThenEnded(task, conclusion string) string {
 	w.t.Helper()
-	_, _, key := w.secondAsk(task)
-	id, run := w.benchDispatched(task)
-	if status, out := w.answerPending(task, key, id); status != 200 {
-		w.t.Fatalf("pending on %s: %d %v", id, status, out)
-	}
+	key, _, run := w.pendingOnBench(task)
 	w.askWaitPassed(task)
 	w.noDischargeWhile(task, "pending")
 	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", conclusion })
-	w.until("the conductor asked again on the same ask", func() bool {
-		w.supervise()
-		w.sync()
-		w.pump()
-		return len(w.deferredWakes(task)) == 2
-	})
+	w.untilAskedAgain(task)
 	return key
 }
 
@@ -223,11 +225,7 @@ func TestAPendingCheckUnansweredAfterItsRunEndsGoesToAPerson(t *testing.T) {
 // unanswered one is, though the run has not ended.
 func TestAPendingCheckPastItsBoundGoesToAPerson(t *testing.T) {
 	w, task := pendingWorld(t)
-	_, _, key := w.secondAsk(task)
-	id, _ := w.benchDispatched(task)
-	if status, out := w.answerPending(task, key, id); status != 200 {
-		t.Fatalf("pending: %d %v", status, out)
-	}
+	_, id, _ := w.pendingOnBench(task)
 	if n := w.count(`SELECT count(*) FROM events v, workflow_dispatches d WHERE v.task_id = $1 AND v.event_type = $2 AND d.id = $3
 		AND (v.payload->'pendingUntil'->>$3::text)::timestamptz = d.dispatched_at + interval '24 hours'`,
 		task, delivery.EvRunChecksConducted, id); n != 1 {
@@ -295,11 +293,7 @@ func TestPendingIsRefusedOnADispatchThatIsNotThisChecksRunningOne(t *testing.T) 
 // newest ask at the heads, which no pending answered).
 func TestHeadsMovingWhilePendingAskAgainAtTheNewHeads(t *testing.T) {
 	w, task := pendingWorld(t)
-	_, _, first := w.secondAsk(task)
-	id, run := w.benchDispatched(task)
-	if status, out := w.answerPending(task, first, id); status != 200 {
-		t.Fatalf("pending: %d %v", status, out)
-	}
+	first, id, run := w.pendingOnBench(task)
 	h2 := w.movedHead()
 	w.until("the conductor asked again at H2", func() bool {
 		w.sync()
@@ -402,12 +396,7 @@ func TestAPendingCheckWhoseRunDudeCannotSeeStillWaits(t *testing.T) {
 		t.Fatalf("%d pending-ended signals with the run in progress", n)
 	}
 	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", "success" })
-	w.until("the conductor asked again on the same ask", func() bool {
-		w.supervise()
-		w.sync()
-		w.pump()
-		return len(w.deferredWakes(task)) == 2
-	})
+	w.untilAskedAgain(task)
 	w.supervise()
 	if n := w.pendingEndedSignals(task); n != 1 {
 		t.Fatalf("%d pending-ended signals after the run completed, want 1", n)
@@ -451,12 +440,7 @@ func TestALatePendingAnswerSettlesTheDischargeEscalation(t *testing.T) {
 		t.Errorf("%d discharge escalations raised, %d asked of a person, want 1 and 0", raised, asked)
 	}
 	w.gh.UpdateWorkflowRun(run, func(r *fakegithub.WorkflowRun) { r.Status, r.Conclusion = "completed", "success" })
-	w.until("the conductor asked again on the same ask", func() bool {
-		w.supervise()
-		w.sync()
-		w.pump()
-		return len(w.deferredWakes(task)) == 2
-	})
+	w.untilAskedAgain(task)
 	if status, out := w.answerAsk(task, key, delivery.VerdictBacked, "dispatch "+id+" of bench.yml completed: success"); status != 200 {
 		t.Fatalf("backed: %d %v", status, out)
 	}
