@@ -1978,3 +1978,31 @@ the failed checks on %s#%d may be run again for infrastructure from %s UTC, %d m
 
 the failed checks on %s#%d were run again on this head already, its infrastructure rerun included: a fix answers them now, or a person allows one more (request_limit), told the log's lines
 
+## refusals/delivery/checks/pending-again
+
+this ask was answered pending on dispatch %s already, and dude asked again when it ended: answer backed, citing its outcome, or reject
+
+## refusals/delivery/checks/pending-ended
+
+dispatch %s has ended (%s): it is not pending. Read its outcome and answer backed, citing it, or reject
+
+## refusals/delivery/checks/pending-first-ask
+
+pending is only for a deferred check at a second checks wake, naming the workflow you dispatched for it: at this first ask, %q is deferred (a later phase runs it) or reject
+
+## refusals/delivery/checks/pending-no-dispatch
+
+pending for %q needs dispatchId: the run_workflow dispatch you started for it, still running on the ask's heads
+
+## refusals/delivery/checks/pending-no-such-dispatch
+
+%q is not a run_workflow dispatch of this task: pending names one you started for this task (pull_requests lists them)
+
+## refusals/delivery/checks/pending-not-at-heads
+
+dispatch %s ran on %s, not on the task branch (%s) of a repository the ask names heads for: it keeps nothing at these heads. Answer backed with evidence at the heads, or reject
+
+## refusals/delivery/checks/pending-older-head
+
+dispatch %s started before the pull request reached %s, so it runs an older head and keeps nothing at this one: dispatch the workflow again, then answer pending with the new dispatch
+

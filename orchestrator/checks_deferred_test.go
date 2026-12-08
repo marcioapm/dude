@@ -95,8 +95,8 @@ func (w *world) answerDeferred(task, verdict, reason string) (int, map[string]an
 // answerAsk answers the second ask key names as the conductor.
 func (w *world) answerAsk(task, key, verdict, reason string) (int, map[string]any) {
 	w.t.Helper()
-	row := w.rows(`SELECT run_id, payload->>'turn' FROM events WHERE task_id = $1 AND event_type = $2 AND payload->'discharge'->>'key' = $3`,
-		task, delivery.EvRunChecksAsked, key)
+	row := w.rows(`SELECT run_id, payload->>'turn' FROM events WHERE task_id = $1 AND event_type = $2 AND payload->'discharge'->>'key' = $3
+		ORDER BY cursor DESC LIMIT 1`, task, delivery.EvRunChecksAsked, key)
 	if len(row) != 1 {
 		w.t.Fatalf("%d second asks keyed %s", len(row), key)
 	}
@@ -110,7 +110,8 @@ func deferredWake(run, turn, key, head string) string {
 	return fmt.Sprintf("The pull request is open at target at %s, with CI reported there: keep the checks you deferred to this later phase, "+
 		"then answer with decide_checks (runId %s, turn %s, ask %s), one verdict per check in this order. Deferred is no verdict now: "+
 		"backed, with a reason citing the evidence at these heads (a dispatch id and its outcome, a verify result, or the pull request's CI at this head), "+
-		"or reject; missing is not asked again (give none). The ask names these heads: if they move, a new wake asks again, and an answer to this one is refused. "+
+		"or reject. If the workflow you dispatched for it on these heads is still running, answer pending with that run_workflow dispatchId: dude asks again when it ends. "+
+		"Missing is not asked again (give none). The ask names these heads: if they move, a new wake asks again, and an answer to this one is refused. "+
 		"The pull request is not ready until you answer. You have 10 min: unanswered by then, a person is asked to settle it; a later answer still counts if it is backed at these heads while the pull requests are at them. %q deferred (Deliver's defaults: not-run): kept (backed) or reject?",
 		head[:7], run, turn, key, fakeagent.DeferredCommand)
 }

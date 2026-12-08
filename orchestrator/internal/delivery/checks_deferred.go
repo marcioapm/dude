@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/marciomartins/dude/orchestrator/internal/db"
 	"github.com/marciomartins/dude/orchestrator/internal/forge"
 	"github.com/marciomartins/dude/orchestrator/internal/ledger"
 	"github.com/marciomartins/dude/orchestrator/internal/workflow"
@@ -81,12 +82,28 @@ type dischargeAnswer struct {
 
 // dischargeAsk is one second ask: its key, the Run and turn it is about,
 // its deadline, whether that has passed (on the database's clock) and
-// whether it is answered.
+// whether it is answered (a verdict other than pending).
 type dischargeAsk struct {
 	Key, RunID        string
 	Turn              int64
 	Deadline          time.Time
 	Overdue, Answered bool
+	Heads             map[string]string
+}
+
+// pendingAnswer is a pending verdict at a second ask: the check waits on
+// a run_workflow dispatch still running when it was given. The ask it
+// answered (its cursor) is not overdue for that check until the dispatch
+// ends, when dude asks again on the same key (reaskPendingTx), or until
+// Until (the dispatch's start plus WaitMaxDeadline, the longest wait_for
+// waits) passes, when it is overdue as an unanswered ask is.
+type pendingAnswer struct {
+	Dispatch  string
+	AskCursor int64
+	Until     time.Time
+	// Ended: the dispatch reached a terminal outcome (or is no longer
+	// followed); Overdue: Until has passed.
+	Ended, Overdue bool
 }
 
 // deferredState is where each deferred check of the attempt stands, read
@@ -105,11 +122,15 @@ type deferredState struct {
 	asked  map[string]map[string]int64
 	waived map[string]bool
 	asks   map[int64]*dischargeAsk
+	// pending: the newest pending verdict on the check, while it is the
+	// latest said about it.
+	pending map[string]pendingAnswer
 }
 
 func newDeferredState() *deferredState {
 	return &deferredState{latest: map[string]dischargeAnswer{}, backed: map[string]map[string]bool{},
-		asked: map[string]map[string]int64{}, waived: map[string]bool{}, asks: map[int64]*dischargeAsk{}}
+		asked: map[string]map[string]int64{}, waived: map[string]bool{}, asks: map[int64]*dischargeAsk{},
+		pending: map[string]pendingAnswer{}}
 }
 
 // deferredRead (SQL, $1 the task, $2 its attempt): the
@@ -154,10 +175,14 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 			// An ask's and an answer's ChecksDischarge; a waiver's true.
 			Discharge json.RawMessage `json:"discharge"`
 			Checks    []struct {
-				Command, Result, Reason, Verdict, Evidence string
+				Command, Result, Reason, Verdict, Evidence, DispatchID string
 			} `json:"checks"`
 			AskCursor int64    `json:"askCursor"`
 			Commands  []string `json:"commands"`
+			// An answer's pending dispatches, each with how long it may
+			// hold the ask (pendingUntil); a re-ask's dispatch.
+			PendingUntil map[string]time.Time `json:"pendingUntil"`
+			PendingOn    string               `json:"pendingOn"`
 		}
 		if json.Unmarshal(raw, &p) != nil {
 			return nil
@@ -185,7 +210,7 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 				// command, changes nothing.
 			}
 		case EvRunChecksAsked:
-			s.asks[cursor] = &dischargeAsk{Key: dis.Key, RunID: runID, Turn: p.Turn, Deadline: p.Deadline, Overdue: overdue}
+			s.asks[cursor] = &dischargeAsk{Key: dis.Key, RunID: runID, Turn: p.Turn, Deadline: p.Deadline, Overdue: overdue, Heads: dis.Heads}
 			for _, c := range p.Checks {
 				command := strings.TrimSpace(c.Command)
 				if s.asked[command] == nil {
@@ -194,13 +219,24 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 				s.asked[command][heads] = cursor
 			}
 		case EvRunChecksConducted:
-			if a := s.asks[p.AskCursor]; a != nil {
+			// An answer with a check pending answers it only once its
+			// dispatch ends and the conductor is asked again (or its
+			// bound passes): the ask is still open.
+			pendingOnly := false
+			for _, v := range p.Checks {
+				pendingOnly = pendingOnly || v.Verdict == VerdictPending
+			}
+			if a := s.asks[p.AskCursor]; a != nil && !pendingOnly {
 				a.Answered = true
 			}
 			for _, v := range p.Checks {
 				command := strings.TrimSpace(v.Command)
 				s.latest[command] = dischargeAnswer{v.Verdict, v.Reason}
-				if v.Verdict == VerdictBacked {
+				delete(s.pending, command)
+				switch v.Verdict {
+				case VerdictPending:
+					s.pending[command] = pendingAnswer{Dispatch: v.DispatchID, AskCursor: p.AskCursor, Until: p.PendingUntil[v.DispatchID]}
+				case VerdictBacked:
 					if s.backed[command] == nil {
 						s.backed[command] = map[string]bool{}
 					}
@@ -217,7 +253,47 @@ func readDeferredTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, 
 	if err != nil {
 		return nil, err
 	}
-	return s, nil
+	return s, readPendingTx(ctx, tx, s)
+}
+
+// readPendingTx reads, for each check pending on a dispatch, whether that
+// dispatch has ended (a terminal outcome, or no longer followed toward
+// one) and whether the bound its answer recorded has passed, both on the
+// database's clock.
+func readPendingTx(ctx context.Context, tx pgx.Tx, s *deferredState) error {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, p := range s.pending {
+		ids = append(ids, p.Dispatch)
+	}
+	var now time.Time
+	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		return err
+	}
+	ended := map[string]bool{}
+	rows, err := tx.Query(ctx, `SELECT d.id, d.outcome IS NOT NULL OR d.state NOT IN ($2, $3)
+		FROM workflow_dispatches d WHERE d.id = ANY($1)`, ids, DispatchDispatching, DispatchBound)
+	if err != nil {
+		return err
+	}
+	var id string
+	var end bool
+	if _, err := pgx.ForEachRow(rows, []any{&id, &end}, func() error {
+		ended[id] = end
+		return nil
+	}); err != nil {
+		return err
+	}
+	for command, p := range s.pending {
+		// A dispatch gone from the table holds nothing.
+		end, ok := ended[p.Dispatch]
+		p.Ended = end || !ok
+		p.Overdue = !now.Before(p.Until)
+		s.pending[command] = p
+	}
+	return nil
 }
 
 // drop ends command's promise, if any (at: each command's index in
@@ -227,6 +303,7 @@ func (s *deferredState) drop(at map[string]int, command string) {
 	delete(s.backed, command)
 	delete(s.asked, command)
 	delete(s.waived, command)
+	delete(s.pending, command)
 	i, ok := at[command]
 	if !ok {
 		return
@@ -251,6 +328,12 @@ const (
 	deferredPerson = "person"
 	deferredAsked  = "asked"
 	deferredToAsk  = "to ask"
+	// deferredPending: answered pending at the ask at these heads, its
+	// dispatch still running and within its bound: not overdue.
+	deferredPending = "pending"
+	// deferredReask: answered pending, and its dispatch has ended: the
+	// conductor is to be asked again on the same ask (askDeferredTx).
+	deferredReask = "reask"
 )
 
 // standing is where check stands at heads.
@@ -270,6 +353,18 @@ func (s *deferredState) standing(c deferredCheck, heads string) string {
 		return deferredPerson
 	}
 	if cursor, ok := s.asked[c.Command][heads]; ok {
+		// Pending on the newest ask at these heads: the ask waits on the
+		// dispatch, not on its deadline. Once asked again (a newer ask),
+		// that ask's deadline holds.
+		if p, ok := s.pending[c.Command]; ok && p.AskCursor == cursor {
+			switch {
+			case p.Ended:
+				return deferredReask
+			case p.Overdue:
+				return deferredOverdue
+			}
+			return deferredPending
+		}
 		if a := s.asks[cursor]; a != nil && a.Overdue && !a.Answered {
 			return deferredOverdue
 		}
@@ -278,16 +373,23 @@ func (s *deferredState) standing(c deferredCheck, heads string) string {
 	return deferredToAsk
 }
 
-// deadline is the earliest deadline of an ask at heads still waiting on
-// the conductor's answer; zero for none.
+// deadline is the earliest time a check at heads stops waiting on the
+// conductor: an unanswered ask's deadline, or a pending answer's bound;
+// zero for none.
 func (s *deferredState) deadline(heads string) time.Time {
 	var at time.Time
 	for _, c := range s.checks {
-		if s.standing(c, heads) != deferredAsked {
-			continue
+		var t time.Time
+		switch s.standing(c, heads) {
+		case deferredAsked:
+			if a := s.asks[s.asked[c.Command][heads]]; a != nil {
+				t = a.Deadline
+			}
+		case deferredPending:
+			t = s.pending[c.Command].Until
 		}
-		if a := s.asks[s.asked[c.Command][heads]]; a != nil && !a.Deadline.IsZero() && (at.IsZero() || a.Deadline.Before(at)) {
-			at = a.Deadline
+		if !t.IsZero() && (at.IsZero() || t.Before(at)) {
+			at = t
 		}
 	}
 	return at
@@ -335,6 +437,10 @@ func deferredItem(s *deferredState, id string) GateItem {
 			if a := s.asks[s.asked[c.Command][id]]; a != nil && a.Key != "" {
 				stands += " (ask " + a.Key + ")"
 			}
+		case deferredPending:
+			stands = "pending on dispatch " + s.pending[c.Command].Dispatch + ", still running: the conductor is asked again when it ends"
+		case deferredReask:
+			stands = "dispatch " + s.pending[c.Command].Dispatch + " has ended: the conductor is asked again"
 		default:
 			stands = "the conductor is asked once CI has reported at the head"
 		}
@@ -356,6 +462,10 @@ func askDeferredTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads map
 	if !s.conducted {
 		return false, nil
 	}
+	reasked, err := reaskPendingTx(ctx, tx, org, taskID, heads, s)
+	if err != nil {
+		return false, err
+	}
 	id := headsID(heads)
 	var ask []deferredCheck
 	var anchor deferredCheck
@@ -366,35 +476,23 @@ func askDeferredTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads map
 		}
 	}
 	if len(ask) == 0 {
-		return false, nil
+		return reasked, nil
 	}
 	key := DischargeKey(anchor.RunID, anchor.Turn, s.attempt, heads)
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND event_type = 'run.checks.asked'
 		AND payload->'discharge'->>'key' = $2)`, anchor.RunID, key).Scan(&exists); err != nil || exists {
-		return false, err
+		return reasked, err
 	}
 	asked := ChecksAsked{Turn: anchor.Turn, Discharge: &ChecksDischarge{Attempt: s.attempt, Heads: heads, Key: key}}
 	for _, c := range ask {
 		asked.Check = append(asked.Check, Check{Command: c.Command, Result: CheckDeferred, Evidence: c.Reason})
 	}
-	// The first ask's wait: unanswered past it, a person is asked
-	// (deferredEscalation).
-	if err := tx.QueryRow(ctx, `SELECT now() + make_interval(secs => $1)`, ChecksAnswerWait.Seconds()).Scan(&asked.Deadline); err != nil {
-		return false, err
-	}
-	raw, _ := json.Marshal(asked)
-	var payload map[string]any
-	_ = json.Unmarshal(raw, &payload)
-	ref := RunRef{Org: org, ProjectID: anchor.ProjectID, TaskID: taskID, RunID: anchor.RunID}
-	if _, err := ledger.Append(ctx, tx, ref.Event(EvRunChecksAsked, ledger.ActorSystem, payload)); err != nil {
-		return false, err
-	}
-	if _, err := RecordWakeTx(ctx, tx, org, taskID, WakeChecks, key, deferredWakeLine(anchor, asked)); err != nil {
+	if err := recordDischargeAskTx(ctx, tx, org, taskID, anchor, &asked, key); err != nil {
 		return false, err
 	}
 	// Marked asked, as the next read would read it (cursor -1: this ask).
-	s.asks[-1] = &dischargeAsk{Key: key, RunID: anchor.RunID, Turn: anchor.Turn, Deadline: asked.Deadline}
+	s.asks[-1] = &dischargeAsk{Key: key, RunID: anchor.RunID, Turn: anchor.Turn, Deadline: asked.Deadline, Heads: heads}
 	for _, c := range ask {
 		if s.asked[c.Command] == nil {
 			s.asked[c.Command] = map[string]int64{}
@@ -404,9 +502,90 @@ func askDeferredTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads map
 	return true, nil
 }
 
+// recordDischargeAskTx records a second ask (asked, its Deadline set
+// here) and its wake, keyed wakeKey.
+func recordDischargeAskTx(ctx context.Context, tx pgx.Tx, org, taskID string, anchor deferredCheck, asked *ChecksAsked, wakeKey string) error {
+	// The ask's wait: unanswered past it, a person is asked
+	// (deferredEscalation).
+	if err := tx.QueryRow(ctx, `SELECT now() + make_interval(secs => $1)`, ChecksAnswerWait.Seconds()).Scan(&asked.Deadline); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(asked)
+	var payload map[string]any
+	_ = json.Unmarshal(raw, &payload)
+	ref := RunRef{Org: org, ProjectID: anchor.ProjectID, TaskID: taskID, RunID: anchor.RunID}
+	if _, err := ledger.Append(ctx, tx, ref.Event(EvRunChecksAsked, ledger.ActorSystem, payload)); err != nil {
+		return err
+	}
+	_, err := RecordWakeTx(ctx, tx, org, taskID, WakeChecks, wakeKey, deferredWakeLine(anchor, *asked))
+	return err
+}
+
+// reaskPendingTx asks the conductor again, on the same ask (its key and
+// heads, the pull requests' heads now), about the checks it answered
+// pending on a dispatch that has since ended (deferredReask): a new
+// run.checks.asked of that key, naming the dispatch (PendingOn), with a
+// fresh ChecksAnswerWait from now, and its wake. Once per ask and
+// dispatch: pending is not taken twice for one dispatch, so the pair names
+// one re-ask. It marks s asked.
+func reaskPendingTx(ctx context.Context, tx pgx.Tx, org, taskID string, heads map[string]string, s *deferredState) (bool, error) {
+	id := headsID(heads)
+	type group struct {
+		ask      int64
+		dispatch string
+	}
+	var order []group
+	byGroup := map[group][]deferredCheck{}
+	for _, c := range s.checks {
+		if s.standing(c, id) != deferredReask {
+			continue
+		}
+		p := s.pending[c.Command]
+		g := group{p.AskCursor, p.Dispatch}
+		if _, ok := byGroup[g]; !ok {
+			order = append(order, g)
+		}
+		byGroup[g] = append(byGroup[g], c)
+	}
+	reasked := false
+	for _, g := range order {
+		a := s.asks[g.ask]
+		if a == nil || a.Key == "" || !maps.Equal(a.Heads, heads) {
+			continue
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND event_type = 'run.checks.asked'
+			AND payload->'discharge'->>'key' = $2 AND payload->>'pendingOn' = $3)`, a.RunID, a.Key, g.dispatch).Scan(&exists); err != nil {
+			return false, err
+		}
+		if exists {
+			continue
+		}
+		checks := byGroup[g]
+		anchor := checks[len(checks)-1]
+		anchor.RunID, anchor.Turn = a.RunID, a.Turn
+		asked := ChecksAsked{Turn: a.Turn, Discharge: &ChecksDischarge{Attempt: s.attempt, Heads: heads, Key: a.Key}, PendingOn: g.dispatch}
+		for _, c := range checks {
+			asked.Check = append(asked.Check, Check{Command: c.Command, Result: CheckDeferred, Evidence: c.Reason})
+		}
+		if err := recordDischargeAskTx(ctx, tx, org, taskID, anchor, &asked, a.Key+":ended:"+g.dispatch); err != nil {
+			return false, err
+		}
+		// Marked asked again, as the next read would read it.
+		cursor := int64(-2 - len(s.asks))
+		s.asks[cursor] = &dischargeAsk{Key: a.Key, RunID: a.RunID, Turn: a.Turn, Deadline: asked.Deadline, Heads: heads}
+		for _, c := range checks {
+			s.asked[c.Command][id] = cursor
+		}
+		reasked = true
+	}
+	return reasked, nil
+}
+
 // deferredWakeLine is the second ask's wake: the Run, turn and ask to
 // answer, the heads, and one line per check with the conductor's own
-// reason for deferring it.
+// reason for deferring it. Asked again at a pending dispatch's end, it
+// names the dispatch.
 func deferredWakeLine(anchor deferredCheck, asked ChecksAsked) string {
 	type check struct{ Command, Reason string }
 	checks := make([]check, len(asked.Check))
@@ -418,10 +597,10 @@ func deferredWakeLine(anchor deferredCheck, asked ChecksAsked) string {
 		heads = append(heads, repo+" at "+short(asked.Discharge.Heads[repo]))
 	}
 	return render(checksDeferredWake, struct {
-		RunID, Heads, Ask, Wait string
-		Turn                    int64
-		Checks                  []check
-	}{anchor.RunID, strings.Join(heads, ", "), asked.Discharge.Key, ChecksWaitWords(), anchor.Turn, checks})
+		RunID, Heads, Ask, Wait, PendingOn string
+		Turn                               int64
+		Checks                             []check
+	}{anchor.RunID, strings.Join(heads, ", "), asked.Discharge.Key, ChecksWaitWords(), asked.PendingOn, anchor.Turn, checks})
 }
 
 // deliveryHeadsTx is the task's delivery (nil for none) and the heads of
@@ -463,7 +642,7 @@ func openDischargeTx(ctx context.Context, tx pgx.Tx, taskID, runID string, turn 
 	err = tx.QueryRow(ctx, `SELECT a.payload FROM events a WHERE a.run_id = $1 AND a.event_type = 'run.checks.asked'
 		AND (a.payload->>'turn')::bigint = $2 AND a.payload ? 'discharge'
 		AND NOT EXISTS (SELECT 1 FROM events v WHERE v.run_id = a.run_id AND v.event_type = 'run.checks.conducted'
-			AND (v.payload->>'askCursor')::bigint = a.cursor)
+			AND (v.payload->>'askCursor')::bigint = a.cursor AND NOT v.payload->'checks' @> '[{"verdict":"`+VerdictPending+`"}]')
 		ORDER BY a.payload->'discharge'->'heads' = $3::jsonb DESC, a.cursor DESC LIMIT 1`, runID, turn, string(at)).Scan(&raw)
 	if err == pgx.ErrNoRows {
 		return nil, nil
@@ -476,21 +655,25 @@ func openDischargeTx(ctx context.Context, tx pgx.Tx, taskID, runID string, turn 
 }
 
 // conductDischargeTx records the conductor's answer to the second ask its
-// key names (in.Ask): each deferred check backed (kept at that ask's
-// heads, and no others) or rejected. An ask is answerable only while its
-// heads are the delivery's pull requests' heads (deliveryHeadsTx), as
-// evidence at other heads keeps nothing at these; heads that move away and
-// back make the old ask answerable again. The delivery weighs readiness
-// again; a rejected check holds the gate until a person settles it.
+// key names (in.Ask; asked again at a pending dispatch's end, the newest
+// ask of that key): each deferred check backed (kept at that ask's heads,
+// and no others), rejected, or pending on a running dispatch
+// (checkPendingTx). An ask is answerable only while its heads are the
+// delivery's pull requests' heads (deliveryHeadsTx), as evidence at other
+// heads keeps nothing at these; heads that move away and back make the old
+// ask answerable again. A pending answer leaves the ask open: backed or
+// reject still answers it. The delivery weighs readiness again; a
+// rejected check holds the gate until a person settles it.
 func conductDischargeTx(ctx context.Context, tx pgx.Tx, ref RunRef, in DecideChecks, projectID string) (int64, error) {
 	var raw []byte
 	var askCursor int64
 	var answered bool
 	err := tx.QueryRow(ctx, `SELECT a.payload, a.cursor,
 			EXISTS (SELECT 1 FROM events v WHERE v.run_id = a.run_id AND v.event_type = 'run.checks.conducted'
-				AND (v.payload->>'askCursor')::bigint = a.cursor)
+				AND (v.payload->>'askCursor')::bigint = a.cursor
+				AND NOT v.payload->'checks' @> '[{"verdict":"`+VerdictPending+`"}]')
 		FROM events a WHERE a.run_id = $1 AND a.event_type = 'run.checks.asked' AND a.payload->'discharge'->>'key' = $2
-			AND (a.payload->>'turn')::bigint = $3`,
+			AND (a.payload->>'turn')::bigint = $3 ORDER BY a.cursor DESC LIMIT 1`,
 		in.RunID, strings.TrimSpace(in.Ask), in.Turn).Scan(&raw, &askCursor, &answered)
 	if err == pgx.ErrNoRows {
 		return 0, refusef(rChecksNoSuchAsk, in.Ask)
@@ -515,10 +698,28 @@ func conductDischargeTx(ctx context.Context, tx pgx.Tx, ref RunRef, in DecideChe
 	if err := checkVerdicts(asked, in); err != nil {
 		return 0, err
 	}
+	payload := map[string]any{"turn": in.Turn, "checks": in.Checks,
+		"discharge": asked.Discharge, "askCursor": askCursor, "conductorRunId": ref.RunID}
+	until := map[string]time.Time{}
+	for i := range in.Checks {
+		c := &in.Checks[i]
+		if c.Verdict != VerdictPending {
+			c.DispatchID = ""
+			continue
+		}
+		c.DispatchID = strings.TrimSpace(c.DispatchID)
+		at, err := checkPendingTx(ctx, tx, ref.TaskID, asked, d, *c)
+		if err != nil {
+			return 0, err
+		}
+		until[c.DispatchID] = at
+	}
+	if len(until) > 0 {
+		payload["pendingUntil"] = until
+	}
 	writer := ref
 	writer.RunID, writer.ProjectID = in.RunID, projectID
-	ev := writer.Event(EvRunChecksConducted, ledger.ActorAgent, map[string]any{"turn": in.Turn, "checks": in.Checks,
-		"discharge": asked.Discharge, "askCursor": askCursor, "conductorRunId": ref.RunID})
+	ev := writer.Event(EvRunChecksConducted, ledger.ActorAgent, payload)
 	ev.ActorID = ref.RunID
 	if _, err := ledger.Append(ctx, tx, ev); err != nil {
 		return 0, err
@@ -536,6 +737,57 @@ func conductDischargeTx(ctx context.Context, tx pgx.Tx, ref RunRef, in DecideChe
 		}
 	}
 	return cursor, GateItemSettledTx(ctx, tx, ref.Org, ref.TaskID, fmt.Sprintf("deferred:%d", cursor))
+}
+
+// checkPendingTx checks a pending verdict at a second ask (asked): it
+// names a run_workflow dispatch of this task (c.DispatchID), on the task
+// branch of a repository the ask names heads for, dispatched since that
+// pull request's head was first seen (a run started before it ran an
+// older head), that has not ended, and that this ask's key was not already
+// answered pending on. It returns how long the pending answer may hold the
+// ask: WaitMaxDeadline from the dispatch, the longest wait_for waits on it.
+func checkPendingTx(ctx context.Context, tx pgx.Tx, taskID string, asked *ChecksAsked, d *Delivery, c ConductedCheck) (time.Time, error) {
+	if c.DispatchID == "" {
+		return time.Time{}, refusef(rChecksPendingNoDispatch, c.Command)
+	}
+	var repo, ref, state, outcome string
+	var at time.Time
+	var seen *time.Time
+	err := tx.QueryRow(ctx, `SELECT r.name, d.ref, d.state, COALESCE(d.outcome, ''), d.dispatched_at,
+			(SELECT max(pr.head_seen_at) FROM pull_requests pr WHERE pr.task_id = d.task_id AND pr.repository_id = d.repository_id
+				AND pr.state IN ('open', 'draft'))
+		FROM workflow_dispatches d JOIN repositories r ON r.id = d.repository_id WHERE d.id = $1 AND d.task_id = $2`,
+		c.DispatchID, taskID).Scan(&repo, &ref, &state, &outcome, &at, &seen)
+	if db.IsNotFound(err) {
+		return time.Time{}, refusef(rChecksPendingNoSuchDispatch, c.DispatchID)
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	head, inAsk := asked.Discharge.Heads[repo]
+	branch := ""
+	if d != nil {
+		branch = d.Branch(taskID)
+	}
+	switch {
+	case !inAsk || branch == "" || ref != branch:
+		return time.Time{}, refusef(rChecksPendingNotAtHeads, c.DispatchID, ref, branch)
+	case seen != nil && at.Before(*seen):
+		return time.Time{}, refusef(rChecksPendingOlderHead, c.DispatchID, short(head))
+	case outcome != "" || state != DispatchDispatching && state != DispatchBound:
+		return time.Time{}, refusef(rChecksPendingEnded, c.DispatchID, cmp.Or(outcome, state))
+	}
+	var again bool
+	check, _ := json.Marshal([]map[string]string{{"verdict": VerdictPending, "dispatchId": c.DispatchID}})
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs r JOIN events v ON v.run_id = r.id WHERE r.task_id = $1
+		AND v.event_type = 'run.checks.conducted' AND v.payload->'discharge'->>'key' = $2 AND v.payload->'checks' @> $3::jsonb)`,
+		taskID, asked.Discharge.Key, string(check)).Scan(&again); err != nil {
+		return time.Time{}, err
+	}
+	if again {
+		return time.Time{}, refusef(rChecksPendingAgain, c.DispatchID)
+	}
+	return at.Add(WaitMaxDeadline), nil
 }
 
 // dischargeKeptTx says the open discharge escalation needs no person any

@@ -27,3 +27,18 @@ func TestCheckVerdictsWaiverCursor(t *testing.T) {
 		t.Fatalf("no candidate: %v", err)
 	}
 }
+
+// Pending is a verdict only at a second ask (a deferred check): at a
+// first ask, a not-run check is deferred or reject, and pending says so.
+func TestCheckVerdictsPendingOnlyAtASecondAsk(t *testing.T) {
+	in := DecideChecks{Checks: []ConductedCheck{{Command: "gh workflow run bench.yml", Verdict: VerdictPending, Reason: "running", DispatchID: "wfd_1"}},
+		Missing: ConductedMissing{Verdict: MissingNone, Reason: "none"}}
+	first := &ChecksAsked{Check: []Check{{Command: "gh workflow run bench.yml", Result: CheckNotRun}}}
+	if err := checkVerdicts(first, in); err == nil || !strings.Contains(err.Error(), "pending is only for a deferred check at a second checks wake") {
+		t.Fatalf("pending at a first ask: %v", err)
+	}
+	second := &ChecksAsked{Check: []Check{{Command: "gh workflow run bench.yml", Result: CheckDeferred}}, Discharge: &ChecksDischarge{Key: "k"}}
+	if err := checkVerdicts(second, in); err != nil {
+		t.Fatalf("pending at a second ask: %v", err)
+	}
+}

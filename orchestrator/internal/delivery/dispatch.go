@@ -671,7 +671,32 @@ func SettleDispatchTx(ctx context.Context, tx pgx.Tx, org, id string, read Dispa
 		d.failing, d.LastError, d.Outcome, d.woken, d.completed, d.readAfter); err != nil {
 		return err
 	}
+	if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
+		return err
+	}
 	return deliverDispatchTx(ctx, tx, org, d)
+}
+
+// pendingDispatchEndedTx: d reached a terminal outcome while a deferred
+// check is answered pending on it (checks_deferred), so the delivery
+// waiting on its pull requests weighs readiness again (gateMoved), which
+// asks the conductor again on that ask. Once per outcome, as its wake.
+func pendingDispatchEndedTx(ctx context.Context, tx pgx.Tx, org string, d DispatchRow) error {
+	if d.Outcome == "" {
+		return nil
+	}
+	var pending bool
+	check, _ := json.Marshal([]map[string]string{{"verdict": VerdictPending, "dispatchId": d.ID}})
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs r JOIN events v ON v.run_id = r.id WHERE r.task_id = $1
+		AND v.event_type = '`+EvRunChecksConducted+`' AND v.payload ? 'discharge' AND v.payload->'checks' @> $2::jsonb)`,
+		d.taskID, string(check)).Scan(&pending); err != nil || !pending {
+		return err
+	}
+	dl, err := ReadDelivery(ctx, tx, d.taskID)
+	if err != nil {
+		return err
+	}
+	return gateMoved(ctx, tx, org, dl, "pending-ended:"+dispatchWakeKey(d))
 }
 
 // failedRead counts one read that could not tell ("cannot tell", never
@@ -714,6 +739,9 @@ func DispatchFailedTx(ctx context.Context, tx pgx.Tx, org, id string, err error)
 	if _, err := tx.Exec(ctx, `UPDATE workflow_dispatches SET failed_reads = $2, failing_since = $3, last_error = NULLIF($4, ''),
 			outcome = NULLIF($5, ''), read_after = $6, last_read_at = now()
 		WHERE id = $1`, d.ID, d.FailedRead, d.failing, d.LastError, d.Outcome, d.readAfter); err != nil {
+		return err
+	}
+	if err := pendingDispatchEndedTx(ctx, tx, org, d); err != nil {
 		return err
 	}
 	return deliverDispatchTx(ctx, tx, org, d)

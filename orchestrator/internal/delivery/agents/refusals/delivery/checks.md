@@ -11,3 +11,10 @@
 {{define "refusals/delivery/checks/ask-missing"}}that turn's deferred checks are asked about again by a second checks wake: answer it with the ask it names, here ask %q, so the answer counts at the heads it was asked at{{end}}
 {{define "refusals/delivery/checks/no-such-ask"}}%q is not a second checks ask about that Run's turn: give the ask the second checks wake names, with its runId and turn{{end}}
 {{define "refusals/delivery/checks/ask-superseded"}}ask %q is superseded: the pull requests' heads moved and a newer second checks wake asks again at the new heads. Evidence at the old heads keeps nothing there: answer the newest wake, with its ask, once the check is kept at its heads{{end}}
+{{define "refusals/delivery/checks/pending-first-ask"}}pending is only for a deferred check at a second checks wake, naming the workflow you dispatched for it: at this first ask, %q is deferred (a later phase runs it) or reject{{end}}
+{{define "refusals/delivery/checks/pending-no-dispatch"}}pending for %q needs dispatchId: the run_workflow dispatch you started for it, still running on the ask's heads{{end}}
+{{define "refusals/delivery/checks/pending-no-such-dispatch"}}%q is not a run_workflow dispatch of this task: pending names one you started for this task (pull_requests lists them){{end}}
+{{define "refusals/delivery/checks/pending-not-at-heads"}}dispatch %s ran on %s, not on the task branch (%s) of a repository the ask names heads for: it keeps nothing at these heads. Answer backed with evidence at the heads, or reject{{end}}
+{{define "refusals/delivery/checks/pending-older-head"}}dispatch %s started before the pull request reached %s, so it runs an older head and keeps nothing at this one: dispatch the workflow again, then answer pending with the new dispatch{{end}}
+{{define "refusals/delivery/checks/pending-ended"}}dispatch %s has ended (%s): it is not pending. Read its outcome and answer backed, citing it, or reject{{end}}
+{{define "refusals/delivery/checks/pending-again"}}this ask was answered pending on dispatch %s already, and dude asked again when it ended: answer backed, citing its outcome, or reject{{end}}
