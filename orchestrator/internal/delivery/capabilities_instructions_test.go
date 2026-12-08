@@ -546,3 +546,17 @@ func TestOnlyARunWithoutGitHubIsToldItHasNone(t *testing.T) {
 		}
 	}
 }
+
+// The brainstorm writes the GitHub steps of a task it would have filed as
+// the conductor's, with or without its tools.
+func TestTheBrainstormWritesWorkflowWorkAsTheConductors(t *testing.T) {
+	const rule = "The agents that write a task's code have no GitHub:"
+	for _, in := range []InstructionsInput{{Tools: true, CLI: true, Anywhere: true}, {}} {
+		if got := Instructions(RoleBrainstorm, "", in); !strings.Contains(got, rule) {
+			t.Errorf("tools %v: the brainstorm is not told writers have no GitHub", in.Tools)
+		}
+	}
+	if got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, CLI: true}); strings.Contains(got, rule) {
+		t.Error("the conductor reads the brainstorm's task-writing rule")
+	}
+}
