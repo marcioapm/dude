@@ -455,6 +455,24 @@ they next wake, as before. On a lux without `preview.domain`, previews start
 at once and keep the servers they were declared with; a recipe change
 reaches the next preview.
 
+**A preview's servers know each other's URLs.** Every server of a wakeable
+preview gets one env var per server the preview starts, itself included:
+
+```
+DUDE_SERVER_URL_<NAME>=https://<that server's hostname>     DUDE_SERVER_URL_DEMO_MAN=https://demo-man-jerv-2-jervasion.preview-absmartly.dev
+```
+
+`<NAME>` is the recipe's name upper-cased, `-` as `_`. The hostname is the
+one lux holds for that server (a hashed or `hostname_taken`-salted one
+included), so a recipe need not hard-code a sibling's URL, which would point
+every branch's preview at one preview. They are set when the preview is
+declared and kept right at each wake, before lux starts the servers: a
+recipe added appears in every server's env, one removed disappears. A
+recipe that sets a `DUDE_SERVER_URL_*` itself keeps its own value. When
+dude sends lux bare labels (lux resolves the preview domain itself), dude
+does not know the full URLs and sets none. An old-style preview (no
+preview domain) and a task's own Run get none either.
+
 Every orchestrator follows the feed; each event is applied once, keyed in
 the database, and a wake is acted on by one orchestrator. The feed's
 position is kept in `lux_feed`: the highest event id whose lux time is

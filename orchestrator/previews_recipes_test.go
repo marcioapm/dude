@@ -99,7 +99,7 @@ func TestARecipeEditReachesTheNextWakeOnEveryPath(t *testing.T) {
 			})
 			patchedBeforeStart(t, w.tenantCallsOf(web, mark), web, "command,env")
 			sv, _ := w.lux.TenantServer(web)
-			wantEnv := map[string]string{"PORT": "1", "S3_BRIDGE": "versitygw"}
+			wantEnv := map[string]string{"PORT": "1", "S3_BRIDGE": "versitygw", servers.ServerURLVar("web"): "https://" + *sv.Hostname}
 			if !slices.Equal(sv.Command, servers.ShellCommand(nil, "npm run dev -- --s3")) || !maps.Equal(sv.Env, wantEnv) {
 				t.Errorf("lux's server: command %v env %v", sv.Command, sv.Env)
 			}
@@ -151,6 +151,10 @@ func TestAnUnchangedRecipeIsNotPatched(t *testing.T) {
 			if sv, _ := w.lux.TenantServer(web); sv.Labels[lux.AppLabel] != wantApp {
 				t.Fatalf("lux's server has labels %v; want %s=%q", sv.Labels, lux.AppLabel, wantApp)
 			}
+			// The declare PATCHes each server it made or adopted once, with
+			// its siblings' URLs (DUDE_SERVER_URL_*): only the wakes after
+			// it are of recipes nobody changed.
+			mark := len(w.lux.TenantCalls())
 			w.open(web)
 			w.running(runID, "web")
 			w.lux.Idle(web)
@@ -162,7 +166,7 @@ func TestAnUnchangedRecipeIsNotPatched(t *testing.T) {
 					WHERE id = $1`, w.project)
 			}
 			w.open(web)
-			for _, c := range w.lux.TenantCalls() {
+			for _, c := range w.lux.TenantCalls()[mark:] {
 				if strings.HasPrefix(c, "patch ") {
 					t.Fatalf("lux saw %q for recipes nobody changed; all calls %v", c, w.lux.TenantCalls())
 				}
@@ -356,8 +360,10 @@ func TestAnAdoptedServerTakesTheCurrentRecipe(t *testing.T) {
 	runID, old := w.staleWebServer()
 	w.untilAsleep(runID)
 	w.adoptedAtTheNewRecipe(runID, old)
-	if !slices.Contains(w.lux.TenantCalls(), fmt.Sprintf("patch %s command", old.ID)) {
-		t.Errorf("lux saw %v; want only its command patched", w.lux.TenantCalls())
+	// Its command, and its env for the preview's server URLs
+	// (DUDE_SERVER_URL_WEB), in one PATCH.
+	if !slices.Contains(w.lux.TenantCalls(), fmt.Sprintf("patch %s command,env", old.ID)) {
+		t.Errorf("lux saw %v; want its command and env patched", w.lux.TenantCalls())
 	}
 }
 
