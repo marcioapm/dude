@@ -14,6 +14,7 @@ import { closePool, setPool } from "../src/db/client.ts";
 import { buildRouter } from "../src/index.ts";
 import type { Router } from "../src/api/router.ts";
 import { createApiKey } from "../src/api/auth.ts";
+import { metricsDeadline } from "../src/api/routes/metrics.ts";
 
 const OWNER_URL = process.env.DATABASE_URL ?? "postgres://dude:dude@localhost:5433/dude";
 const ROOT = join(import.meta.dir, "../../..");
@@ -363,5 +364,75 @@ test("a metrics read an operator cancels is not taken for the deadline", async (
   });
   expect(res.status).toBe(500);
   expect(((await res.json()) as { error: { code: string } }).error.code).toBe("internal");
+  expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
+}, 20_000);
+
+test("a metrics read whose statements each finish in time but together outlast the transaction's deadline is a 503, and the next read gets a fresh connection", async () => {
+  // Shortened deadlines (metricsDeadline): 2 s a statement, 3 s the whole
+  // transaction. The epic route reads epics, then epic_metrics (tasks):
+  // each is held by its own lock, released so that each statement waits
+  // under 2 s but the two together pass 3 s. Only transaction_timeout ends
+  // it: without it the read finishes, a 200, at about 3.4 s.
+  await owner`INSERT INTO epics (id, organization_id, project_id, title) VALUES ('ep_txn', ${ORG}, ${PROJECT}, 'Slow twice') ON CONFLICT DO NOTHING`;
+  const saved = { ...metricsDeadline };
+  Object.assign(metricsDeadline, { statementMs: 2_000, transactionMs: 3_000 });
+  try {
+    const epics = await owner.reserve();
+    const tasks = await owner.reserve();
+    await epics`BEGIN`;
+    await epics`LOCK TABLE epics IN ACCESS EXCLUSIVE MODE`;
+    await tasks`BEGIN`;
+    await tasks`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    const started = performance.now();
+    const pending = call("/v1/epics/ep_txn/metrics");
+    await Bun.sleep(1_600);
+    await epics`COMMIT`;
+    await Bun.sleep(1_800);
+    await tasks`COMMIT`;
+    epics.release();
+    tasks.release();
+    const res = await pending;
+    const took = performance.now() - started;
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe("metrics_timeout");
+    expect(took).toBeGreaterThan(2_900);
+    // PostgreSQL ended the session (FATAL 25P04); the pool did not keep it.
+    const [ended] = await owner`SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock'`;
+    expect(ended.n).toBe(0);
+  } finally {
+    Object.assign(metricsDeadline, saved);
+  }
+  // The pool opens another connection: the next reads succeed, on more
+  // than the one connection at a time.
+  const again = await Promise.all([call("/v1/epics/ep_txn/metrics"), call("/v1/tasks/wi_1/metrics"), call("/v1/epics/ep_txn/metrics")]);
+  expect(again.map((r) => r.status)).toEqual([200, 200, 200]);
+}, 20_000);
+
+test("a connection lost before the transaction's deadline is not taken for it", async () => {
+  // pg_terminate_backend ends the session as transaction_timeout does, and
+  // Bun says the same (connection closed), but early: an internal error.
+  let res!: Response;
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      const pending = call("/v1/tasks/wi_1/metrics");
+      let killed = false;
+      for (let i = 0; i < 100 && !killed; i++) {
+        await Bun.sleep(50);
+        const [row] = await owner`SELECT count(*)::int AS n FROM (
+          SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock') c`;
+        killed = row.n > 0;
+      }
+      expect(killed).toBe(true);
+      res = await pending;
+    } finally {
+      console.error = errors;
+    }
+  });
+  expect(res.status).toBe(500);
   expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
 }, 20_000);
