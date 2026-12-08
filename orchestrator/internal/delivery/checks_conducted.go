@@ -86,8 +86,8 @@ type ChecksAsked struct {
 	// CheckDeferred, its Evidence the conductor's reason for deferring it.
 	Discharge *ChecksDischarge `json:"discharge,omitempty"`
 	// PendingOn: a second ask asked again, on the same key and heads,
-	// because the dispatch a pending answer waited on ended (its id).
-	PendingOn string `json:"pendingOn,omitempty"`
+	// because dispatches pending answers waited on ended (their ids).
+	PendingOn []string `json:"pendingOn,omitempty"`
 }
 
 // ConductedCheck is the conductor's verdict on one reported check.
