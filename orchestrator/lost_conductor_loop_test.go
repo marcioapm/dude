@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
+	"github.com/marciomartins/dude/orchestrator/internal/fakelux"
 	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
 
@@ -316,12 +317,49 @@ func TestALostTalkerWhoseSnapshotWasUploadedIsResumed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lr.Resume == nil || !lr.Resume.Uploaded || lr.SnapshotGone() {
+	// As lux: a lost host's copy is gone (hostsGone), so onHosts is empty
+	// and only the upload makes it resumable.
+	if lr.Resume == nil || !lr.Resume.Uploaded || len(lr.Resume.OnHosts) != 0 || lr.SnapshotGone() {
 		t.Fatalf("lux's resume of a Run lost after its upload: %+v", lr.Resume)
 	}
 	tk.releaseInput()
 	tk.resumedAnswering(run, "did the build pass?")
 	if n := tk.unparks(run); n != 1 {
 		t.Errorf("%d resumes, want 1", n)
+	}
+}
+
+// A lost talker whose snapshot lux still has but never uploaded and no
+// host holds (its host copy cleared by a restore on its own host while the
+// upload was pending, then its placement lost without its host's being
+// declared gone: a runner restart, a lease expiry). GET's resume looks like
+// a gone one's, never uploaded and on no host, but lux's blocker is not
+// "no longer available": it is resumed as any lost talker, not handed over.
+func TestALostTalkerWhoseSnapshotUploadIsPendingIsResumed(t *testing.T) {
+	for _, kind := range []string{"conductor", "brainstorm"} {
+		t.Run(kind, func(t *testing.T) {
+			tk, run := talkers(t)[kind](t)
+			tk.syncer.RetryAhead = time.Hour
+			text := "did the build pass?"
+			tk.messageUnread(run, text)
+			id := tk.luxRunOf(run)
+			tk.lux.LoseUploadPending(id)
+			lr, err := tk.syncer.Lux.Get(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lr.Resume == nil || lr.Resume.Snapshot == nil || lr.Resume.Uploaded || len(lr.Resume.OnHosts) != 0 ||
+				len(lr.Resume.Blockers) != 1 || lr.Resume.Blockers[0] != fakelux.UploadPendingBlocker {
+				t.Fatalf("lux's resume of a Run lost with its upload pending: %+v", lr.Resume)
+			}
+			tk.releaseInput()
+			tk.resumedAnswering(run, text)
+			if n := tk.unparks(run); n != 1 {
+				t.Errorf("%d resumes, want 1", n)
+			}
+			if n := tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run); n != 0 {
+				t.Errorf("the Run was ended:\n%s", tk.describeRuns())
+			}
+		})
 	}
 }

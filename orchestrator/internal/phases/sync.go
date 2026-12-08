@@ -1408,9 +1408,10 @@ func (s *Syncer) snapshotGone(ctx context.Context, r phaseRun) (bool, error) {
 		}
 		return false, nil
 	}
-	ended := false
+	ending := false
 	s.unfollow(r.ID)
 	err = s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
+		ending = false // a retried transaction starts over
 		if err := s.lockChatOf(ctx, tx, r); err != nil {
 			return err
 		}
@@ -1419,14 +1420,16 @@ func (s *Syncer) snapshotGone(ctx context.Context, r phaseRun) (bool, error) {
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		ended = true
 		const why = "its container was lost and its state could not be recovered: lux no longer has its snapshot"
 		if r.brainstorm() {
-			return delivery.EndBrainstorm(ctx, tx, r.ref(), why)
+			err = delivery.EndBrainstorm(ctx, tx, r.ref(), why)
+		} else {
+			err = delivery.EndConductor(ctx, tx, delivery.RunRef{Org: r.Org, ProjectID: r.ProjectID, TaskID: r.TaskID, RunID: r.ID}, why)
 		}
-		return delivery.EndConductor(ctx, tx, delivery.RunRef{Org: r.Org, ProjectID: r.ProjectID, TaskID: r.TaskID, RunID: r.ID}, why)
+		ending = err == nil
+		return err
 	})
-	return ended, err
+	return err == nil && ending, err
 }
 
 // endConductor completes a conductor that can no longer be resumed, under

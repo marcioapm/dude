@@ -74,23 +74,45 @@ type Resumability struct {
 	Snapshot *string  `json:"snapshot,omitempty"`
 	Uploaded bool     `json:"uploaded"`
 	OnHosts  []string `json:"onHosts,omitempty"`
-	// Why a resume would be refused or wait, in lux's words: shown, never
-	// matched.
+	// Why a resume would be refused or wait, in lux's words: shown, and
+	// matched only for SnapshotUnavailableBlocker (SnapshotGone).
 	Blockers []string `json:"blockers,omitempty"`
 }
 
-// SnapshotGone says the Run's snapshot is in neither the blob store nor
-// on any host: its host was lost before it uploaded it (lux's hostsGone
-// marks such a snapshot unavailable and no host's copy). lux accepts a
-// resume of it, and its scheduler at once ends it lost again, "its
-// snapshot is no longer available" (lux internal/server/scheduler.go,
-// noHost and snapshotUnavailableReason; or waits on an upload that will
-// never come, "snapshot upload pending"): no resume can bring it back.
-// Read from lux's structured fields, not its blockers' words. A Run with
-// no snapshot (it restarts from scratch), or from a lux that does not say,
+// SnapshotUnavailableBlocker begins lux's blocker for a Run whose latest
+// snapshot is no longer available (lux internal/server/api.go:1440,
+// resumability, at d7716b07: "its snapshot is no longer available: resume
+// --from-snapshot an older one if lux snapshots lists one available").
+// lux exposes its snapshot's available flag only through this text, with
+// no structured field for it (follow-up: ask lux for one).
+const SnapshotUnavailableBlocker = "its snapshot is no longer available"
+
+// SnapshotGone says lux no longer has the Run's snapshot: its host was
+// lost before it uploaded it (lux's hostsGone marks such a snapshot
+// unavailable and no host's copy). lux accepts a resume of it, and its
+// scheduler at once ends it lost again, "its snapshot is no longer
+// available" (lux internal/server/scheduler.go, noHost and
+// snapshotUnavailableReason): no resume can bring it back.
+//
+// Never uploaded and on no host is not enough: a snapshot still available
+// whose host copy was cleared (a restore on its own host, the upload still
+// pending) and whose placement was then lost without hostsGone (a runner
+// restart, a lease expiry) is resumable, the upload can complete or the
+// host return; lux says "its snapshot was never uploaded and no host holds
+// it" of that one instead. So the decision is lux's unavailable blocker;
+// an uploaded snapshot is never gone whatever the words. A Run with no
+// snapshot (it restarts from scratch), or from a lux that does not say,
 // is not.
 func (r Run) SnapshotGone() bool {
-	return r.Resume != nil && r.Resume.Snapshot != nil && !r.Resume.Uploaded && len(r.Resume.OnHosts) == 0
+	if r.Resume == nil || r.Resume.Snapshot == nil || r.Resume.Uploaded {
+		return false
+	}
+	for _, b := range r.Resume.Blockers {
+		if strings.HasPrefix(b, SnapshotUnavailableBlocker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResumePlacement is lux's answer to a resume's placement.poolId: the pool
