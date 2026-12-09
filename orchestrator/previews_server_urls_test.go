@@ -52,6 +52,17 @@ func (w *world) carriesURLs(runID string, want map[string]string, names ...strin
 	}
 }
 
+// startedWithURLs: each named server's process in lux Run luxRun started
+// with exactly want as its DUDE_SERVER_URL_* vars.
+func (w *world) startedWithURLs(luxRun string, want map[string]string, names ...string) {
+	w.t.Helper()
+	for _, name := range names {
+		if got := serverURLVars(w.lux.ServerEnv(luxRun, name)); !maps.Equal(got, want) {
+			w.t.Errorf("%s's process started with %v; want %v", name, got, want)
+		}
+	}
+}
+
 // Two autostart recipes: both servers carry both URLs, at the hostnames lux
 // holds (and dude stored), from the declare on; the first wake starts each
 // process with them.
@@ -81,11 +92,7 @@ func TestEveryPreviewServerIsToldItsSiblingsURLs(t *testing.T) {
 	w.open(w.serverID(runID, "web"))
 	luxRun := w.luxRuns()[0].ID
 	w.until("demo-man started", func() bool { return w.lux.ServerEnv(luxRun, "demo-man") != nil })
-	for _, name := range []string{"web", "demo-man"} {
-		if got := serverURLVars(w.lux.ServerEnv(luxRun, name)); !maps.Equal(got, want) {
-			t.Errorf("%s's process started with %v; want %v", name, got, want)
-		}
-	}
+	w.startedWithURLs(luxRun, want, "web", "demo-man")
 	// The declare PATCHed each server once, its env only (the URLs), and
 	// the wake had nothing left to change before starting it.
 	for _, name := range []string{"web", "demo-man"} {
@@ -165,13 +172,8 @@ func TestASiblingAddedOrRemovedReachesTheNextWake(t *testing.T) {
 	w.carriesURLs(runID, want, "web", "docs")
 	patchedBeforeStart(t, w.tenantCallsOf(web, mark), web, "env")
 	luxRun := w.luxRuns()[0].ID
-	if got := serverURLVars(w.lux.ServerEnv(luxRun, "web")); !maps.Equal(got, want) {
-		t.Errorf("web's process started with %v; want %v", got, want)
-	}
 	w.until("docs started", func() bool { return w.lux.ServerEnv(luxRun, "docs") != nil })
-	if got := serverURLVars(w.lux.ServerEnv(luxRun, "docs")); !maps.Equal(got, want) {
-		t.Errorf("docs's process started with %v; want %v", got, want)
-	}
+	w.startedWithURLs(luxRun, want, "web", "docs")
 }
 
 // A recipe lux would refuse (an LUX_* env saved before the API refused

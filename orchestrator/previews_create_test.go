@@ -122,6 +122,25 @@ func (r *recordedFirst) CreateServer(ctx context.Context, in lux.CreateServer) (
 	return sv, err
 }
 
+// webRecordedFirst makes the preview's next create of a server race
+// another orchestrator: just after it, that one creates web at
+// theirs.<domain> and records it first. The server it made, once made.
+func (w *world) webRecordedFirst(runID string) *lux.TenantServer {
+	theirs := new(lux.TenantServer)
+	inner := w.previews.Lux
+	w.previews.Lux = &recordedFirst{Client: inner, record: func() {
+		var err error
+		*theirs, err = inner.CreateServer(context.Background(), lux.CreateServer{Name: "web", Port: 3000,
+			Hostname: "theirs." + previewDomain, Wake: "request", Lifetime: "owner", Labels: map[string]string{"dude.preview": runID}})
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		mustExec(w.t, w.owner, `INSERT INTO preview_servers (run_id, organization_id, name, lux_server_id, hostname)
+			VALUES ($1, $2, 'web', $3, $4)`, runID, w.org, theirs.ID, "theirs."+previewDomain)
+	}}
+	return theirs
+}
+
 // Two orchestrators each created a server for the same preview; the one
 // whose row was recorded second deletes its own: no orphan in lux.
 func TestASecondServerForThePreviewIsDeleted(t *testing.T) {
@@ -129,18 +148,7 @@ func TestASecondServerForThePreviewIsDeleted(t *testing.T) {
 	w.wakeable()
 	w.recipe("web", 3000, "npm run dev", "", nil, true)
 	_, runID := w.startPreview()
-	var theirs lux.TenantServer
-	inner := w.previews.Lux
-	w.previews.Lux = &recordedFirst{Client: inner, record: func() {
-		var err error
-		theirs, err = inner.CreateServer(context.Background(), lux.CreateServer{Name: "web", Port: 3000,
-			Hostname: "theirs." + previewDomain, Wake: "request", Lifetime: "owner", Labels: map[string]string{"dude.preview": runID}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		mustExec(t, w.owner, `INSERT INTO preview_servers (run_id, organization_id, name, lux_server_id, hostname)
-			VALUES ($1, $2, 'web', $3, $4)`, runID, w.org, theirs.ID, "theirs."+previewDomain)
-	}}
+	theirs := w.webRecordedFirst(runID)
 	w.until("asleep", func() bool {
 		return w.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'paused'`, runID) == 1
 	})
@@ -160,18 +168,7 @@ func TestTheServerRecordedFirstIsTheURLSiblingsAreTold(t *testing.T) {
 	w.recipe("web", 3000, "npm run dev", "", nil, true)
 	w.recipe("worker", 4000, "npm run worker", "worker", nil, true)
 	_, runID := w.startPreview()
-	var theirs lux.TenantServer
-	inner := w.previews.Lux
-	w.previews.Lux = &recordedFirst{Client: inner, record: func() {
-		var err error
-		theirs, err = inner.CreateServer(context.Background(), lux.CreateServer{Name: "web", Port: 3000,
-			Hostname: "theirs." + previewDomain, Wake: "request", Lifetime: "owner", Labels: map[string]string{"dude.preview": runID}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		mustExec(t, w.owner, `INSERT INTO preview_servers (run_id, organization_id, name, lux_server_id, hostname)
-			VALUES ($1, $2, 'web', $3, $4)`, runID, w.org, theirs.ID, "theirs."+previewDomain)
-	}}
+	theirs := w.webRecordedFirst(runID)
 	w.untilAsleep(runID)
 	if n := w.labelled(runID); n != 2 || w.serverID(runID, "web") != theirs.ID {
 		t.Fatalf("lux has %d servers for the preview; want web the recorded %s, and worker", n, theirs.ID)

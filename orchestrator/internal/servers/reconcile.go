@@ -134,46 +134,43 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 		cur lux.TenantServer
 	}
 	var have []present
-	// Servers the preview keeps that are not updated here: one whose recipe
-	// lux would refuse is left as it is, but still served, so its siblings
-	// are told where.
-	var untouched []lux.TenantServer
+	// Every server the preview keeps, as lux has it: what each is told of
+	// its siblings. One whose recipe lux would refuse is among them: left
+	// as it is, not in have, but still served.
+	var served []lux.TenantServer
 	for _, rc := range recipes {
 		if !rc.Autostart {
 			continue
 		}
 		i := slices.IndexFunc(recorded, func(s recordedServer) bool { return s.Name == rc.Name })
+		// The server lux has for the recipe, when dude's record of it is
+		// live. One lux no longer has is left alone: its server.deleted
+		// (the feed) ends the preview, and attachAll records it gone.
+		var cur lux.TenantServer
+		held := false
+		if i >= 0 && recorded[i].Live {
+			cur, held = byID[recorded[i].LuxID]
+		}
 		in, err := rc.Input(primary)
 		if err != nil {
 			p.Log.Warn("a preview server lux would refuse was left out", "run", r.ID, "server", rc.Name, "error", err)
-			if cur, ok := byID[recordedLuxID(recorded, i)]; ok {
-				untouched = append(untouched, cur)
+			if held {
+				served = append(served, cur)
 			}
 			continue
 		}
-		switch {
-		case i >= 0 && recorded[i].Live:
-			// One lux no longer has is left alone: its server.deleted
-			// (the feed) ends the preview, and attachAll records it gone.
-			if cur, ok := byID[recorded[i].LuxID]; ok {
-				have = append(have, present{in, cur})
-			}
-		case i < 0:
-			cur, found, err := p.addServer(ctx, r, of, in, settings, timeout)
-			if err != nil {
+		if i < 0 {
+			if cur, held, err = p.addServer(ctx, r, of, in, settings, timeout); err != nil {
 				return refused(rc.Name, err)
 			}
 			kept++
-			if found {
-				have = append(have, present{in, cur})
-			}
+		}
+		if held {
+			have = append(have, present{in, cur})
+			served = append(served, cur)
 		}
 	}
-	all := slices.Clone(untouched)
-	for _, s := range have {
-		all = append(all, s.cur)
-	}
-	urls := p.serverURLs(all)
+	urls := p.serverURLs(served)
 	for _, s := range have {
 		s.in.Env = withServerURLs(s.in.Env, urls)
 		if err := p.updateServer(ctx, r, s.cur, s.in, timeout); err != nil {
@@ -192,14 +189,6 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 type recordedServer struct {
 	Name, LuxID string
 	Live        bool
-}
-
-// recordedLuxID is the lux id of recorded[i] when it is live, else "".
-func recordedLuxID(recorded []recordedServer, i int) string {
-	if i < 0 || !recorded[i].Live {
-		return ""
-	}
-	return recorded[i].LuxID
 }
 
 // updateServer PATCHes the fields in which a preview server's recipe
