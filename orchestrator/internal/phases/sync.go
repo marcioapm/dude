@@ -1286,6 +1286,9 @@ func (s *Syncer) advance(ctx context.Context, r phaseRun) (bool, error) {
 // message gets a new conductor.
 func (s *Syncer) betweenTurns(ctx context.Context, r phaseRun) (bool, error) {
 	if lux.Terminal(r.LuxState) && r.LuxStopReason == "" && r.Control == "none" {
+		if gone, err := s.snapshotGone(ctx, r); gone || err != nil {
+			return true, err
+		}
 		parked, err := s.parkStopped(ctx, r)
 		if parked || err != nil {
 			return true, err
@@ -1382,6 +1385,49 @@ func (s *Syncer) lockChatOf(ctx context.Context, tx pgx.Tx, r phaseRun) error {
 		return delivery.LockSession(ctx, tx, r.SessionID)
 	}
 	return delivery.LockChat(ctx, tx, r.TaskID)
+}
+
+// snapshotGone ends at once, with no resume, a lost talker whose snapshot
+// lux no longer has (lux.Run.SnapshotGone): resumed, lux would end it lost
+// again within a second, as it did ABS-38's conductor ~221k times. Its
+// resumes are spent (delivery.StoppedResumes) and it is ended and handed
+// over in the same transaction, as one whose resumes all stopped. One lux
+// could not be asked about is parked to resume as before. Says whether it
+// ended it.
+func (s *Syncer) snapshotGone(ctx context.Context, r phaseRun) (bool, error) {
+	if r.LuxState != "lost" || r.LuxRunID == "" {
+		return false, nil
+	}
+	lr, err := s.Lux.Get(ctx, r.LuxRunID)
+	if err != nil {
+		s.Log.Warn("lost talker: could not ask lux whether its snapshot is left; parked to resume", "run", r.ID, "err", err)
+		return false, nil
+	}
+	if lr.State != "lost" || !lr.SnapshotGone() {
+		return false, nil
+	}
+	ending := false
+	s.unfollow(r.ID)
+	err = s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
+		ending = false // a retried transaction starts over
+		if err := s.lockChatOf(ctx, tx, r); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE runs r SET harness_state = r.harness_state || jsonb_build_object('stoppedInARow', $2::int)
+			WHERE r.id = $1 AND `+delivery.Parkable, r.ID, delivery.StoppedResumes)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		const why = "its container was lost and its state could not be recovered: lux no longer has its snapshot"
+		if r.brainstorm() {
+			err = delivery.EndBrainstorm(ctx, tx, r.ref(), why)
+		} else {
+			err = delivery.EndConductor(ctx, tx, delivery.RunRef{Org: r.Org, ProjectID: r.ProjectID, TaskID: r.TaskID, RunID: r.ID}, why)
+		}
+		ending = err == nil
+		return err
+	})
+	return ending, err
 }
 
 // endConductor completes a conductor that can no longer be resumed, under

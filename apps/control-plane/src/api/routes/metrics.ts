@@ -13,32 +13,78 @@ import { HttpError, intParam, json, notFound } from "../http.ts";
 import type { RequestContext, Router } from "../router.ts";
 
 /**
- * How long one metrics query may run (dude#538). dude_app has no
- * statement_timeout of its own, and a task with a pathological ledger once
- * kept three of these reads going for six days after their callers had
- * given up. Set for each request's transaction only, as the automations'
- * run list sets jit; the role's default stays the sweepers' and the
- * migrations'.
+ * The deadlines of one metrics read, in milliseconds. One query may run
+ * 15 s (dude#538): dude_app has no statement_timeout of its own, and a
+ * task with a pathological ledger once kept three of these reads going for
+ * six days after their callers had given up. Set for each request's
+ * transaction only, as the automations' run list sets jit; the role's
+ * default stays the sweepers' and the migrations'. statement_timeout is
+ * per statement, and a route runs two or three, so the whole transaction
+ * is bounded too (transaction_timeout, PostgreSQL 17+, ABS-38): 16 s, just
+ * above one statement's 15 s, so that one slow statement still ends on its
+ * own deadline (a cancel, which keeps the connection) and only several
+ * slow ones together reach this one, which ends the session: PostgreSQL
+ * terminates the connection (FATAL 25P04) and Bun's pool drops it and
+ * opens another for the next request. A request holds a connection for at
+ * most ~16 s instead of 30-45 s.
  */
-const METRICS_TIMEOUT = "15s";
+const METRICS_DEADLINE = { statementMs: 15_000, transactionMs: 16_000 } as const;
+let metricsDeadline: { readonly statementMs: number; readonly transactionMs: number } = METRICS_DEADLINE;
 
-/** A metrics read in the organisation's transaction, cut off at METRICS_TIMEOUT. */
+/** attempt-metrics.test.ts shortens the deadlines; none puts them back. */
+export function setMetricsDeadlineForTests(deadline: typeof metricsDeadline = METRICS_DEADLINE): void {
+  metricsDeadline = { ...deadline };
+}
+
+/**
+ * Bun's codes for a connection that went away under a query. Bun 1.4 does
+ * not pass on the FATAL's SQLSTATE (25P04): a transaction_timeout reaches
+ * us as one of these (CONNECTION_CLOSED mid-statement, EXPECTED_REQUEST
+ * between statements), as attempt-metrics.test.ts pins.
+ */
+const CONNECTION_LOST = new Set(["ERR_POSTGRES_CONNECTION_CLOSED", "ERR_POSTGRES_EXPECTED_REQUEST"]);
+
+/** A metrics read in the organisation's transaction, cut off at metricsDeadline. */
 async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => Promise<T>): Promise<T> {
+  const { statementMs, transactionMs } = metricsDeadline;
+  // From just before the set_config, whose statement starts the server's
+  // transaction_timeout clock (not BEGIN, nor the wait for a connection):
+  // so elapsed here is never less than the server's, and a connection the
+  // server's deadline ended always has elapsed >= transactionMs.
+  let started = Infinity;
   try {
     return await withOrg(organizationId, async (scope) => {
-      await scope.sql.unsafe(`SET LOCAL statement_timeout = '${METRICS_TIMEOUT}'`);
+      started = performance.now();
+      // transaction_timeout is set only where the server knows it
+      // (current_setting(..., true) is NULL before PostgreSQL 17, where SET
+      // LOCAL of it would be an error); dude's CI and prod run 17 and 18.
+      await scope.sql`SELECT set_config('statement_timeout', ${`${statementMs}ms`}, true),
+        CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL
+          THEN set_config('transaction_timeout', ${`${transactionMs}ms`}, true) END`;
       return fn(scope);
     });
   } catch (err) {
-    // SQLSTATE 57014 (Bun's errno) is also an operator's or a client's
-    // cancel; PostgreSQL tells the deadline apart by its message alone
-    // ("... due to statement timeout", not "... due to user request"), as
-    // attempt-metrics.test.ts pins. Only the deadline is a 503.
-    if (err instanceof SQL.PostgresError && err.errno === "57014" && err.message.includes("statement timeout")) {
-      throw new HttpError(503, `the metrics took longer than ${METRICS_TIMEOUT} to read; try again later`, "metrics_timeout");
+    const fired = err instanceof SQL.PostgresError ? deadlineOf(err, performance.now() - started, transactionMs) : null;
+    if (fired) {
+      const limit = fired === "statement" ? `one query took longer than ${statementMs / 1000} s` : `the read took longer than ${transactionMs / 1000} s in all`;
+      throw new HttpError(503, `the metrics took too long to read (${limit}); try again later`, "metrics_timeout");
     }
     throw err;
   }
+}
+
+/**
+ * Which deadline a metrics read failed on, if either. SQLSTATE 57014 (Bun's
+ * errno) is also an operator's or a client's cancel; PostgreSQL tells the
+ * statement deadline apart by its message alone ("... due to statement
+ * timeout", not "... due to user request"), as attempt-metrics.test.ts
+ * pins. The transaction deadline is 25P04 should Bun pass it on, else a
+ * connection lost once the transaction's time was up.
+ */
+function deadlineOf(err: InstanceType<typeof SQL.PostgresError>, elapsedMs: number, transactionMs: number): "statement" | "transaction" | null {
+  if (err.errno === "57014") return err.message.includes("statement timeout") ? "statement" : null;
+  if (err.errno === "25P04") return "transaction";
+  return CONNECTION_LOST.has(err.code) && elapsedMs >= transactionMs ? "transaction" : null;
 }
 
 const ms = (s: unknown) => (s === null || s === undefined ? null : Math.round(Number(s) * 1000));

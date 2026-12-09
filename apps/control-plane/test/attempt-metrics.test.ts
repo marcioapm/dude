@@ -14,6 +14,7 @@ import { closePool, setPool } from "../src/db/client.ts";
 import { buildRouter } from "../src/index.ts";
 import type { Router } from "../src/api/router.ts";
 import { createApiKey } from "../src/api/auth.ts";
+import { setMetricsDeadlineForTests } from "../src/api/routes/metrics.ts";
 
 const OWNER_URL = process.env.DATABASE_URL ?? "postgres://dude:dude@localhost:5433/dude";
 const ROOT = join(import.meta.dir, "../../..");
@@ -363,5 +364,102 @@ test("a metrics read an operator cancels is not taken for the deadline", async (
   });
   expect(res.status).toBe(500);
   expect(((await res.json()) as { error: { code: string } }).error.code).toBe("internal");
+  expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
+}, 20_000);
+
+test("a metrics read whose statements each finish in time but together outlast the transaction's deadline is a 503, and the next read gets a fresh connection", async () => {
+  // Shortened deadlines: 2.5 s a statement, 3 s the whole transaction. The
+  // epic route reads epics, then epic_metrics (tasks), each held by its own
+  // lock: epics released 1.8 s into the route's transaction, tasks 1 s past
+  // its deadline, so neither statement waits 2.5 s but the two pass 3 s.
+  // Only transaction_timeout ends it, at 3 s: PostgreSQL ends the session,
+  // so its backend is gone while the tasks lock is still held. Without it
+  // the read gets the tasks lock, a 200; a statement's cancel would come
+  // later and keep the backend.
+  await owner`INSERT INTO epics (id, organization_id, project_id, title) VALUES ('ep_txn', ${ORG}, ${PROJECT}, 'Slow twice') ON CONFLICT DO NOTHING`;
+  const transactionMs = 3_000;
+  setMetricsDeadlineForTests({ statementMs: 2_500, transactionMs });
+  try {
+    const epics = await owner.reserve();
+    const tasks = await owner.reserve();
+    await epics`BEGIN`;
+    await epics`LOCK TABLE epics IN ACCESS EXCLUSIVE MODE`;
+    await tasks`BEGIN`;
+    await tasks`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    const started = performance.now();
+    const pending = call("/v1/epics/ep_txn/metrics");
+    let settledAt = 0;
+    void pending.then(
+      () => (settledAt = performance.now()),
+      () => (settledAt = performance.now()),
+    );
+    // The route's backend, seen waiting on the epics lock, and when its
+    // transaction began, on this clock.
+    let pid = 0;
+    let began = 0;
+    while (performance.now() - started < 1_500 && !pid) {
+      const [row] = await owner`SELECT pid, extract(epoch FROM clock_timestamp() - xact_start)::float8 * 1000 AS age
+        FROM pg_stat_activity WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock'`;
+      if (row) [pid, began] = [row.pid, performance.now() - row.age];
+      else await Bun.sleep(20);
+    }
+    expect(pid).toBeGreaterThan(0);
+    await Bun.sleep(Math.max(0, began + 1_800 - performance.now()));
+    await epics`COMMIT`;
+    while (!settledAt && performance.now() < began + transactionMs + 1_000) await Bun.sleep(20);
+    const settled = settledAt;
+    // Its session was ended (killed, not cancelled): its backend goes while
+    // the tasks lock it waited on is still held.
+    let left = 1;
+    const polled = performance.now();
+    while (true) {
+      [{ n: left }] = await owner`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}`;
+      if (!left || performance.now() - polled >= 200) break;
+      await Bun.sleep(20);
+    }
+    await tasks`COMMIT`;
+    epics.release();
+    tasks.release();
+    const res = await pending;
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe("metrics_timeout");
+    // It settled at the transaction's deadline, before the tasks lock went.
+    expect(settled).toBeGreaterThan(0);
+    expect(settled - started).toBeGreaterThanOrEqual(transactionMs);
+    expect(left).toBe(0);
+  } finally {
+    setMetricsDeadlineForTests();
+  }
+  // The pool opens another connection: the next reads succeed, on more
+  // than the one connection at a time.
+  const again = await Promise.all([call("/v1/epics/ep_txn/metrics"), call("/v1/tasks/wi_1/metrics"), call("/v1/epics/ep_txn/metrics")]);
+  expect(again.map((r) => r.status)).toEqual([200, 200, 200]);
+}, 20_000);
+
+test("a connection lost before the transaction's deadline is not taken for it", async () => {
+  // pg_terminate_backend ends the session as transaction_timeout does, and
+  // Bun says the same (connection closed), but early: an internal error.
+  let res!: Response;
+  await owner.begin(async (tx) => {
+    await tx`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      const pending = call("/v1/tasks/wi_1/metrics");
+      let killed = false;
+      for (let i = 0; i < 100 && !killed; i++) {
+        await Bun.sleep(50);
+        const [row] = await owner`SELECT count(*)::int AS n FROM (
+          SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock') c`;
+        killed = row.n > 0;
+      }
+      expect(killed).toBe(true);
+      res = await pending;
+    } finally {
+      console.error = errors;
+    }
+  });
+  expect(res.status).toBe(500);
   expect((await call("/v1/tasks/wi_1/metrics")).status).toBe(200);
 }, 20_000);

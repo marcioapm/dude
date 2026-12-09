@@ -61,6 +61,46 @@ type Run struct {
 	Placement *ResumePlacement `json:"placement,omitempty"`
 	// A validateOnly resume's answer: lux would accept it.
 	Valid bool `json:"valid,omitempty"`
+	// On Get of a Run at rest: what a resume would restore it from; nil
+	// from a lux that does not say.
+	Resume *Resumability `json:"resume,omitempty"`
+}
+
+// Resumability is lux's GET /v1/runs/{id} resume (apitypes.Resumability):
+// the snapshot a resume restores, whether it reached the blob store, the
+// hosts still holding a copy, and why a resume would be refused or wait.
+type Resumability struct {
+	Snapshot *string  `json:"snapshot,omitempty"`
+	Uploaded bool     `json:"uploaded"`
+	OnHosts  []string `json:"onHosts,omitempty"`
+	Blockers []string `json:"blockers,omitempty"`
+}
+
+// SnapshotUnavailableBlocker begins lux's blocker for a Run whose latest
+// snapshot is no longer available (lux internal/server/api.go:1440,
+// resumability, at d7716b07: "its snapshot is no longer available: resume
+// --from-snapshot an older one if lux snapshots lists one available").
+// lux exposes its snapshot's available flag only through this text, with
+// no structured field for it (follow-up: ask lux for one).
+const SnapshotUnavailableBlocker = "its snapshot is no longer available"
+
+// SnapshotGone says lux no longer has the Run's snapshot (its host was lost
+// before the upload): lux would accept a resume and its scheduler end it
+// lost again at once (internal/server/scheduler.go, noHost). Never uploaded
+// and on no host is not enough: a snapshot whose upload is still pending is
+// resumable, and lux says "its snapshot was never uploaded and no host
+// holds it" of it instead. An uploaded snapshot, no snapshot, or a lux that
+// does not say is not gone.
+func (r Run) SnapshotGone() bool {
+	if r.Resume == nil || r.Resume.Snapshot == nil || r.Resume.Uploaded {
+		return false
+	}
+	for _, b := range r.Resume.Blockers {
+		if strings.HasPrefix(b, SnapshotUnavailableBlocker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResumePlacement is lux's answer to a resume's placement.poolId: the pool
