@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,7 +24,12 @@ import (
 //     fields that differ;
 //   - an autostart recipe with no server gets one;
 //   - a server whose recipe was removed, or no longer starts in previews,
-//     is deleted. With none left the preview ends: there is nothing to open.
+//     is deleted. With none left the preview ends: there is nothing to open;
+//   - every server's env carries DUDE_SERVER_URL_<NAME> for each server the
+//     preview keeps, itself included (serverURLs, withServerURLs), at the
+//     hostname lux holds. Hostnames are known only once every server
+//     exists, so the PATCHes come after the creates: a server just created
+//     is PATCHed once in the same pass, before any Run starts it.
 //
 // No server is deleted to be recreated: lux patches every field Input sets
 // (port, command, workdir, env); the name, the one field it cannot, is the
@@ -112,35 +118,63 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 			}
 		}
 	}
+	// A refusal no retry changes fails the preview, as lux's answer to a
+	// submit does.
+	refused := func(name string, err error) (bool, error) {
+		if le, ok := lux.AsError(err); ok && !le.Retryable() {
+			return true, p.fail(ctx, r.previewRun, fmt.Sprintf("lux refused preview server %s: %s", name, le.Message))
+		}
+		return false, err
+	}
+	// First every autostart recipe's server exists (created when it has
+	// none); then, with every hostname lux gave them known, each is made
+	// what its recipe and its siblings' URLs say (serverURLs).
+	type present struct {
+		in  lux.ServerInput
+		cur lux.TenantServer
+	}
+	var have []present
+	// Every server the preview keeps, as lux has it: what each is told of
+	// its siblings. One whose recipe lux would refuse is among them: left
+	// as it is, not in have, but still served.
+	var served []lux.TenantServer
 	for _, rc := range recipes {
 		if !rc.Autostart {
 			continue
 		}
+		i := slices.IndexFunc(recorded, func(s recordedServer) bool { return s.Name == rc.Name })
+		// The server lux has for the recipe, when dude's record of it is
+		// live. One lux no longer has is left alone: its server.deleted
+		// (the feed) ends the preview, and attachAll records it gone.
+		var cur lux.TenantServer
+		held := false
+		if i >= 0 && recorded[i].Live {
+			cur, held = byID[recorded[i].LuxID]
+		}
 		in, err := rc.Input(primary)
 		if err != nil {
 			p.Log.Warn("a preview server lux would refuse was left out", "run", r.ID, "server", rc.Name, "error", err)
+			if held {
+				served = append(served, cur)
+			}
 			continue
 		}
-		i := slices.IndexFunc(recorded, func(s recordedServer) bool { return s.Name == rc.Name })
-		switch {
-		case i >= 0 && recorded[i].Live:
-			// One lux no longer has is left alone: its server.deleted
-			// (the feed) ends the preview, and attachAll records it gone.
-			if cur, ok := byID[recorded[i].LuxID]; ok {
-				err = p.updateServer(ctx, r, cur, in, timeout)
+		if i < 0 {
+			if cur, held, err = p.addServer(ctx, r, of, in, settings, timeout); err != nil {
+				return refused(rc.Name, err)
 			}
-		case i < 0:
-			if err = p.addServer(ctx, r, of, in, settings, timeout); err == nil {
-				kept++
-			}
+			kept++
 		}
-		// A refusal no retry changes fails the preview, as lux's answer
-		// to a submit does.
-		if le, ok := lux.AsError(err); ok && !le.Retryable() {
-			return true, p.fail(ctx, r.previewRun, fmt.Sprintf("lux refused preview server %s: %s", rc.Name, le.Message))
+		if held {
+			have = append(have, present{in, cur})
+			served = append(served, cur)
 		}
-		if err != nil {
-			return false, err
+	}
+	urls := p.serverURLs(served)
+	for _, s := range have {
+		s.in.Env = withServerURLs(s.in.Env, urls)
+		if err := p.updateServer(ctx, r, s.cur, s.in, timeout); err != nil {
+			return refused(s.in.Name, err)
 		}
 	}
 	if dropped > 0 && kept == 0 {
@@ -317,10 +351,16 @@ func (p *Previews) dropServer(ctx context.Context, r wakeRun, id string) error {
 // create whose answer was lost is not made twice; a hostname another
 // preview holds (409 hostname_taken) is chosen again once, salted with
 // this preview's id.
-func (p *Previews) addServer(ctx context.Context, r wakeRun, of PreviewOf, in lux.ServerInput, settings PreviewSettings, timeout time.Duration) error {
-	sv, err := p.createServer(ctx, r, of, in, settings, timeout)
+//
+// It returns the server the preview holds under in.Name, as lux has it,
+// for reconcileServers to update (an adopted server, a create whose answer
+// was lost or a leftover a recipe wants again, may be of an older recipe
+// or timeout; every one lacks its siblings' URLs). found is false when the
+// server recorded first by another orchestrator is no longer in lux.
+func (p *Previews) addServer(ctx context.Context, r wakeRun, of PreviewOf, in lux.ServerInput, settings PreviewSettings, timeout time.Duration) (sv lux.TenantServer, found bool, err error) {
+	sv, err = p.createServer(ctx, r, of, in, settings, timeout)
 	if err != nil {
-		return err
+		return sv, false, err
 	}
 	var kept string
 	if err := p.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
@@ -330,17 +370,67 @@ func (p *Previews) addServer(ctx context.Context, r wakeRun, of PreviewOf, in lu
 			RETURNING lux_server_id`,
 			r.ID, r.Org, in.Name, sv.ID, deref(sv.Hostname), sv.URL).Scan(&kept)
 	}); err != nil {
-		return err
+		return sv, false, err
 	}
-	if kept != sv.ID {
-		// Another orchestrator recorded its own server for this one
-		// first: the one made here is an orphan, deleted.
-		if err := p.Lux.DeleteServer(ctx, sv.ID); err != nil && !lux.IsNotFound(err) {
-			return err
-		}
+	if kept == sv.ID {
+		return sv, true, nil
+	}
+	// Another orchestrator recorded its own server for this one first: the
+	// one made here is an orphan, deleted, and the recorded one is the
+	// preview's (its hostname is what siblings are told).
+	if err := p.Lux.DeleteServer(ctx, sv.ID); err != nil && !lux.IsNotFound(err) {
+		return sv, false, err
+	}
+	theirs, err := p.Lux.GetServer(ctx, kept)
+	if lux.IsNotFound(err) {
+		return lux.TenantServer{}, false, nil
+	}
+	return theirs, err == nil, err
+}
+
+// serverURLEnv is the prefix of the env var that tells each server of a
+// wakeable preview where a sibling (itself included) is served:
+// DUDE_SERVER_URL_<NAME>=https://<hostname>.
+const serverURLEnv = "DUDE_SERVER_URL_"
+
+// ServerURLVar is the env var naming server name's public URL: the name
+// upper-cased, '-' as '_'. A recipe's name (NamePattern) makes a valid env
+// name of it.
+func ServerURLVar(name string) string {
+	return serverURLEnv + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// serverURLs are the DUDE_SERVER_URL_* vars of a preview whose servers lux
+// has as list: one per server, at the hostname lux holds for it (a salted
+// hostname_taken retry included, never one recomputed here), https as the
+// overlay's origin (commenting.go). A server lux gives no hostname is left
+// out.
+//
+// With PreviewRelative dude sends lux a bare label and lux resolves the
+// domain: dude does not know the full URL as its own configuration, so it
+// tells servers none rather than guess.
+func (p *Previews) serverURLs(list []lux.TenantServer) map[string]string {
+	if p.PreviewRelative {
 		return nil
 	}
-	// An adopted server (a create whose answer was lost, or a leftover a
-	// recipe wants again) may be of an older recipe or timeout.
-	return p.updateServer(ctx, r, sv, in, timeout)
+	out := map[string]string{}
+	for _, sv := range list {
+		if h := deref(sv.Hostname); h != "" {
+			out[ServerURLVar(sv.Name)] = "https://" + h
+		}
+	}
+	return out
+}
+
+// withServerURLs is a recipe's env with the preview's server URLs added; a
+// name the recipe sets itself keeps the recipe's value. A
+// DUDE_SERVER_URL_* the recipe does not set and urls has not (a sibling
+// removed) is absent, so the PATCH of env differences takes it away.
+func withServerURLs(env, urls map[string]string) map[string]string {
+	if len(urls) == 0 {
+		return env
+	}
+	out := maps.Clone(urls)
+	maps.Copy(out, env)
+	return out
 }

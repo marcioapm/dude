@@ -768,6 +768,11 @@ row held by a follower. Keep the lock order.
   project settings, whole minutes 1..120. `runs.preview_ready_at` preserves
   that fact across sleeps and replacement lux Runs; the sweep patches lux
   servers' timeouts, never shortening an open wake.
+  Each of its servers' env carries `DUDE_SERVER_URL_<NAME>` for every
+  server of the preview (`servers.ServerURLVar`), at the hostname lux
+  holds: `reconcileServers` creates the missing servers first, then PATCHes
+  each with the URLs (a recipe's own value of one wins). None under
+  `PreviewRelative`, where dude does not know the domain.
 - **An old-style preview** (`wakeable = false`: before lux#41, or a lux with
   no preview domain) serves the recipes as the spec's `workload.servers`.
   It is parked (`dude_pause = 'unused'`) after the project's idle timeout

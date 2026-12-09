@@ -391,3 +391,32 @@ func TestLuxsServerIsPassedOnAsLuxSentIt(t *testing.T) {
 		t.Errorf("passed on %s", out)
 	}
 }
+
+// DUDE_SERVER_URL_<NAME> is named from the recipe name upper-cased, '-' as
+// '_'; its value is the hostname lux holds, https. A recipe's own value of
+// one wins; none is set under PreviewRelative.
+func TestServerURLVars(t *testing.T) {
+	if got := ServerURLVar("demo-man-2"); got != "DUDE_SERVER_URL_DEMO_MAN_2" {
+		t.Errorf("ServerURLVar = %q", got)
+	}
+	host := func(s string) *string { return &s }
+	list := []lux.TenantServer{{Name: "web", Hostname: host("web-x-1.p.test")}, {Name: "demo-man", Hostname: host("demo-man-x-1-5c8b381a.p.test")},
+		{Name: "bare"}}
+	p := &Previews{Service: &Service{PreviewDomain: "p.test"}}
+	urls := p.serverURLs(list)
+	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web-x-1.p.test", "DUDE_SERVER_URL_DEMO_MAN": "https://demo-man-x-1-5c8b381a.p.test"}
+	if !reflect.DeepEqual(urls, want) {
+		t.Errorf("serverURLs = %v", urls)
+	}
+	env := withServerURLs(map[string]string{"PORT": "1", "DUDE_SERVER_URL_WEB": "http://localhost:3000"}, urls)
+	if env["DUDE_SERVER_URL_WEB"] != "http://localhost:3000" || env["DUDE_SERVER_URL_DEMO_MAN"] != want["DUDE_SERVER_URL_DEMO_MAN"] || env["PORT"] != "1" {
+		t.Errorf("withServerURLs = %v", env)
+	}
+	p.PreviewRelative = true
+	if got := p.serverURLs(list); got != nil {
+		t.Errorf("relative: %v", got)
+	}
+	if got := withServerURLs(nil, nil); got != nil {
+		t.Errorf("no urls: %v", got)
+	}
+}
