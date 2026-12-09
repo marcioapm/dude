@@ -1387,25 +1387,23 @@ func (s *Syncer) lockChatOf(ctx context.Context, tx pgx.Tx, r phaseRun) error {
 	return delivery.LockChat(ctx, tx, r.TaskID)
 }
 
-// snapshotGone ends at once, with no resume, a talker whose stopped lux Run
-// lux says no resume can bring back (lux.Run.SnapshotGone: its host was
-// lost before it uploaded its snapshot). Resumed, lux would end it lost
-// again within a second, "its snapshot is no longer available"; ABS-38's
-// conductor was resumed so ~221k times. Its resumes are spent
-// (delivery.StoppedResumes, as after that many stops in a row), so it is
-// Ending, and it is ended and handed over as one whose resumes all
-// stopped (EndConductor, EndBrainstorm), in the same transaction. A Run
-// lux still holds a snapshot of, or that lux could not be asked about, is
-// parked to resume as before. Says whether it ended it.
+// snapshotGone ends at once, with no resume, a lost talker whose snapshot
+// lux no longer has (lux.Run.SnapshotGone): resumed, lux would end it lost
+// again within a second, as it did ABS-38's conductor ~221k times. Its
+// resumes are spent (delivery.StoppedResumes) and it is ended and handed
+// over in the same transaction, as one whose resumes all stopped. One lux
+// could not be asked about is parked to resume as before. Says whether it
+// ended it.
 func (s *Syncer) snapshotGone(ctx context.Context, r phaseRun) (bool, error) {
 	if r.LuxState != "lost" || r.LuxRunID == "" {
 		return false, nil
 	}
 	lr, err := s.Lux.Get(ctx, r.LuxRunID)
-	if err != nil || lr.State != "lost" || !lr.SnapshotGone() {
-		if err != nil {
-			s.Log.Warn("lost talker: could not ask lux whether its snapshot is left; parked to resume", "run", r.ID, "err", err)
-		}
+	if err != nil {
+		s.Log.Warn("lost talker: could not ask lux whether its snapshot is left; parked to resume", "run", r.ID, "err", err)
+		return false, nil
+	}
+	if lr.State != "lost" || !lr.SnapshotGone() {
 		return false, nil
 	}
 	ending := false
@@ -1429,7 +1427,7 @@ func (s *Syncer) snapshotGone(ctx context.Context, r phaseRun) (bool, error) {
 		ending = err == nil
 		return err
 	})
-	return err == nil && ending, err
+	return ending, err
 }
 
 // endConductor completes a conductor that can no longer be resumed, under

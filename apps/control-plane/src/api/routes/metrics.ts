@@ -28,13 +28,12 @@ import type { RequestContext, Router } from "../router.ts";
  * opens another for the next request. A request holds a connection for at
  * most ~16 s instead of 30-45 s.
  */
-type MetricsDeadline = Readonly<{ statementMs: number; transactionMs: number }>;
-const METRICS_DEADLINE: MetricsDeadline = Object.freeze({ statementMs: 15_000, transactionMs: 16_000 });
-let metricsDeadline = METRICS_DEADLINE;
+const METRICS_DEADLINE = { statementMs: 15_000, transactionMs: 16_000 } as const;
+let metricsDeadline: { readonly statementMs: number; readonly transactionMs: number } = METRICS_DEADLINE;
 
 /** attempt-metrics.test.ts shortens the deadlines; none puts them back. */
-export function setMetricsDeadlineForTests(deadline?: MetricsDeadline): void {
-  metricsDeadline = deadline ? Object.freeze({ ...deadline }) : METRICS_DEADLINE;
+export function setMetricsDeadlineForTests(deadline: typeof metricsDeadline = METRICS_DEADLINE): void {
+  metricsDeadline = { ...deadline };
 }
 
 /**
@@ -50,8 +49,8 @@ async function withDeadline<T>(organizationId: string, fn: (scope: OrgScope) => 
   const { statementMs, transactionMs } = metricsDeadline;
   // From just before the set_config, whose statement starts the server's
   // transaction_timeout clock (not BEGIN, nor the wait for a connection):
-  // so elapsed here is never more than the server's, and a connection lost
-  // with elapsed >= transactionMs was lost after the server's deadline.
+  // so elapsed here is never less than the server's, and a connection the
+  // server's deadline ended always has elapsed >= transactionMs.
   let started = Infinity;
   try {
     return await withOrg(organizationId, async (scope) => {

@@ -369,14 +369,13 @@ test("a metrics read an operator cancels is not taken for the deadline", async (
 
 test("a metrics read whose statements each finish in time but together outlast the transaction's deadline is a 503, and the next read gets a fresh connection", async () => {
   // Shortened deadlines: 2.5 s a statement, 3 s the whole transaction. The
-  // epic route reads epics, then epic_metrics (tasks): each is held by its
-  // own lock, epics released at 1.6 s, so that neither statement's wait
-  // reaches 2.5 s but the two together pass 3 s. Only transaction_timeout
-  // ends it, at 3 s, while the tasks lock is still held: PostgreSQL ends
-  // the route's session, so its backend is gone before that lock goes.
-  // Without transaction_timeout the read waits on the tasks lock until it
-  // is released, a 200; a statement_timeout cancel (57014) would end it at
-  // its statement's deadline, not the transaction's, and keep the backend.
+  // epic route reads epics, then epic_metrics (tasks), each held by its own
+  // lock: epics released 1.8 s into the route's transaction, tasks 1 s past
+  // its deadline, so neither statement waits 2.5 s but the two pass 3 s.
+  // Only transaction_timeout ends it, at 3 s: PostgreSQL ends the session,
+  // so its backend is gone while the tasks lock is still held. Without it
+  // the read gets the tasks lock, a 200; a statement's cancel would come
+  // later and keep the backend.
   await owner`INSERT INTO epics (id, organization_id, project_id, title) VALUES ('ep_txn', ${ORG}, ${PROJECT}, 'Slow twice') ON CONFLICT DO NOTHING`;
   const transactionMs = 3_000;
   setMetricsDeadlineForTests({ statementMs: 2_500, transactionMs });
@@ -387,9 +386,6 @@ test("a metrics read whose statements each finish in time but together outlast t
     await epics`LOCK TABLE epics IN ACCESS EXCLUSIVE MODE`;
     await tasks`BEGIN`;
     await tasks`LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE`;
-    const waiting = async () =>
-      (await owner`SELECT pid FROM pg_stat_activity
-        WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock'`) as Array<{ pid: number }>;
     const started = performance.now();
     const pending = call("/v1/epics/ep_txn/metrics");
     let settledAt = 0;
@@ -397,23 +393,30 @@ test("a metrics read whose statements each finish in time but together outlast t
       () => (settledAt = performance.now()),
       () => (settledAt = performance.now()),
     );
-    // The route's backend, seen waiting on the epics lock.
+    // The route's backend, seen waiting on the epics lock, and when its
+    // transaction began, on this clock.
     let pid = 0;
+    let began = 0;
     while (performance.now() - started < 1_500 && !pid) {
-      pid = (await waiting())[0]?.pid ?? 0;
-      if (!pid) await Bun.sleep(20);
+      const [row] = await owner`SELECT pid, extract(epoch FROM clock_timestamp() - xact_start)::float8 * 1000 AS age
+        FROM pg_stat_activity WHERE usename = 'dude_app' AND datname = ${NAME} AND wait_event_type = 'Lock'`;
+      if (row) [pid, began] = [row.pid, performance.now() - row.age];
+      else await Bun.sleep(20);
     }
     expect(pid).toBeGreaterThan(0);
-    await Bun.sleep(Math.max(0, 1_600 - (performance.now() - started)));
+    await Bun.sleep(Math.max(0, began + 1_800 - performance.now()));
     await epics`COMMIT`;
-    // The tasks lock is held until the request settles, or 2.1 s more
-    // (under its statement's 2.5 s), whichever is first.
-    const epicsReleased = performance.now();
-    while (!settledAt && performance.now() - epicsReleased < 2_100) await Bun.sleep(20);
+    while (!settledAt && performance.now() < began + transactionMs + 1_000) await Bun.sleep(20);
     const settled = settledAt;
-    // Its session was ended (killed, not cancelled): its backend is gone
-    // while the tasks lock it waited on is still held.
-    const [left] = await owner`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}`;
+    // Its session was ended (killed, not cancelled): its backend goes while
+    // the tasks lock it waited on is still held.
+    let left = 1;
+    const polled = performance.now();
+    while (true) {
+      [{ n: left }] = await owner`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}`;
+      if (!left || performance.now() - polled >= 200) break;
+      await Bun.sleep(20);
+    }
     await tasks`COMMIT`;
     epics.release();
     tasks.release();
@@ -423,7 +426,7 @@ test("a metrics read whose statements each finish in time but together outlast t
     // It settled at the transaction's deadline, before the tasks lock went.
     expect(settled).toBeGreaterThan(0);
     expect(settled - started).toBeGreaterThanOrEqual(transactionMs);
-    expect(left.n).toBe(0);
+    expect(left).toBe(0);
   } finally {
     setMetricsDeadlineForTests();
   }

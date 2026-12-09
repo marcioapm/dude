@@ -76,25 +76,12 @@ func (tk *talking) parks(run string) string {
 	return strings.Join(waits, " ")
 }
 
-// endedAfterItsResumes waits for the talker's Run to be ended once, after
-// delivery.StoppedResumes resumes each waiting twice the one before from
-// 5 s, and checks that the message it never read was handed over in the
-// transaction that ended it (EndConductor, EndBrainstorm; not the sweep's
-// handOverUnheard) to its one successor, and answered once.
+// endedAfterItsResumes waits for the talker's Run to be handed over
+// (handedOver) after delivery.StoppedResumes resumes each waiting twice the
+// one before from 5 s, its message answered once.
 func (tk *talking) endedAfterItsResumes(run, text string) {
 	tk.t.Helper()
-	tk.until("the lost Run ended", func() bool {
-		return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
-	})
-	tk.until("a new Run to answer the message", func() bool {
-		next := tk.latest()
-		if next == run || next == "" {
-			return false
-		}
-		said := tk.said(next)
-		return len(said) > 0 && strings.Contains(said[len(said)-1], text)
-	})
-	tk.pumpFor(time.Second)
+	tk.handedOver(run, text)
 	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'`, run); n != 1 {
 		tk.t.Errorf("%d run.completed, want 1:\n%s", n, tk.describeRuns())
 	}
@@ -108,6 +95,32 @@ func (tk *talking) endedAfterItsResumes(run, text string) {
 	if got, want := tk.parks(run), strings.Join(want, " "); got != want {
 		tk.t.Errorf("parks (stops in a row:resume after s) %q, want %q", got, want)
 	}
+	// Answered once, by the successor alone.
+	if n := tk.count(`SELECT count(*) FROM events e JOIN runs n ON n.id = e.run_id JOIN runs o ON o.id = $1
+		WHERE e.event_type = 'agent.message' AND strpos(e.payload->>'text', $2) > 0
+		  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run, text); n != 1 {
+		tk.t.Errorf("the message answered %d times, want once", n)
+	}
+}
+
+// handedOver waits for the talker's Run to be ended and a new one to answer
+// text, and checks that the message it never read was handed over in the
+// transaction that ended it (EndConductor, EndBrainstorm; not the sweep's
+// handOverUnheard) to its one successor.
+func (tk *talking) handedOver(run, text string) {
+	tk.t.Helper()
+	tk.until("the lost Run ended", func() bool {
+		return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
+	})
+	tk.until("a new Run to answer the message", func() bool {
+		next := tk.latest()
+		if next == run || next == "" {
+			return false
+		}
+		said := tk.said(next)
+		return len(said) > 0 && strings.Contains(said[len(said)-1], text)
+	})
+	tk.pumpFor(time.Second)
 	// One successor, created in the transaction that ended the Run: its
 	// run.created and the ended Run's run.completed share a transaction id.
 	next := tk.latest()
@@ -123,12 +136,6 @@ func (tk *talking) endedAfterItsResumes(run, text string) {
 	if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.directive.failed' AND payload->>'nextRunId' = $2`,
 		run, next); n != 1 {
 		tk.t.Errorf("%d of the ended Run's messages handed to %s, want 1", n, next)
-	}
-	// Answered once, by the successor alone.
-	if n := tk.count(`SELECT count(*) FROM events e JOIN runs n ON n.id = e.run_id JOIN runs o ON o.id = $1
-		WHERE e.event_type = 'agent.message' AND strpos(e.payload->>'text', $2) > 0
-		  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run, text); n != 1 {
-		tk.t.Errorf("the message answered %d times, want once", n)
 	}
 }
 
@@ -246,34 +253,19 @@ func TestALostConductorThatComesBackResumesAndItsBudgetResets(t *testing.T) {
 	}
 }
 
-// ABS-38: a talker whose host was lost before it uploaded its snapshot.
-// lux reports the lost Run with a snapshot on no host and never uploaded
-// (GET's resume), and would end any resume of it lost again at once ("its
-// snapshot is no longer available"): it is not resumed at all, but ended
-// at once, its unread message handed to its one successor in the same
-// transaction, with no park and no unpark.
+// ABS-38: a talker whose host was lost before it uploaded its snapshot,
+// which lux would end lost again on any resume ("its snapshot is no longer
+// available"), is not resumed or parked at all but handed over at once.
 func TestALostTalkerWhoseSnapshotIsGoneIsHandedOverWithoutAResume(t *testing.T) {
 	for _, kind := range []string{"conductor", "brainstorm"} {
 		t.Run(kind, func(t *testing.T) {
 			tk, run := talkers(t)[kind](t)
 			tk.syncer.RetryAhead = time.Hour
-			text := "did the build pass?"
-			tk.messageUnread(run, text)
+			tk.messageUnread(run, "did the build pass?")
 			id := tk.luxRunOf(run)
 			tk.lux.LoseBeforeUpload(id)
 			tk.releaseInput()
-			tk.until("the lost Run ended", func() bool {
-				return tk.count(`SELECT count(*) FROM runs WHERE id = $1 AND status = 'completed'`, run) == 1
-			})
-			tk.until("a new Run to answer the message", func() bool {
-				next := tk.latest()
-				if next == run || next == "" {
-					return false
-				}
-				said := tk.said(next)
-				return len(said) > 0 && strings.Contains(said[len(said)-1], text)
-			})
-			tk.pumpFor(time.Second)
+			tk.handedOver(run, "did the build pass?")
 			for _, r := range tk.lux.Runs() {
 				if r.ID == id && r.Resumed != 0 {
 					t.Errorf("lux Run %s resumed %d times, want none (calls %v)", id, r.Resumed, r.Calls)
@@ -285,20 +277,6 @@ func TestALostTalkerWhoseSnapshotIsGoneIsHandedOverWithoutAResume(t *testing.T) 
 			if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.completed'
 				AND payload->>'reason' LIKE '%state could not be recovered%'`, run); n != 1 {
 				t.Errorf("%d run.completed saying its state could not be recovered, want 1:\n%s", n, tk.describeRuns())
-			}
-			next := tk.latest()
-			if n := tk.count(`SELECT count(*) FROM runs n JOIN runs o ON o.id = $1
-				WHERE n.id <> o.id AND n.role = o.role AND n.created_at >= o.created_at
-				  AND (n.task_id = o.task_id OR n.session_id = o.session_id)`, run); n != 1 {
-				t.Errorf("%d successors of the ended Run, want 1:\n%s", n, tk.describeRuns())
-			}
-			if n := tk.count(`SELECT count(*) FROM events c JOIN events n ON n.run_id = $2 AND n.event_type = 'run.created'
-				WHERE c.run_id = $1 AND c.event_type = 'run.completed' AND c.xmin::text = n.xmin::text`, run, next); n != 1 {
-				t.Errorf("the successor %s was not created in the transaction that ended %s", next, run)
-			}
-			if n := tk.count(`SELECT count(*) FROM events WHERE run_id = $1 AND event_type = 'run.directive.failed' AND payload->>'nextRunId' = $2`,
-				run, next); n != 1 {
-				t.Errorf("%d of the ended Run's messages handed to %s, want 1", n, next)
 			}
 		})
 	}
@@ -329,19 +307,15 @@ func TestALostTalkerWhoseSnapshotWasUploadedIsResumed(t *testing.T) {
 	}
 }
 
-// A lost talker whose snapshot lux still has but never uploaded and no
-// host holds (its host copy cleared by a restore on its own host while the
-// upload was pending, then its placement lost without its host's being
-// declared gone: a runner restart, a lease expiry). GET's resume looks like
-// a gone one's, never uploaded and on no host, but lux's blocker is not
-// "no longer available": it is resumed as any lost talker, not handed over.
+// A lost talker whose snapshot was never uploaded and is on no host, but
+// whose upload is still pending (lux's blocker is not "no longer
+// available"), is resumed as any lost talker, not handed over.
 func TestALostTalkerWhoseSnapshotUploadIsPendingIsResumed(t *testing.T) {
 	for _, kind := range []string{"conductor", "brainstorm"} {
 		t.Run(kind, func(t *testing.T) {
 			tk, run := talkers(t)[kind](t)
 			tk.syncer.RetryAhead = time.Hour
-			text := "did the build pass?"
-			tk.messageUnread(run, text)
+			tk.messageUnread(run, "did the build pass?")
 			id := tk.luxRunOf(run)
 			tk.lux.LoseUploadPending(id)
 			lr, err := tk.syncer.Lux.Get(context.Background(), id)
@@ -353,7 +327,7 @@ func TestALostTalkerWhoseSnapshotUploadIsPendingIsResumed(t *testing.T) {
 				t.Fatalf("lux's resume of a Run lost with its upload pending: %+v", lr.Resume)
 			}
 			tk.releaseInput()
-			tk.resumedAnswering(run, text)
+			tk.resumedAnswering(run, "did the build pass?")
 			if n := tk.unparks(run); n != 1 {
 				t.Errorf("%d resumes, want 1", n)
 			}
