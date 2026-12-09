@@ -43,6 +43,10 @@ def test_a_preview_server_sees_the_project_secret_and_a_replaced_value_at_its_ne
     assert added.json()["hint"] == "line" and value not in added.text
 
     first, line = _probe(probes, "first")
+    # The server's process is also told where the preview serves it, before
+    # it writes the secret: once that is written, so is this.
+    url = probes / "url.env"
+    line = f"printenv DUDE_SERVER_URL_WEB > {url}; {line}"
     recipe = {"name": "web", "port": 3000, "command": line, "workdir": "", "env": [{"name": "PORT", "value": "3000"}],
               "autostartInPreviews": True}
     assert client.put(f"/v1/projects/{pid}/servers/web", recipe).status_code == 200
@@ -54,6 +58,7 @@ def test_a_preview_server_sees_the_project_secret_and_a_replaced_value_at_its_ne
     web = asleep["servers"][0]
     lux_fake(env, f"/fake/servers/{web['id']}/request?path=/")
     assert _written(first, "the preview's server") == f"{value}\nexit=0\n"
+    assert url.read_text() == "https://" + lux_get(env, f"/v1/servers/{web['id']}")["hostname"] + "\n"
     lux_run = client.get(f"/v1/tasks/{task['id']}/servers").json()["run"]["luxRunId"]
     secrets = lux_get(env, f"/v1/runs/{lux_run}")["spec"]["secrets"]
     assert {"name": NAME, "as": "env"} in [{k: s[k] for k in ("name", "as") if k in s} for s in secrets], secrets

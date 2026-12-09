@@ -199,7 +199,11 @@ def test_a_recipe_edited_after_a_preview_was_declared_reaches_its_next_wake(clie
     lux_fake(env, f"/fake/servers/{web['id']}/request?path=/")
     wait_until(lambda: client.get(f"/v1/tasks/{task['id']}/servers").json()["run"]["previewStage"] == "ready",
                timeout=60, message="the preview never woke")
-    assert lux_get(env, f"/v1/servers/{web['id']}")["env"] == {"PORT": "3000", "S3_BRIDGE": "versitygw"}
+    woken = lux_get(env, f"/v1/servers/{web['id']}")
+    # Beside the recipe's env, the URL of every server of the preview, at
+    # the hostname lux holds for it: here web alone.
+    assert woken["env"] == {"PORT": "3000", "S3_BRIDGE": "versitygw",
+                            "DUDE_SERVER_URL_WEB": "https://" + woken["hostname"]}, woken
 
 
 def lux_get(env, path: str) -> dict:
