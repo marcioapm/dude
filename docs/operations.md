@@ -468,7 +468,10 @@ included), so a recipe need not hard-code a sibling's URL, which would point
 every branch's preview at one preview. They are set when the preview is
 declared and kept right at each wake, before lux starts the servers: a
 recipe added appears in every server's env, one removed disappears. A
-recipe that sets a `DUDE_SERVER_URL_*` itself keeps its own value. When
+server whose recipe lux would refuse (one saved before dude refused it,
+such as an `LUX_*` env) is not updated, so its own vars can go stale; its
+siblings are still told its URL. A recipe that sets a `DUDE_SERVER_URL_*`
+itself keeps its own value. When
 dude sends lux bare labels (lux resolves the preview domain itself), dude
 does not know the full URLs and sets none. An old-style preview (no
 preview domain) and a task's own Run get none either.

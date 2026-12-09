@@ -98,9 +98,12 @@ func TestAPreviewServerIsCreatedWithTheOverlayOnlyWhenCommentingIsAvailable(t *t
 			}
 			// The creates only: each new server is then PATCHed once with its
 			// siblings' URLs (DUDE_SERVER_URL_*), which names no inject as the
-			// server has the current one already.
+			// server has the current one already: a PATCH naming inject fails.
 			for i := len(calls) - 1; i >= 0; i-- {
 				if !strings.HasPrefix(calls[i], "POST ") {
+					if sent[i] != nil {
+						t.Errorf("%s named inject %q; the declare's PATCH should name none", calls[i], *sent[i])
+					}
 					calls, sent = append(calls[:i:i], calls[i+1:]...), append(sent[:i:i], sent[i+1:]...)
 				}
 			}

@@ -86,6 +86,12 @@ func TestEveryPreviewServerIsToldItsSiblingsURLs(t *testing.T) {
 			t.Errorf("%s's process started with %v; want %v", name, got, want)
 		}
 	}
+	// The declare PATCHed each server once, its env only (the URLs), and
+	// the wake had nothing left to change before starting it.
+	for _, name := range []string{"web", "demo-man"} {
+		id := w.serverID(runID, name)
+		patchedBeforeStart(t, w.tenantCallsOf(id, 0), id, "env")
+	}
 }
 
 // A hostname another preview holds: the server is made at the salted one,
@@ -165,6 +171,37 @@ func TestASiblingAddedOrRemovedReachesTheNextWake(t *testing.T) {
 	w.until("docs started", func() bool { return w.lux.ServerEnv(luxRun, "docs") != nil })
 	if got := serverURLVars(w.lux.ServerEnv(luxRun, "docs")); !maps.Equal(got, want) {
 		t.Errorf("docs's process started with %v; want %v", got, want)
+	}
+}
+
+// A recipe lux would refuse (an LUX_* env saved before the API refused
+// one) whose server is still live is left as it is, but its siblings are
+// still told its URL: one added beside it at the next wake carries it, and
+// the one PATCHed for that keeps it.
+func TestASiblingLuxWouldRefuseIsStillToldToTheOthers(t *testing.T) {
+	w := newWorld(t)
+	w.wakeable()
+	w.luxsWakeTimeout()
+	w.recipe("web", 3000, "npm run dev", "", nil, true)
+	w.recipe("legacy", 4000, "go run .", "legacy", nil, true)
+	_, runID := w.declare()
+	web, legacy := w.serverID(runID, "web"), w.serverID(runID, "legacy")
+	w.carriesURLs(runID, w.luxURLs(runID, "web", "legacy"), "web", "legacy")
+
+	w.editRecipe("legacy", "go run .", `[{"name":"PORT","value":"1"},{"name":"LUX_TOKEN","value":"x"}]`)
+	w.recipe("docs", 5000, "npm run docs", "docs", nil, true)
+	mark := len(w.lux.TenantCalls())
+	w.open(web)
+	want := w.luxURLs(runID, "web", "legacy", "docs")
+	w.carriesURLs(runID, want, "web", "docs")
+	patchedBeforeStart(t, w.tenantCallsOf(web, mark), web, "env")
+	for _, c := range w.tenantCallsOf(legacy, mark) {
+		if strings.HasPrefix(c, "patch ") {
+			t.Errorf("lux saw %q for the recipe it would refuse", c)
+		}
+	}
+	if sv, _ := w.lux.TenantServer(legacy); sv.Env["LUX_TOKEN"] != "" {
+		t.Errorf("legacy in lux took the refused env: %v", sv.Env)
 	}
 }
 
