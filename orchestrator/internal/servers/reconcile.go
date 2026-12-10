@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +29,9 @@ import (
 //     is deleted. With none left the preview ends: there is nothing to open;
 //   - every server's env carries DUDE_SERVER_URL_<NAME> for each server the
 //     preview keeps, itself included (serverURLs, withServerURLs), at the
-//     hostname lux holds. Hostnames are known only once every server
+//     address lux reports: its valid url, else its complete hostname; a
+//     server lux reports only a bare label for is left out (serverAddress).
+//     Addresses are known only once every server
 //     exists, so the PATCHes come after the creates: a server just created
 //     is PATCHed once in the same pass, before any Run starts it.
 //
@@ -402,12 +405,9 @@ func ServerURLVar(name string) string {
 }
 
 // serverURLs are the DUDE_SERVER_URL_* vars of a preview whose servers lux
-// has as list. Lux's URL is preferred when it is a complete public HTTPS URL.
-// Otherwise its Hostname is accepted only when it is a complete DNS hostname
-// (at least one dot); a bare label is a relative preview name that lux expects
-// Dude to resolve under its own domain and is omitted rather than guessed.
+// has as list, one per server whose address lux reports (serverAddress).
 // This applies in both full-domain and PreviewRelative modes: relative naming
-// controls the address sent to Lux, not whether Lux's reported address is used.
+// controls the name sent to lux, not whether lux's reported address is used.
 func (p *Previews) serverURLs(list []lux.TenantServer) map[string]string {
 	out := map[string]string{}
 	for _, sv := range list {
@@ -418,11 +418,18 @@ func (p *Previews) serverURLs(list []lux.TenantServer) map[string]string {
 	return out
 }
 
+// serverAddress is the public address of a server as lux reports it, "" when
+// lux reports none dude can use:
+//
+//   - lux's url, when it is valid: https, a complete hostname
+//     (completeHostname), an optional port (1-65535) and an optional path,
+//     and no userinfo, query or fragment (not even an empty "?" or "#");
+//   - otherwise https://<hostname>, when lux's hostname is complete;
+//   - otherwise "": a bare label is a relative preview name whose suffix lux
+//     owns, and dude never guesses it.
 func serverAddress(sv lux.TenantServer) string {
-	if raw := deref(sv.URL); raw != "" {
-		if parsed, err := url.Parse(raw); err == nil && parsed.IsAbs() && parsed.Scheme == "https" && parsed.Opaque == "" && parsed.Host != "" && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" {
-			return parsed.String()
-		}
+	if raw := deref(sv.URL); validServerURL(raw) {
+		return raw
 	}
 	if h := deref(sv.Hostname); completeHostname(h) {
 		return "https://" + h
@@ -430,10 +437,34 @@ func serverAddress(sv lux.TenantServer) string {
 	return ""
 }
 
-// completeHostname follows Lux's preview contract: a relative preview is one
+// validServerURL: raw is a valid server URL as serverAddress says.
+func validServerURL(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || !completeHostname(parsed.Hostname()) {
+		return false
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+// completeHostname follows lux's preview contract: a relative preview is one
 // DNS label, while a reported full hostname has the preview-domain suffix and
-// therefore at least two valid DNS labels. We intentionally do not append
-// PreviewDomain because Lux owns the suffix and it may not be configured here.
+// therefore at least two valid DNS labels (a-z, A-Z, 0-9 and '-', 1-63, not
+// starting or ending in '-'), 253 characters at most. dude does not append
+// PreviewDomain to a bare label: lux owns the suffix, and it may not be
+// configured here.
 func completeHostname(h string) bool {
 	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
 		return false

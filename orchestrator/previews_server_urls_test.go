@@ -1,12 +1,15 @@
 package orchestrator_test
 
 // Each server of a wakeable preview is told where its siblings (itself
-// included) are served: DUDE_SERVER_URL_<NAME>=https://<hostname lux has>,
-// in its env before its command starts, on declare and on every wake.
+// included) are served: DUDE_SERVER_URL_<NAME>=<address lux reports>, its
+// valid https url, else https://<its complete hostname>, none for a bare
+// label; in its env before its command starts, on declare and on every
+// wake, with full names and with relative labels alike.
 
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,7 +29,8 @@ func serverURLVars(env map[string]string) map[string]string {
 }
 
 // luxURLs are the DUDE_SERVER_URL_* vars the preview's servers should
-// carry, read from the hostnames lux holds for them now.
+// carry, read from the hostnames lux holds for them now (the fake lux's url
+// is https://<hostname>, so this is its url too).
 func (w *world) luxURLs(runID string, names ...string) map[string]string {
 	w.t.Helper()
 	want := map[string]string{}
@@ -207,9 +211,10 @@ func TestASiblingLuxWouldRefuseIsStillToldToTheOthers(t *testing.T) {
 	}
 }
 
-// With PreviewRelative lux returns the complete public address it resolved, so
-// Dude uses it. Dude still omits a server when Lux returns only a bare label;
-// it never guesses Lux's suffix.
+// With PreviewRelative dude sends lux bare labels, and lux answers with the
+// complete addresses it resolved: both servers carry both URLs exactly as
+// lux reports them, PATCHed on declare before either starts, and each
+// process starts with them.
 func TestARelativePreviewUsesLuxServerURLs(t *testing.T) {
 	w := newWorld(t)
 	w.wakeable()
@@ -220,21 +225,89 @@ func TestARelativePreviewUsesLuxServerURLs(t *testing.T) {
 	w.previews.PreviewRelative = true
 	w.recipe("web", 3000, "npm run dev", "", nil, true)
 	w.recipe("api", 4000, "go run .", "api", nil, true)
-	_, runID := w.startPreview()
-	w.untilAsleep(runID)
+	_, runID := w.declare()
+	want := w.luxURLs(runID, "web", "api")
 	for _, name := range []string{"web", "api"} {
 		sv, _ := w.lux.TenantServer(w.serverID(runID, name))
-		if sv.Hostname == nil || *sv.Hostname == "" {
-			t.Fatalf("lux gave %s no hostname", name)
-		}
-		want := map[string]string{servers.ServerURLVar(name): "https://" + *sv.Hostname}
-		if got := serverURLVars(sv.Env); !maps.Equal(got, want) {
-			t.Errorf("%s carries %v; want %v", name, got, want)
+		if sv.URL == nil || *sv.URL != want[servers.ServerURLVar(name)] || !strings.HasSuffix(*sv.Hostname, "."+previewDomain) {
+			t.Fatalf("%s: lux reports url %v, hostname %v; want %v", name, sv.URL, sv.Hostname, want)
 		}
 	}
+	if len(want) != 2 {
+		t.Fatalf("want %v", want)
+	}
+	w.carriesURLs(runID, want, "web", "api")
+	for _, name := range []string{"web", "api"} {
+		id := w.serverID(runID, name)
+		if calls := w.tenantCallsOf(id, 0); !slices.Contains(calls, "patch "+id+" env") {
+			t.Errorf("lux saw %v for %s; want its env PATCHed on declare", calls, name)
+		}
+	}
+
+	w.open(w.serverID(runID, "web"))
+	luxRun := w.luxRuns()[0].ID
+	w.until("api started", func() bool { return w.lux.ServerEnv(luxRun, "api") != nil })
+	w.startedWithURLs(luxRun, want, "web", "api")
+	for _, name := range []string{"web", "api"} {
+		id := w.serverID(runID, name)
+		patchedBeforeStart(t, w.tenantCallsOf(id, 0), id, "env")
+	}
+}
+
+// bareLabelLux reports every server as lux would were it to answer with its
+// relative label only: a bare hostname and no url.
+type bareLabelLux struct{ lux.Client }
+
+func bare(sv lux.TenantServer) lux.TenantServer {
+	if sv.Hostname != nil {
+		label, _, _ := strings.Cut(*sv.Hostname, ".")
+		sv.Hostname = &label
+	}
+	sv.URL = nil
+	return sv
+}
+
+func (c bareLabelLux) CreateServer(ctx context.Context, in lux.CreateServer) (lux.TenantServer, error) {
+	sv, err := c.Client.CreateServer(ctx, in)
+	return bare(sv), err
+}
+
+func (c bareLabelLux) GetServer(ctx context.Context, id string) (lux.TenantServer, error) {
+	sv, err := c.Client.GetServer(ctx, id)
+	return bare(sv), err
+}
+
+func (c bareLabelLux) ListServers(ctx context.Context, hostname string, labels ...string) ([]lux.TenantServer, error) {
+	list, err := c.Client.ListServers(ctx, hostname, labels...)
+	for i := range list {
+		list[i] = bare(list[i])
+	}
+	return list, err
+}
+
+// A relative preview whose lux reports no complete address (a bare label,
+// no url): dude guesses no suffix, so no server carries a URL and none is
+// PATCHed for one.
+func TestARelativePreviewWithBareLabelsSetsNoServerURLs(t *testing.T) {
+	w := newWorld(t)
+	w.wakeable()
+	w.luxsWakeTimeout()
+	enabled := true
+	w.lux.Previews = &enabled
+	w.previews.PreviewDomain = ""
+	w.previews.PreviewRelative = true
+	w.previews.Lux = bareLabelLux{w.previews.Lux}
+	w.recipe("web", 3000, "npm run dev", "", nil, true)
+	w.recipe("api", 4000, "go run .", "api", nil, true)
+	_, runID := w.declare()
+	w.carriesURLs(runID, map[string]string{}, "web", "api")
 	for _, c := range w.lux.TenantCalls() {
 		if strings.HasPrefix(c, "patch ") {
-			t.Errorf("lux saw %q; relative complete addresses should be patched", c)
+			t.Errorf("lux saw %q; nothing should be patched", c)
 		}
 	}
+	w.open(w.serverID(runID, "web"))
+	luxRun := w.luxRuns()[0].ID
+	w.until("api started", func() bool { return w.lux.ServerEnv(luxRun, "api") != nil })
+	w.startedWithURLs(luxRun, map[string]string{}, "web", "api")
 }

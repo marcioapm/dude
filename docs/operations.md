@@ -459,23 +459,28 @@ reaches the next preview.
 preview gets one env var per server the preview starts, itself included:
 
 ```
-DUDE_SERVER_URL_<NAME>=https://<that server's hostname>     DUDE_SERVER_URL_DEMO_MAN=https://demo-man-jerv-2-jervasion.preview-absmartly.dev
+DUDE_SERVER_URL_<NAME>=<that server's address, as lux reports it>     DUDE_SERVER_URL_DEMO_MAN=https://demo-man-jerv-2-jervasion.preview-absmartly.dev
 ```
 
-`<NAME>` is the recipe's name upper-cased, `-` as `_`. The hostname is the
-one lux holds for that server (a hashed or `hostname_taken`-salted one
+`<NAME>` is the recipe's name upper-cased, `-` as `_`. The address is the
+one lux reports for that server (a hashed or `hostname_taken`-salted one
 included), so a recipe need not hard-code a sibling's URL, which would point
-every branch's preview at one preview. They are set when the preview is
+every branch's preview at one preview. It is lux's `url` when that is valid:
+`https`, a complete hostname (two or more DNS labels of letters, digits and `-`,
+none starting or ending in `-`, 253 characters at most), an optional port
+and an optional path, and no userinfo, query or fragment (not even an empty
+`?` or `#`). Otherwise it is `https://<hostname>` when lux's `hostname` is
+complete. A server lux reports only a bare label for (no complete address)
+gets no URL, and its siblings are not told one: dude never guesses lux's
+domain. This holds whether dude sends lux full names or bare labels (lux
+resolving the preview domain itself). They are set when the preview is
 declared and kept right at each wake, before lux starts the servers: a
 recipe added appears in every server's env, one removed disappears. A
 server whose recipe lux would refuse (one saved before dude refused it,
 such as an `LUX_*` env) is not updated, so its own vars can go stale; its
 siblings are still told its URL. A recipe that sets a `DUDE_SERVER_URL_*`
-itself keeps its own value. When dude sends lux bare labels (lux resolves the
-preview domain itself), dude uses the complete `url` Lux reports when
-available, or its complete `hostname`. If Lux returns only the bare label,
-dude sets no URL for that server rather than guessing the suffix. An old-style
-preview (no preview domain) and a task's own Run get none either.
+itself keeps its own value. An old-style preview (no preview domain) and a
+task's own Run get none.
 
 Every orchestrator follows the feed; each event is applied once, keyed in
 the database, and a wake is acted on by one orchestrator. The feed's
