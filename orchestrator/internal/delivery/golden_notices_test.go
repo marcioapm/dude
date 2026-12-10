@@ -91,6 +91,7 @@ func TestGoldenWakeLines(t *testing.T) {
 		{"steer-failed", steerFailedLine("dir_1", "fix", "run_fix", "the Run\nended "+strings.Repeat("y", 130))},
 		{"pr-merged", closeOutLine("api", 12, forge.StateMerged)},
 		{"pr-closed", closeOutLine("api", 12, forge.StateClosed)},
+		{"pr-feedback-unheard", prFeedbackUnheardLine("api", 12, []forge.ActionableFeedback{{Source: "review"}, {Source: "review"}, {Source: "bot"}})},
 		{"published", publishedLine("pub_1", []string{"api@1111111", "web@2222222"}, 40, 3, nil)},
 		{"published-in-part", publishedLine("pub_1", []string{"api@1111111"}, 40, 3, []string{"web: the branch moved"})},
 		{"publish-refused", publishRefusedLine("pub_2", "the checkout\nis behind "+strings.Repeat("z", 230))},

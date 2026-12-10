@@ -213,6 +213,10 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 	// before whose body differs from the last one recorded.
 	var fresh, edited, rewritten []forge.Feedback
 	var workflowRunID, workflowStep, escalationReason string
+	// Who decides that delivery, and whether it is running or waiting:
+	// a delivery not running acts on no signal (PRFeedbackUnheardTx).
+	var decider, voice string
+	var live bool
 	var recorded []string // the events this sync appended: what changed
 	// dude's own review threads, with the finding each is for: on a
 	// review-only task, a reply in one of them is addressed to dude as a
@@ -517,8 +521,7 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		// closed and reopened (Backlog again) keeps its old delivery
 		// completed on awaitPullRequest, and nothing about its pull request
 		// may start a conductor or move its branch then.
-		var decider, voice string
-		err = tx.QueryRow(ctx, `SELECT w.id, w.step,
+		err = tx.QueryRow(ctx, `SELECT w.id, w.step, w.status IN ('running', 'waiting'),
 			COALESCE(w.state->>'decider', ''), COALESCE(w.state->>'voice', ''),
 			COALESCE(CASE WHEN w.state->'escalation'->'decided' IS NULL
 				THEN w.state->'escalation'->>'reason' END, '') FROM workflow_runs w
@@ -530,7 +533,7 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 			  AND (w.status IN ('running', 'waiting') OR t.status::text <> ALL($3::text[]))
 			  AND COALESCE(w.state->>'branch', p.head_branch) = p.head_branch
 			LIMIT 1`, pr.TaskID, pr.ID, delivery.NotStartedOrEnded(), delivery.WorkflowType).
-			Scan(&workflowRunID, &workflowStep, &decider, &voice, &escalationReason)
+			Scan(&workflowRunID, &workflowStep, &live, &decider, &voice, &escalationReason)
 		if db.IsNotFound(err) {
 			return nil
 		}
@@ -583,7 +586,21 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		signal = &forge.Signal{Kind: "ci_stuck"}
 	}
 	if signal != nil && workflowRunID != "" {
-		if err := s.signal(ctx, org, pr, status, signal, permitted, recorded, stuckFor, pendingSince, workflowRunID); err != nil {
+		key := signalKey(pr, status, signal, permitted, recorded, stuckFor, pendingSince)
+		// Actionable feedback on a delivery not running: kept in its inbox
+		// below, but no step will take it into a fix. Its conductor is told
+		// instead, gated as a close-out is (a conductor, not a quiet one),
+		// once per signal key. A person's Stop holds it until the pick-up,
+		// as it holds every reason (WakeConductorTx).
+		if signal.Kind == "actionable" && !live && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
+			if err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
+				_, err := delivery.PRFeedbackUnheardTx(ctx, tx, org, pr.TaskID, key, pr.RepoName, pr.Number, signal.Feedback)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		if err := s.signal(ctx, org, signal, key, workflowRunID); err != nil {
 			return err
 		}
 	}
@@ -719,10 +736,24 @@ func ownVerdicts(ctx context.Context, gh *forge.GitHub, fs []forge.Feedback) (ma
 	return out, nil
 }
 
-// signal tells the workflow what a sync found. One signal per distinct
-// change, however many deliveries report it.
-func (s *Syncer) signal(ctx context.Context, org string, pr tracked, status forge.Status, signal *forge.Signal,
-	permitted []forge.Feedback, recorded []string, stuckFor int, pendingSince *time.Time, workflowRunID string) error {
+// signal tells the workflow what a sync found, under its key (signalKey):
+// one signal per distinct change, however many deliveries report it.
+func (s *Syncer) signal(ctx context.Context, org string, signal *forge.Signal, key, workflowRunID string) error {
+	if signal.Kind == "terminal" {
+		// A step held by reviewer questions waits on this one, not on
+		// pr.feedback, whose other kinds it must leave to awaitPullRequest.
+		// Keys are unique per workflow across names: its own.
+		if err := s.Signal(ctx, org, workflowRunID, delivery.SignalPullRequestEnded, signal, "ended:"+key); err != nil {
+			return err
+		}
+	}
+	return s.Signal(ctx, org, workflowRunID, delivery.SignalPRFeedback, signal, key)
+}
+
+// signalKey is what makes two syncs' signals the same change, and fills in
+// the signal's pull request.
+func signalKey(pr tracked, status forge.Status, signal *forge.Signal, permitted []forge.Feedback, recorded []string,
+	stuckFor int, pendingSince *time.Time) string {
 	signal.Repo, signal.Number, signal.Head = pr.RepoName, pr.Number, status.HeadSHA
 	for i := range signal.Feedback {
 		signal.Feedback[i].Repo = pr.RepoName
@@ -762,15 +793,7 @@ func (s *Syncer) signal(ctx context.Context, org string, pr tracked, status forg
 	if signal.Kind == "ci_stuck" {
 		key += fmt.Sprintf(":stuck:%d:%d", pendingSince.Unix(), stuckFor)
 	}
-	if signal.Kind == "terminal" {
-		// A step held by reviewer questions waits on this one, not on
-		// pr.feedback, whose other kinds it must leave to awaitPullRequest.
-		// Keys are unique per workflow across names: its own.
-		if err := s.Signal(ctx, org, workflowRunID, delivery.SignalPullRequestEnded, signal, "ended:"+key); err != nil {
-			return err
-		}
-	}
-	return s.Signal(ctx, org, workflowRunID, delivery.SignalPRFeedback, signal, key)
+	return key
 }
 
 // pushedByDude says whether one of the task's Runs pushed a commit: lux

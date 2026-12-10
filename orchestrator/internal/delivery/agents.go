@@ -95,6 +95,7 @@ var (
 	escalationAnsweredTmpl     = mustTemplate("wakes/escalation-answered")
 	escalationOnBannerTmpl     = mustTemplate("wakes/escalation-on-banner")
 	prEndedTmpl                = mustTemplate("wakes/pr-ended")
+	prFeedbackUnheardTmpl      = mustTemplate("wakes/pr-feedback-unheard")
 	publishedTmpl              = mustTemplate("wakes/published")
 	publishRefusedTmpl         = mustTemplate("wakes/publish-refused")
 	publishStalledTmpl         = mustTemplate("wakes/publish-stalled")

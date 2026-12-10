@@ -2,6 +2,8 @@ package delivery
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -126,3 +128,35 @@ func CloseOutTx(ctx context.Context, tx pgx.Tx, org, taskID, repo string, number
 	_, err := RecordWakeTx(ctx, tx, org, taskID, kind, fmt.Sprintf("%s:%s:%d", kind, repo, number), line)
 	return err
 }
+
+// prFeedbackUnheardLine tells the conductor repo#number has actionable
+// feedback (counted by kind, as a decision's pr-feedback fact counts it)
+// that no step of the delivery will act on: it is not running.
+func prFeedbackUnheardLine(repo string, number int, feedback []forge.ActionableFeedback) string {
+	return render(prFeedbackUnheardTmpl, struct {
+		Repo   string
+		Number int
+		Line   string
+	}{repo, number, feedbackLine(feedback)})
+}
+
+// PRFeedbackUnheardTx records the reason to wake a conducted task's
+// conductor for actionable feedback on one of its pull requests that its
+// delivery, not running (dead-lettered, or completed while the task is
+// still in review), cannot act on: the signal is kept on the delivery all
+// the same, and nothing else would tell anyone. key is the feedback's
+// signal key (prs.signalKey): one reason per (task, key), however many
+// syncs or webhook deliveries see it. The caller decides that a
+// conductor, not a quiet one, decides the delivery, as for CloseOutTx; a
+// person's Stop holds it until the pick-up, as every reason is held
+// (WakeConductorTx).
+func PRFeedbackUnheardTx(ctx context.Context, tx pgx.Tx, org, taskID, key, repo string, number int, feedback []forge.ActionableFeedback) (bool, error) {
+	sum := sha256.Sum256([]byte(key))
+	return RecordWakeTx(ctx, tx, org, taskID, "decision", PRFeedbackUnheardKeyPrefix+hex.EncodeToString(sum[:16]),
+		prFeedbackUnheardLine(repo, number, feedback))
+}
+
+// PRFeedbackUnheardKeyPrefix starts the key of PRFeedbackUnheardTx's
+// reasons: the rest is a digest of the signal key, of fixed length, as the
+// key is in a unique index.
+const PRFeedbackUnheardKeyPrefix = "pr_feedback_unheard:"

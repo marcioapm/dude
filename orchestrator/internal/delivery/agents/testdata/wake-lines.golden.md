@@ -132,6 +132,10 @@ Pull request api#12 was merged. Close out: say so in Chat if it helps the people
 
 Pull request api#12 was closed without merging. Close out: say so in Chat if it helps the people on the task. Start nothing.
 
+## pr-feedback-unheard
+
+Pull request api#12 has new feedback while the task's delivery is not running: 3 actionable items (1 bot, 2 review): read them with pull_requests. dude starts no fixer for it: tell the people on the task in Chat, and act on it with your tools where you can.
+
 ## published
 
 Your publish pub_1 is on the task branch: api@1111111 web@2222222, 40 lines in 3 files. Run a review before the pull request.
