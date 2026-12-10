@@ -105,9 +105,10 @@ func (d *Delivery) Live() bool { return d.Status == "running" || d.Status == "wa
 
 // Ended says the task was merged or closed (or stopped): its conductor
 // reads and answers, and starts nothing.
-func Ended(taskStatus string) bool {
-	return taskStatus == "done" || taskStatus == "aborted" || taskStatus == "failed"
-}
+func Ended(taskStatus string) bool { return slices.Contains(endedStatuses, taskStatus) }
+
+// endedStatuses are the task statuses Ended says are an end.
+var endedStatuses = []string{"done", "aborted", "failed"}
 
 // parked loads the task's delivery and refuses unless the caller is the
 // task's live conductor, its conductor takes the delivery's decisions,

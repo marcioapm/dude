@@ -1,0 +1,1 @@
+Pull request {{.Repo}}#{{.Number}} has new feedback while the task's delivery is not running: {{.Line}} dude starts no fixer for it: tell the people on the task in Chat, and act on it with your tools where you can.
