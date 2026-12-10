@@ -276,9 +276,9 @@ func TestAChangeRequestOnAQuietDeadDeliveryIsNotUnheard(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	w.quietly(task)
-	w.until("the quiet delivery in review", func() bool {
-		return w.taskStatus(task) == "review" && w.voice(task) == delivery.VoiceQuiet
-	})
+	if d, v := w.decider(task), w.voice(task); d != delivery.DeciderConductor || v != delivery.VoiceQuiet {
+		t.Fatalf("the delivery in review is decided by %s, %q, want a quiet conductor", d, v)
+	}
 	wf := w.deliveryOf(task)
 	w.deadLetter(wf)
 
