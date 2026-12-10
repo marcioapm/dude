@@ -275,7 +275,7 @@ func TestAChangeRequestOnADeadDeliveryWakesItsConductorOnce(t *testing.T) {
 func TestAChangeRequestOnAQuietDeadDeliveryIsNotUnheard(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
-	w.deliverByAPI(task)
+	w.quietly(task)
 	w.until("the quiet delivery in review", func() bool {
 		return w.taskStatus(task) == "review" && w.voice(task) == delivery.VoiceQuiet
 	})
