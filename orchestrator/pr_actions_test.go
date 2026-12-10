@@ -161,6 +161,63 @@ func TestActionableReviewSurvivesAStaleDeliveryAndWakesAfterRecovery(t *testing.
 	}
 }
 
+// deliveryOf is the task's newest delivery's id.
+func (w *world) deliveryOf(task string) string {
+	w.t.Helper()
+	return w.str(`SELECT id FROM workflow_runs WHERE task_id = $1 AND workflow_type = $2
+		ORDER BY created_at DESC, id DESC LIMIT 1`, task, delivery.WorkflowType)
+}
+
+// A task closed with its pull request left open, then reopened, is in the
+// Backlog again: its old delivery is completed on awaitPullRequest, and
+// nothing its pull request does may reach it. Falling behind moves no
+// branch, and the merge starts no conductor and signals nothing (F1).
+func TestAReopenedTasksOpenPullRequestWakesNothing(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	ana := w.ownedBy(task, "Ana")
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		t.Fatalf("take-over: %d", status)
+	}
+	wf := w.deliveryOf(task)
+	if status, body := w.callAs(ana, "/internal/tasks/"+task+"/close", map[string]any{"resolution": "wont_do"}); status != 200 {
+		t.Fatalf("close: %d %v", status, body)
+	}
+	if status, body := w.callAs(ana, "/internal/tasks/"+task+"/reopen", map[string]any{}); status != 200 {
+		t.Fatalf("reopen: %d %v", status, body)
+	}
+	if s := w.taskStatus(task); !delivery.NotStarted(s) {
+		t.Fatalf("the reopened task is %s, want one not started", s)
+	}
+	if step := w.str(`SELECT step || ' ' || status::text FROM workflow_runs WHERE id = $1`, wf); step != "awaitPullRequest completed" {
+		t.Fatalf("the closed delivery is at %q, want awaitPullRequest completed", step)
+	}
+	signals := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf)
+	wakes := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`, task)
+
+	w.gh.AdvanceBase("main", "Someone else's work")
+	w.syncs(3)
+	if n := w.updateCalls(); n != 0 {
+		t.Errorf("GitHub was asked %d times to update a Backlog task's branch", n)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.action'
+		AND payload->>'action' = 'update-branch'`, task); n != 0 {
+		t.Errorf("%d update-branch actions recorded on a Backlog task", n)
+	}
+
+	w.gh.Merge(1)
+	w.syncs(3)
+	if state, _, _, _ := w.storedPR(task); state != "merged" {
+		t.Fatalf("the pull request is recorded %s, want merged", state)
+	}
+	if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`, task); n != wakes {
+		t.Errorf("%d conductor wakes recorded on a Backlog task, want none", n-wakes)
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf); n != signals {
+		t.Errorf("%d signals on the closed delivery, want none", n-signals)
+	}
+}
+
 // Each action the conductor takes on GitHub is in dude's record of the
 // pull request when the call returns: no webhook, no reconciler pass after it.
 // The read back records a person's comment once and signals it once,

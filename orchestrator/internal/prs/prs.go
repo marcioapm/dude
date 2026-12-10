@@ -510,22 +510,27 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		// The delivery the pull request is from: a task started over has a
 		// delivery per attempt, each on its own branch, and an earlier
 		// attempt's pull request must not wake the next one. Keep the signal
-		// on the matching delivery even when it is temporarily not listening:
-		// workflow_signals is the durable inbox, and recovery can make this
-		// delivery live again. A missing live listener must not turn an
-		// actionable observation into a lost wake.
+		// on the matching delivery even when it is not listening (a
+		// dead-lettered or completed row): workflow_signals is the durable
+		// inbox, and the conductor is woken for actionable feedback below.
+		// Only while the task is started and not ended, though: a task
+		// closed and reopened (Backlog again) keeps its old delivery
+		// completed on awaitPullRequest, and nothing about its pull request
+		// may start a conductor or move its branch then.
 		var decider, voice string
-		err = tx.QueryRow(ctx, `SELECT w.id, w.step, COALESCE(w.state->>'decider', ''), COALESCE(w.state->>'voice', ''),
+		err = tx.QueryRow(ctx, `SELECT w.id, w.step,
+			COALESCE(w.state->>'decider', ''), COALESCE(w.state->>'voice', ''),
 			COALESCE(CASE WHEN w.state->'escalation'->'decided' IS NULL
 				THEN w.state->'escalation'->>'reason' END, '') FROM workflow_runs w
 			JOIN pull_requests p ON p.id = $2
 			JOIN tasks t ON t.id = w.task_id
 			WHERE w.id = (SELECT latest.id FROM workflow_runs latest
-				WHERE latest.task_id = $1 AND latest.workflow_type = 'task.delivery'
+				WHERE latest.task_id = $1 AND latest.workflow_type = $4
 				ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
-			  AND (w.status IN ('running', 'waiting') OR t.status NOT IN ('done', 'aborted', 'failed'))
+			  AND (w.status IN ('running', 'waiting') OR t.status::text <> ALL($3::text[]))
 			  AND COALESCE(w.state->>'branch', p.head_branch) = p.head_branch
-			LIMIT 1`, pr.TaskID, pr.ID).Scan(&workflowRunID, &workflowStep, &decider, &voice, &escalationReason)
+			LIMIT 1`, pr.TaskID, pr.ID, delivery.NotStartedOrEnded(), delivery.WorkflowType).
+			Scan(&workflowRunID, &workflowStep, &decider, &voice, &escalationReason)
 		if db.IsNotFound(err) {
 			return nil
 		}

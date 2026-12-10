@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,6 +51,14 @@ var notStartedSet = func() map[string]bool {
 
 // NotStarted says a task status is from before any start.
 func NotStarted(status string) bool { return notStartedSet[status] }
+
+// NotStartedOrEnded is every task status a delivery has not started under
+// yet (NotStarted) or has ended with (Ended): the complement is a task
+// started and not ended (running, awaiting_input, review, ready_to_merge).
+// For SQL: t.status::text <> ALL($n).
+func NotStartedOrEnded() []string {
+	return append(slices.Clone(notStartedStatuses), endedStatuses...)
+}
 
 // releaseDependantsTx runs as a task moves to done (RecordStatusTx). With a
 // merged pull request, each not-started task it blocked that has nothing
