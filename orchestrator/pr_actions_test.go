@@ -270,8 +270,30 @@ func TestAChangeRequestOnADeadDeliveryWakesItsConductorOnce(t *testing.T) {
 	}
 }
 
-// On a dead conducted delivery, what is not a change request wakes
-// nobody: an approval, a courtesy comment, a bot's comment, and a comment
+// A conducted delivery that is live hears a change request itself (its
+// decision at pull request feedback): no reason for a delivery not
+// running is recorded beside it.
+func TestAChangeRequestOnALiveConductedDeliveryIsNotUnheard(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		t.Fatalf("take-over: %d", status)
+	}
+	wf := w.deliveryOf(task)
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.until("the delivery took the signal", func() bool {
+		w.sync()
+		return w.actionableSignals(wf) == 1 && w.count(`SELECT count(*) FROM workflow_signals
+			WHERE workflow_run_id = $1 AND name = $2 AND consumed_at IS NULL`, wf, delivery.SignalPRFeedback) == 0
+	})
+	w.syncs(2)
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d reasons for unheard feedback on a live delivery, want none", n)
+	}
+}
+
+// On what is not a change request on a dead conducted delivery, nobody is
+// woken: an approval, a courtesy comment, a bot's comment, and a comment
 // by someone who may only read.
 func TestWhatIsNotAChangeRequestOnADeadDeliveryWakesNobody(t *testing.T) {
 	w := conducting(t)
