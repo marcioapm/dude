@@ -393,18 +393,19 @@ func TestLuxsServerIsPassedOnAsLuxSentIt(t *testing.T) {
 }
 
 // DUDE_SERVER_URL_<NAME> is named from the recipe name upper-cased, '-' as
-// '_'; its value is the hostname lux holds, https. A recipe's own value of
-// one wins; none is set under PreviewRelative.
+// '_'; its value is Lux's complete HTTPS address. A recipe's own value wins;
+// relative previews omit Lux's bare labels rather than guessing a domain.
 func TestServerURLVars(t *testing.T) {
 	if got := ServerURLVar("demo-man-2"); got != "DUDE_SERVER_URL_DEMO_MAN_2" {
 		t.Errorf("ServerURLVar = %q", got)
 	}
 	host := func(s string) *string { return &s }
-	list := []lux.TenantServer{{Name: "web", Hostname: host("web-x-1.p.test")}, {Name: "demo-man", Hostname: host("demo-man-x-1-5c8b381a.p.test")},
-		{Name: "bare"}}
+	address := func(s string) *string { return &s }
+	list := []lux.TenantServer{{Name: "web", Hostname: host("web-x-1.p.test")}, {Name: "demo-man", URL: address("https://demo-man-x-1-5c8b381a.p.test/path")},
+		{Name: "bare", Hostname: host("bare")}, {Name: "invalid", URL: address("http://invalid.p.test")}}
 	p := &Previews{Service: &Service{PreviewDomain: "p.test"}}
 	urls := p.serverURLs(list)
-	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web-x-1.p.test", "DUDE_SERVER_URL_DEMO_MAN": "https://demo-man-x-1-5c8b381a.p.test"}
+	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web-x-1.p.test", "DUDE_SERVER_URL_DEMO_MAN": "https://demo-man-x-1-5c8b381a.p.test/path"}
 	if !reflect.DeepEqual(urls, want) {
 		t.Errorf("serverURLs = %v", urls)
 	}
@@ -413,7 +414,7 @@ func TestServerURLVars(t *testing.T) {
 		t.Errorf("withServerURLs = %v", env)
 	}
 	p.PreviewRelative = true
-	if got := p.serverURLs(list); got != nil {
+	if got := p.serverURLs(list); !reflect.DeepEqual(got, want) {
 		t.Errorf("relative: %v", got)
 	}
 	if got := withServerURLs(nil, nil); got != nil {

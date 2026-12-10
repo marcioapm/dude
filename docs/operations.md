@@ -471,10 +471,11 @@ recipe added appears in every server's env, one removed disappears. A
 server whose recipe lux would refuse (one saved before dude refused it,
 such as an `LUX_*` env) is not updated, so its own vars can go stale; its
 siblings are still told its URL. A recipe that sets a `DUDE_SERVER_URL_*`
-itself keeps its own value. When
-dude sends lux bare labels (lux resolves the preview domain itself), dude
-does not know the full URLs and sets none. An old-style preview (no
-preview domain) and a task's own Run get none either.
+itself keeps its own value. When dude sends lux bare labels (lux resolves the
+preview domain itself), dude uses the complete `url` Lux reports when
+available, or its complete `hostname`. If Lux returns only the bare label,
+dude sets no URL for that server rather than guessing the suffix. An old-style
+preview (no preview domain) and a task's own Run get none either.
 
 Every orchestrator follows the feed; each event is applied once, keyed in
 the database, and a wake is acted on by one orchestrator. The feed's

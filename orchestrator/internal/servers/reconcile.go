@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -401,25 +402,54 @@ func ServerURLVar(name string) string {
 }
 
 // serverURLs are the DUDE_SERVER_URL_* vars of a preview whose servers lux
-// has as list: one per server, at the hostname lux holds for it (a salted
-// hostname_taken retry included, never one recomputed here), https as the
-// overlay's origin (commenting.go). A server lux gives no hostname is left
-// out.
-//
-// With PreviewRelative dude sends lux a bare label and lux resolves the
-// domain: dude does not know the full URL as its own configuration, so it
-// tells servers none rather than guess.
+// has as list. Lux's URL is preferred when it is a complete public HTTPS URL.
+// Otherwise its Hostname is accepted only when it is a complete DNS hostname
+// (at least one dot); a bare label is a relative preview name that lux expects
+// Dude to resolve under its own domain and is omitted rather than guessed.
+// This applies in both full-domain and PreviewRelative modes: relative naming
+// controls the address sent to Lux, not whether Lux's reported address is used.
 func (p *Previews) serverURLs(list []lux.TenantServer) map[string]string {
-	if p.PreviewRelative {
-		return nil
-	}
 	out := map[string]string{}
 	for _, sv := range list {
-		if h := deref(sv.Hostname); h != "" {
-			out[ServerURLVar(sv.Name)] = "https://" + h
+		if address := serverAddress(sv); address != "" {
+			out[ServerURLVar(sv.Name)] = address
 		}
 	}
 	return out
+}
+
+func serverAddress(sv lux.TenantServer) string {
+	if raw := deref(sv.URL); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil && parsed.IsAbs() && parsed.Scheme == "https" && parsed.Opaque == "" && parsed.Host != "" && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" {
+			return parsed.String()
+		}
+	}
+	if h := deref(sv.Hostname); completeHostname(h) {
+		return "https://" + h
+	}
+	return ""
+}
+
+// completeHostname follows Lux's preview contract: a relative preview is one
+// DNS label, while a reported full hostname has the preview-domain suffix and
+// therefore at least two valid DNS labels. We intentionally do not append
+// PreviewDomain because Lux owns the suffix and it may not be configured here.
+func completeHostname(h string) bool {
+	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // withServerURLs is a recipe's env with the preview's server URLs added; a

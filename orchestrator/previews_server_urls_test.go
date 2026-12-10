@@ -207,9 +207,10 @@ func TestASiblingLuxWouldRefuseIsStillToldToTheOthers(t *testing.T) {
 	}
 }
 
-// With PreviewRelative dude sends lux a bare label and does not know the
-// domain: it tells servers no URL rather than guess one.
-func TestARelativePreviewSetsNoServerURLs(t *testing.T) {
+// With PreviewRelative lux returns the complete public address it resolved, so
+// Dude uses it. Dude still omits a server when Lux returns only a bare label;
+// it never guesses Lux's suffix.
+func TestARelativePreviewUsesLuxServerURLs(t *testing.T) {
 	w := newWorld(t)
 	w.wakeable()
 	w.luxsWakeTimeout()
@@ -226,13 +227,14 @@ func TestARelativePreviewSetsNoServerURLs(t *testing.T) {
 		if sv.Hostname == nil || *sv.Hostname == "" {
 			t.Fatalf("lux gave %s no hostname", name)
 		}
-		if got := serverURLVars(sv.Env); len(got) != 0 {
-			t.Errorf("%s carries %v; want none", name, got)
+		want := map[string]string{servers.ServerURLVar(name): "https://" + *sv.Hostname}
+		if got := serverURLVars(sv.Env); !maps.Equal(got, want) {
+			t.Errorf("%s carries %v; want %v", name, got, want)
 		}
 	}
 	for _, c := range w.lux.TenantCalls() {
 		if strings.HasPrefix(c, "patch ") {
-			t.Errorf("lux saw %q; nothing should be patched", c)
+			t.Errorf("lux saw %q; relative complete addresses should be patched", c)
 		}
 	}
 }
