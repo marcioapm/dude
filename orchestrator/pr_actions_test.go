@@ -103,8 +103,66 @@ func (w *world) storedPR(task string) (state, checks string, unresolved int, req
 	return state, checks, unresolved, forge.Requested(reviews)
 }
 
-// Each action the conductor takes on GitHub is in dude's record of the pull
-// request when the call returns: no webhook, no reconciler pass after it.
+// An actionable review remains in the durable workflow inbox when the delivery
+// has gone stale. Recovery makes the old delivery listen again; the original
+// signal key then starts exactly one fixer, while non-actionable feedback does
+// not add a wake.
+func TestActionableReviewSurvivesAStaleDeliveryAndWakesAfterRecovery(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	beforeFixes := w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task)
+	var wf string
+	if err := w.owner.QueryRow(context.Background(), `SELECT id FROM workflow_runs WHERE task_id = $1`, task).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'completed', awaiting_signals = '[]'::jsonb WHERE id = $1`, wf)
+
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.sync()
+	feedback := w.str(`SELECT payload->>'feedbackId' FROM events WHERE task_id = $1
+		AND event_type = 'pull_request.commented' ORDER BY cursor DESC LIMIT 1`, task)
+	if feedback == "" {
+		t.Fatal("actionable review was not recorded")
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1
+		AND name = $2 AND payload->>'kind' = 'actionable'`, wf, delivery.SignalPRFeedback); n != 1 {
+		t.Fatalf("%d actionable feedback signals, want one durable signal", n)
+	}
+	if n := w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task); n != beforeFixes {
+		t.Fatalf("%d fix Runs before recovery, want %d", n, beforeFixes)
+	}
+
+	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'waiting', awaiting_signals = '["pr.feedback"]'::jsonb WHERE id = $1`, wf)
+	w.until("the recovered fixer", func() bool {
+		w.pump()
+		return w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task) == beforeFixes+1
+	})
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1
+		AND name = $2 AND consumed_at IS NULL`, wf, delivery.SignalPRFeedback); n != 0 {
+		t.Fatalf("%d actionable signals remain after recovery, want consumed once", n)
+	}
+
+	w.syncRounds(3)
+	w.gh.Review(1, "jerv", "APPROVED")
+	w.gh.Comment(1, "jerv", "LGTM, thanks!")
+	w.gh.Comment(1, "review-bot[bot]", "Please fix this")
+	w.gh.Set(func(s *fakegithub.Server) { s.Permissions["outsider"] = "read" })
+	w.gh.Comment(1, "outsider", "Please fix this")
+	w.syncRounds(3)
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1
+		AND name = $2 AND payload->>'kind' = 'actionable'`, wf, delivery.SignalPRFeedback); n != 1 {
+		t.Fatalf("%d actionable signals after duplicate/non-actionable feedback, want one", n)
+	}
+	if n := w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task); n != beforeFixes+1 {
+		t.Fatalf("%d fix Runs after duplicate reconciliation, want %d", n, beforeFixes+1)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type IN ('pull_request.reviewed', 'pull_request.commented')`, task); n < 4 {
+		t.Fatalf("%d feedback events recorded, want review/comment observations retained", n)
+	}
+}
+
+// Each action the conductor takes on GitHub is in dude's record of the
+// pull request when the call returns: no webhook, no reconciler pass after it.
 // The read back records a person's comment once and signals it once,
 // however often the pull request is read again.
 func TestAConductorsActionIsInThePullRequestRecordWithoutAWebhook(t *testing.T) {
