@@ -270,9 +270,31 @@ func TestAChangeRequestOnADeadDeliveryWakesItsConductorOnce(t *testing.T) {
 	}
 }
 
+// A quiet conductor does not receive an unheard-feedback wake: quiet is the
+// Deliver policy's decision mode, even when its delivery is not running.
+func TestAChangeRequestOnAQuietDeadDeliveryIsNotUnheard(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	w.deliverByAPI(task)
+	w.until("the quiet delivery in review", func() bool {
+		return w.taskStatus(task) == "review" && w.voice(task) == delivery.VoiceQuiet
+	})
+	wf := w.deliveryOf(task)
+	w.deadLetter(wf)
+
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.syncs(3)
+	if n := w.actionableSignals(wf); n != 1 {
+		t.Errorf("%d actionable signals on the quiet dead delivery, want 1", n)
+	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d reasons to wake a quiet conductor, want none", n)
+	}
+}
+
 // A conducted delivery that is live hears a change request itself (its
-// decision at pull request feedback): no reason for a delivery not
-// running is recorded beside it.
+// decision at pull request feedback): no reason for a delivery not running is
+// recorded beside it.
 func TestAChangeRequestOnALiveConductedDeliveryIsNotUnheard(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
