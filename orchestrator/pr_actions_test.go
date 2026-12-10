@@ -103,19 +103,22 @@ func (w *world) storedPR(task string) (state, checks string, unresolved int, req
 	return state, checks, unresolved, forge.Requested(reviews)
 }
 
-// An actionable review remains in the durable workflow inbox when the delivery
-// has gone stale. Recovery makes the old delivery listen again; the original
-// signal key then starts exactly one fixer, while non-actionable feedback does
-// not add a wake.
+// An actionable review remains in the durable workflow inbox when the
+// delivery is dead-lettered, as the runtime leaves one whose step failed
+// past its attempts. An operator's manual revival makes the old delivery
+// listen again (no product path revives it: this is hand-written SQL); the
+// original signal key then starts exactly one fixer, while non-actionable
+// feedback does not add a wake. Under Deliver's policy no conductor is
+// told (PRFeedbackUnheardTx is the conductor's).
 func TestActionableReviewSurvivesAStaleDeliveryAndWakesAfterRecovery(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	beforeFixes := w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task)
-	var wf string
-	if err := w.owner.QueryRow(context.Background(), `SELECT id FROM workflow_runs WHERE task_id = $1`, task).Scan(&wf); err != nil {
-		t.Fatal(err)
+	wf := w.deliveryOf(task)
+	if d := w.decider(task); d == delivery.DeciderConductor {
+		t.Fatalf("decided by %s, want Deliver's policy", d)
 	}
-	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'completed', awaiting_signals = '[]'::jsonb WHERE id = $1`, wf)
+	w.deadLetter(wf)
 
 	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
 	w.sync()
@@ -131,7 +134,12 @@ func TestActionableReviewSurvivesAStaleDeliveryAndWakesAfterRecovery(t *testing.
 	if n := w.count(`SELECT count(*) FROM runs WHERE task_id = $1 AND phase = 'fix'`, task); n != beforeFixes {
 		t.Fatalf("%d fix Runs before recovery, want %d", n, beforeFixes)
 	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Fatalf("%d conductor wakes under Deliver's policy, want none", n)
+	}
 
+	// An operator's manual revival, not a product path: the dead-lettered
+	// row is put back on its wait by hand.
 	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'waiting', awaiting_signals = '["pr.feedback"]'::jsonb WHERE id = $1`, wf)
 	w.until("the recovered fixer", func() bool {
 		w.pump()
@@ -166,6 +174,203 @@ func (w *world) deliveryOf(task string) string {
 	w.t.Helper()
 	return w.str(`SELECT id FROM workflow_runs WHERE task_id = $1 AND workflow_type = $2
 		ORDER BY created_at DESC, id DESC LIMIT 1`, task, delivery.WorkflowType)
+}
+
+// deadLetter leaves the delivery as the runtime does once a step failed
+// past its attempts (workflow.Runtime.fail): dead-lettered, its awaited
+// signals kept, nothing to wake it.
+func (w *world) deadLetter(wf string) {
+	w.t.Helper()
+	mustExec(w.t, w.owner, `UPDATE workflow_runs SET status = 'dead_lettered', attempt = 5,
+		last_error = 'the step failed past its attempts', wake_at = NULL, locked_by = NULL, locked_until = NULL
+		WHERE id = $1`, wf)
+}
+
+// unheardWakes counts the task's reasons for actionable feedback its
+// delivery, not running, cannot act on (PRFeedbackUnheardTx).
+func (w *world) unheardWakes(task string) int {
+	return w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, $2)`,
+		task, delivery.PRFeedbackUnheardKeyPrefix)
+}
+
+// actionableSignals counts the actionable pull request feedback signals
+// the delivery has, consumed or not.
+func (w *world) actionableSignals(wf string) int {
+	return w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1
+		AND name = $2 AND payload->>'kind' = 'actionable'`, wf, delivery.SignalPRFeedback)
+}
+
+// conductedAndDead is a task in review whose delivery the conductor
+// decides (a person took it over in Chat), dead-lettered as ABS-43's was.
+func (w *world) conductedAndDead() (task, wf string) {
+	w.t.Helper()
+	task = w.reviewing()
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		w.t.Fatalf("take-over: %d", status)
+	}
+	w.until("the conductor's turn", func() bool {
+		id, _, _ := w.conductor(task)
+		return id != "" && len(w.said(id)) > 0
+	})
+	if d := w.decider(task); d != delivery.DeciderConductor {
+		w.t.Fatalf("decided by %s, want the conductor", d)
+	}
+	if s := w.taskStatus(task); s != "review" {
+		w.t.Fatalf("the task is %s, want review", s)
+	}
+	wf = w.deliveryOf(task)
+	w.deadLetter(wf)
+	return task, wf
+}
+
+// unheardNote is what the conductor's note says for feedback on a
+// delivery not running.
+const unheardNote = "has new feedback while the task's delivery is not running"
+
+// ABS-43: a person's change request on a conducted delivery that is
+// dead-lettered is kept in its inbox and wakes its conductor, once: three
+// more syncs and the webhook delivered again record no second reason and
+// no second signal. The delivery stays dead-lettered (nothing revives it),
+// and no fixer starts.
+func TestAChangeRequestOnADeadDeliveryWakesItsConductorOnce(t *testing.T) {
+	w := conducting(t)
+	task, wf := w.conductedAndDead()
+	fixes := w.fixes(task)
+
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.sync()
+	if n := w.actionableSignals(wf); n != 1 {
+		t.Fatalf("%d actionable signals on the dead delivery, want 1", n)
+	}
+	if n := w.unheardWakes(task); n != 1 {
+		t.Fatalf("%d reasons to wake the conductor, want 1", n)
+	}
+	w.wokenWith(task, unheardNote)
+
+	w.syncs(3)
+	w.webhook("pull_request_review", map[string]any{"action": "submitted",
+		"repository": map[string]any{"full_name": "acme/target"}, "pull_request": map[string]any{"number": 1}})
+	w.webhook("pull_request_review", map[string]any{"action": "submitted",
+		"repository": map[string]any{"full_name": "acme/target"}, "pull_request": map[string]any{"number": 1}})
+	w.syncs(2)
+	if n := w.unheardWakes(task); n != 1 {
+		t.Errorf("%d reasons after repeated syncs and webhooks, want 1", n)
+	}
+	if n := w.actionableSignals(wf); n != 1 {
+		t.Errorf("%d actionable signals after repeated syncs and webhooks, want 1", n)
+	}
+	if n := len(slices.DeleteFunc(w.woken(task), func(s string) bool { return !strings.Contains(s, unheardNote) })); n != 1 {
+		t.Errorf("the conductor was told %d times, want once", n)
+	}
+	if s := w.str(`SELECT status::text FROM workflow_runs WHERE id = $1`, wf); s != "dead_lettered" {
+		t.Errorf("the delivery is %s, want it left dead-lettered", s)
+	}
+	if n := w.fixes(task); n != fixes {
+		t.Errorf("%d fixers started for a dead delivery", n-fixes)
+	}
+}
+
+// On a dead conducted delivery, what is not a change request wakes
+// nobody: an approval, a courtesy comment, a bot's comment, and a comment
+// by someone who may only read.
+func TestWhatIsNotAChangeRequestOnADeadDeliveryWakesNobody(t *testing.T) {
+	w := conducting(t)
+	task, wf := w.conductedAndDead()
+	w.gh.Set(func(s *fakegithub.Server) { s.Permissions["outsider"] = "read" })
+	w.gh.Review(1, "jerv", "APPROVED")
+	w.gh.Comment(1, "jerv", "LGTM, thanks!")
+	w.gh.Comment(1, "review-bot[bot]", "Please fix this")
+	w.gh.Comment(1, "outsider", "Please fix this")
+	w.syncs(3)
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.commented'`, task); n < 3 {
+		t.Fatalf("%d comments recorded, want them read", n)
+	}
+	if n := w.actionableSignals(wf); n != 0 {
+		t.Errorf("%d actionable signals, want none", n)
+	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d reasons to wake the conductor, want none", n)
+	}
+}
+
+// A task that ended keeps its delivery's inbox shut: a change request on
+// its pull request afterwards is recorded, and signals and wakes nothing.
+func TestAChangeRequestAfterTheTaskEndedWakesNobody(t *testing.T) {
+	w := conducting(t)
+	task, wf := w.conductedAndDead()
+	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'completed' WHERE id = $1`, wf)
+	mustExec(t, w.owner, `UPDATE tasks SET status = 'done' WHERE id = $1`, task)
+	signals := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf)
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.syncs(3)
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.commented'`, task); n == 0 {
+		t.Fatal("the change request was not recorded")
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf); n != signals {
+		t.Errorf("%d signals on an ended task's delivery, want none", n-signals)
+	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d reasons to wake the conductor of an ended task, want none", n)
+	}
+}
+
+// A task started over has a delivery per attempt, each on its own branch:
+// a change request on attempt 1's pull request reaches neither attempt 1's
+// delivery (not the newest) nor attempt 2's (another branch), and wakes
+// nobody, though attempt 2's is dead-lettered and its task in review.
+func TestAChangeRequestOnAnEarlierAttemptsPullRequestWakesNobody(t *testing.T) {
+	w := conducting(t)
+	task, first := w.conductedAndDead()
+	mustExec(t, w.owner, `UPDATE workflow_runs SET status = 'aborted' WHERE id = $1`, first)
+	second := "wf_" + task + "_2"
+	mustExec(t, w.owner, `INSERT INTO workflow_runs (id, organization_id, workflow_type, idempotency_key, status, step, state,
+			attempt, awaiting_signals, task_id, created_at)
+		SELECT $2, organization_id, workflow_type, idempotency_key || ':2', 'dead_lettered', 'awaitPullRequest',
+			state || jsonb_build_object('branch', $3::text, 'pullRequestIds', '[]'::jsonb), 5, '["pr.feedback"]'::jsonb,
+			task_id, created_at + interval '1 minute'
+		FROM workflow_runs WHERE id = $1`, first, second, delivery.BranchFor(task, 2))
+	if got := w.deliveryOf(task); got != second {
+		t.Fatalf("the newest delivery is %s, want %s", got, second)
+	}
+	if b := w.gh.Pull(1).Head; b != delivery.BranchFor(task, 1) {
+		t.Fatalf("pull request 1 is on %s, want attempt 1's branch", b)
+	}
+	before := map[string]int{}
+	for _, wf := range []string{first, second} {
+		before[wf] = w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf)
+	}
+	w.gh.ReviewSaying(1, "jerv", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.syncs(3)
+	for _, wf := range []string{first, second} {
+		if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1`, wf); n != before[wf] {
+			t.Errorf("%d signals on %s from an earlier attempt's pull request, want none", n-before[wf], wf)
+		}
+	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d reasons to wake the conductor, want none", n)
+	}
+}
+
+// A dead conducted delivery's pull request merged: the end is kept in its
+// inbox once (pr.ended), and its conductor is woken once to close out, as
+// a live delivery's is (CloseOutTx), however many syncs read it.
+func TestAMergeOnADeadDeliveryIsKeptAndClosedOutOnce(t *testing.T) {
+	w := conducting(t)
+	task, wf := w.conductedAndDead()
+	w.gh.Merge(1)
+	w.syncs(4)
+	if state, _, _, _ := w.storedPR(task); state != "merged" {
+		t.Fatalf("the pull request is recorded %s, want merged", state)
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_signals WHERE workflow_run_id = $1 AND name = $2`, wf, delivery.SignalPullRequestEnded); n != 1 {
+		t.Errorf("%d pr.ended signals, want 1", n)
+	}
+	if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND kind = 'pr_merged'`, task); n != 1 {
+		t.Errorf("%d pr_merged reasons, want 1", n)
+	}
+	if n := w.unheardWakes(task); n != 0 {
+		t.Errorf("%d feedback reasons for a merge, want none", n)
+	}
 }
 
 // A task closed with its pull request left open, then reopened, is in the
