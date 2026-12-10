@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -393,18 +394,19 @@ func TestLuxsServerIsPassedOnAsLuxSentIt(t *testing.T) {
 }
 
 // DUDE_SERVER_URL_<NAME> is named from the recipe name upper-cased, '-' as
-// '_'; its value is the hostname lux holds, https. A recipe's own value of
-// one wins; none is set under PreviewRelative.
+// '_'; its value is Lux's complete HTTPS address. A recipe's own value wins;
+// relative previews omit Lux's bare labels rather than guessing a domain.
 func TestServerURLVars(t *testing.T) {
 	if got := ServerURLVar("demo-man-2"); got != "DUDE_SERVER_URL_DEMO_MAN_2" {
 		t.Errorf("ServerURLVar = %q", got)
 	}
 	host := func(s string) *string { return &s }
-	list := []lux.TenantServer{{Name: "web", Hostname: host("web-x-1.p.test")}, {Name: "demo-man", Hostname: host("demo-man-x-1-5c8b381a.p.test")},
-		{Name: "bare"}}
+	address := func(s string) *string { return &s }
+	list := []lux.TenantServer{{Name: "web", Hostname: host("web-x-1.p.test")}, {Name: "demo-man", URL: address("https://demo-man-x-1-5c8b381a.p.test/path")},
+		{Name: "bare", Hostname: host("bare")}, {Name: "invalid", URL: address("http://invalid.p.test")}}
 	p := &Previews{Service: &Service{PreviewDomain: "p.test"}}
 	urls := p.serverURLs(list)
-	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web-x-1.p.test", "DUDE_SERVER_URL_DEMO_MAN": "https://demo-man-x-1-5c8b381a.p.test"}
+	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web-x-1.p.test", "DUDE_SERVER_URL_DEMO_MAN": "https://demo-man-x-1-5c8b381a.p.test/path"}
 	if !reflect.DeepEqual(urls, want) {
 		t.Errorf("serverURLs = %v", urls)
 	}
@@ -413,10 +415,84 @@ func TestServerURLVars(t *testing.T) {
 		t.Errorf("withServerURLs = %v", env)
 	}
 	p.PreviewRelative = true
-	if got := p.serverURLs(list); got != nil {
+	if got := p.serverURLs(list); !reflect.DeepEqual(got, want) {
 		t.Errorf("relative: %v", got)
 	}
 	if got := withServerURLs(nil, nil); got != nil {
 		t.Errorf("no urls: %v", got)
+	}
+}
+
+// serverAddress takes lux's url only when it is https with a complete
+// hostname, an optional port and path, and no userinfo, query or fragment;
+// else lux's hostname when complete; else nothing.
+func TestServerAddress(t *testing.T) {
+	s := func(v string) *string { return &v }
+	label := func(n int) string { return strings.Repeat("a", n) }
+	// 63+1+63+1+63+1+61 = 253 characters; one more label character is 254.
+	h253 := label(63) + "." + label(63) + "." + label(63) + "." + label(61)
+	h254 := label(63) + "." + label(63) + "." + label(63) + "." + label(62)
+	if len(h253) != 253 || len(h254) != 254 {
+		t.Fatalf("lengths %d %d", len(h253), len(h254))
+	}
+	for _, c := range []struct {
+		name          string
+		url, hostname *string
+		want          string
+	}{
+		{"url", s("https://web.p.test"), nil, "https://web.p.test"},
+		{"url with path", s("https://web.p.test/a/b"), nil, "https://web.p.test/a/b"},
+		{"url with port", s("https://web.p.test:8443"), nil, "https://web.p.test:8443"},
+		{"url with port and path", s("https://web.p.test:8443/x"), nil, "https://web.p.test:8443/x"},
+		{"url preferred over another hostname", s("https://lux-says.p.test"), s("other.p.test"), "https://lux-says.p.test"},
+		{"http", s("http://web.p.test"), nil, ""},
+		{"userinfo", s("https://user:pw@web.p.test"), nil, ""},
+		{"user only", s("https://user@web.p.test"), nil, ""},
+		{"query", s("https://web.p.test/?a=1"), nil, ""},
+		{"empty query", s("https://web.p.test/?"), nil, ""},
+		{"empty query no path", s("https://web.p.test?"), nil, ""},
+		{"fragment", s("https://web.p.test/#top"), nil, ""},
+		{"empty fragment", s("https://web.p.test/#"), nil, ""},
+		{"missing host", s("https:///path"), nil, ""},
+		{"port only", s("https://:443"), nil, ""},
+		{"empty port", s("https://web.p.test:"), nil, ""},
+		{"port 0", s("https://web.p.test:0"), nil, ""},
+		{"port too big", s("https://web.p.test:65536"), nil, ""},
+		{"bad host", s("https://bad_host"), nil, ""},
+		{"bad label in host", s("https://bad_host.p.test"), nil, ""},
+		{"bare url host", s("https://web"), nil, ""},
+		{"leading hyphen host", s("https://-web.p.test"), nil, ""},
+		{"trailing hyphen host", s("https://web-.p.test"), nil, ""},
+		{"opaque", s("https:web.p.test"), nil, ""},
+		{"url host 253", s("https://" + h253), nil, "https://" + h253},
+		{"url host 254", s("https://" + h254), nil, ""},
+		{"bad url, good hostname", s("https://web.p.test/?"), s("web.p.test"), "https://web.p.test"},
+		{"userinfo url, good hostname", s("https://u@web.p.test"), s("web.p.test"), "https://web.p.test"},
+		{"hostname", nil, s("web.p.test"), "https://web.p.test"},
+		{"bare label", nil, s("web"), ""},
+		{"hostname with bad label", nil, s("bad_host.p.test"), ""},
+		{"hostname leading hyphen", nil, s("-web.p.test"), ""},
+		{"hostname trailing hyphen", nil, s("web.p-.test"), ""},
+		{"hostname empty label", nil, s("web..p.test"), ""},
+		{"hostname label 64", nil, s(label(64) + ".p.test"), ""},
+		{"hostname 253", nil, s(h253), "https://" + h253},
+		{"hostname 254", nil, s(h254), ""},
+		{"nothing", nil, nil, ""},
+	} {
+		if got := serverAddress(lux.TenantServer{Name: "web", URL: c.url, Hostname: c.hostname}); got != c.want {
+			t.Errorf("%s: serverAddress = %q; want %q", c.name, got, c.want)
+		}
+	}
+	// One preview, one server whose url is bad but hostname good, one with a
+	// valid url and a different valid hostname, one with a bare label.
+	p := &Previews{Service: &Service{PreviewRelative: true}}
+	got := p.serverURLs([]lux.TenantServer{
+		{Name: "web", URL: s("https://web.p.test/#"), Hostname: s("web.p.test")},
+		{Name: "api", URL: s("https://api.lux.test:8443/v1"), Hostname: s("api.p.test")},
+		{Name: "docs", Hostname: s("docs")},
+	})
+	want := map[string]string{"DUDE_SERVER_URL_WEB": "https://web.p.test", "DUDE_SERVER_URL_API": "https://api.lux.test:8443/v1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("serverURLs = %v; want %v", got, want)
 	}
 }

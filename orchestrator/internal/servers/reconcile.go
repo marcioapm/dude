@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +29,9 @@ import (
 //     is deleted. With none left the preview ends: there is nothing to open;
 //   - every server's env carries DUDE_SERVER_URL_<NAME> for each server the
 //     preview keeps, itself included (serverURLs, withServerURLs), at the
-//     hostname lux holds. Hostnames are known only once every server
+//     address lux reports: its valid url, else its complete hostname; a
+//     server lux reports only a bare label for is left out (serverAddress).
+//     Addresses are known only once every server
 //     exists, so the PATCHes come after the creates: a server just created
 //     is PATCHed once in the same pass, before any Run starts it.
 //
@@ -401,25 +405,81 @@ func ServerURLVar(name string) string {
 }
 
 // serverURLs are the DUDE_SERVER_URL_* vars of a preview whose servers lux
-// has as list: one per server, at the hostname lux holds for it (a salted
-// hostname_taken retry included, never one recomputed here), https as the
-// overlay's origin (commenting.go). A server lux gives no hostname is left
-// out.
-//
-// With PreviewRelative dude sends lux a bare label and lux resolves the
-// domain: dude does not know the full URL as its own configuration, so it
-// tells servers none rather than guess.
+// has as list, one per server whose address lux reports (serverAddress).
+// This applies in both full-domain and PreviewRelative modes: relative naming
+// controls the name sent to lux, not whether lux's reported address is used.
 func (p *Previews) serverURLs(list []lux.TenantServer) map[string]string {
-	if p.PreviewRelative {
-		return nil
-	}
 	out := map[string]string{}
 	for _, sv := range list {
-		if h := deref(sv.Hostname); h != "" {
-			out[ServerURLVar(sv.Name)] = "https://" + h
+		if address := serverAddress(sv); address != "" {
+			out[ServerURLVar(sv.Name)] = address
 		}
 	}
 	return out
+}
+
+// serverAddress is the public address of a server as lux reports it, "" when
+// lux reports none dude can use:
+//
+//   - lux's url, when it is valid: https, a complete hostname
+//     (completeHostname), an optional port (1-65535) and an optional path,
+//     and no userinfo, query or fragment (not even an empty "?" or "#");
+//   - otherwise https://<hostname>, when lux's hostname is complete;
+//   - otherwise "": a bare label is a relative preview name whose suffix lux
+//     owns, and dude never guesses it.
+func serverAddress(sv lux.TenantServer) string {
+	if raw := deref(sv.URL); validServerURL(raw) {
+		return raw
+	}
+	if h := deref(sv.Hostname); completeHostname(h) {
+		return "https://" + h
+	}
+	return ""
+}
+
+// validServerURL: raw is a valid server URL as serverAddress says.
+func validServerURL(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil || !completeHostname(parsed.Hostname()) {
+		return false
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+// completeHostname follows lux's preview contract: a relative preview is one
+// DNS label, while a reported full hostname has the preview-domain suffix and
+// therefore at least two valid DNS labels (a-z, A-Z, 0-9 and '-', 1-63, not
+// starting or ending in '-'), 253 characters at most. dude does not append
+// PreviewDomain to a bare label: lux owns the suffix, and it may not be
+// configured here.
+func completeHostname(h string) bool {
+	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // withServerURLs is a recipe's env with the preview's server URLs added; a

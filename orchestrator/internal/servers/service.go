@@ -32,6 +32,7 @@ type Service struct {
 	// PreviewDomain keeps full-name requests for lux versions that require them.
 	PreviewDomain string
 	// PreviewRelative sends bare labels for lux to resolve under its domain.
+	// Lux may still report complete public addresses, which serverURLs uses.
 	PreviewRelative bool
 	// dude's origin (auth.public_url, normalised: PublicOrigin), "" when
 	// unset; and whether lux's servers take inject (whoami serverInject).
