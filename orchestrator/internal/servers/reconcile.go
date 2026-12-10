@@ -443,8 +443,7 @@ func validServerURL(raw string) bool {
 		return false
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || !completeHostname(parsed.Hostname()) {
+	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil || !completeHostname(parsed.Hostname()) {
 		return false
 	}
 	if strings.HasSuffix(parsed.Host, ":") {
