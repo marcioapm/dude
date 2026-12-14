@@ -122,7 +122,8 @@ async function deleteProjectServer(ctx: RequestContext): Promise<Response> {
 
 /**
  * Replace how the project's branch previews run; unset fields take their
- * defaults. A typed image from before the library is kept as it is, or
+ * defaults, except that an omitted disposableEngineStore keeps the old choice.
+ * A typed image from before the library is kept as it is, or
  * cleared (null); a new one is refused — previews pick from the library.
  */
 async function putPreviewSettings(ctx: RequestContext): Promise<Response> {
@@ -131,15 +132,20 @@ async function putPreviewSettings(ctx: RequestContext): Promise<Response> {
   const input = await parseBody(ctx.request, previewSettingsSchema);
   const previews = await withOrg(ctx.principal.organizationId, async (scope) => {
     const [current] = (await scope.sql`
-      SELECT preview_settings->>'image' AS image, preview_image_id AS "imageId" FROM projects WHERE id = ${projectId} FOR UPDATE`) as Array<{
+      SELECT preview_settings->>'image' AS image, preview_image_id AS "imageId",
+             preview_settings->'disposableEngineStore' = 'true'::jsonb AS "disposableEngineStore"
+      FROM projects WHERE id = ${projectId} FOR UPDATE`) as Array<{
       image: string | null;
       imageId: string | null;
+      disposableEngineStore: boolean | null;
     }>;
     if (!current) throw notFound(`project ${projectId} not found`);
     if (input.image !== null && input.image !== current.image) {
       throw badRequest("a preview's image is picked from the image library: send imageId");
     }
+    const disposableEngineStore = input.disposableEngineStore ?? current.disposableEngineStore;
     const stored = {
+      ...(disposableEngineStore === null ? {} : { disposableEngineStore }),
       ...(input.image ? { image: input.image } : {}),
       egress: [...new Set(input.egress)],
       idleTimeoutMinutes: input.idleTimeoutMinutes,

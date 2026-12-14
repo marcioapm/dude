@@ -171,7 +171,19 @@ export function ServersSettingsPage({ client, project, canEdit, orgName, sizes, 
             onChange={(imageId) => savePreviews({ imageId }, imageId ? "Image saved" : "Image reset")}
             onClearLegacy={() => savePreviews({ image: null }, "Typed image cleared")} />
         </SettingRow>
-        {canRunContainers(images.images, previews.imageId ?? project.runtimeImageId ?? images.defaultImageId) ? (
+        <SettingRow label="Disposable engine storage" htmlFor="preview-disposable-engine-store" help={<>
+          For previews that can run containers. Skipping the engine snapshot can make parking faster, but Docker-managed volumes and writable layers are not durable. Explicitly persist anything needed across wakes on <code>/workspace</code>.
+          This only applies to new or replacement Runs; existing Runs are not recreated or converted.
+        </>}>
+          <Select id="preview-disposable-engine-store" aria-label="Disposable engine storage" value={previews.disposableEngineStore ? "on" : "off"}
+            disabled={!canEdit || previewSave.busy}
+            onValueChange={(v) => savePreviews({ disposableEngineStore: v === "on" }, "Preview engine storage saved")}
+            options={[
+              { value: "off", label: "Off", description: "Default · snapshot engine storage" },
+              { value: "on", label: "On", description: "Use a disposable cache that may be empty on wake" },
+            ]} />
+        </SettingRow>
+        {canRunContainers(images.images, previews.imageId ?? project.runtimeImageId ?? images.defaultImageId) && !previews.disposableEngineStore ? (
           <div data-testid="preview-containers-note">
             <SettingsNote icon="cube">
               This image can run containers. A preview keeps its containers while it sleeps, so it wakes in seconds instead of rebuilding them. Sleeping takes longer and stores the containers’ images and data.

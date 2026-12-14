@@ -230,10 +230,18 @@ with rootless Podman or Docker (lux's `sandbox.nestedContainers`; lux
   page's header then says "Can run containers"; a Run not yet submitted, or
   from before this was recorded, has `canRunContainers: null` and shows
   nothing.
-- **Previews keep their containers.** A preview whose image can run
+- **Preview engine storage.** By default, a preview whose image can run
   containers gets a state volume at `/home/agent/.local/share`, with
   `XDG_DATA_HOME` set to it, over each engine's store, so its images,
-  containers and data survive sleep. Agent Runs do not.
+  containers and data survive sleep. Agent Runs do not get this volume.
+  A project can opt in to **Disposable engine storage** for nested previews:
+  the engine root is a cache scoped to one preview's Lux generation, so it
+  is not snapshotted. The cache can be empty on any wake, even on the same
+  host, and a replacement Run does not reuse it. Docker-managed volumes
+  and writable layers are not durable; explicitly persist anything needed
+  across wakes on `/workspace`. The choice applies to new or replacement
+  Lux Runs only. Waking an existing Lux Run keeps its submitted volume
+  spec; changing the setting does not recreate or convert any Run.
 
 ## Resolving a Run's image
 
