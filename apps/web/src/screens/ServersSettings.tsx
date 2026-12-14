@@ -172,7 +172,7 @@ export function ServersSettingsPage({ client, project, canEdit, orgName, sizes, 
             onClearLegacy={() => savePreviews({ image: null }, "Typed image cleared")} />
         </SettingRow>
         <SettingRow label="Disposable engine storage" htmlFor="preview-disposable-engine-store" help={<>
-          For previews that can run containers. Skipping the engine snapshot can make parking faster, but Docker-managed volumes and writable layers are not durable. Explicitly persist anything needed across wakes on <code>/workspace</code>.
+          For previews that can run containers. With this on, any wake may find an empty engine cache and rebuild containers like a first start, so the Wake timeout may need raising. Docker-managed volumes and writable layers are not durable. Explicitly persist anything needed across wakes on <code>/workspace</code>.
           This only applies to new or replacement Runs; existing Runs are not recreated or converted.
         </>}>
           <Select id="preview-disposable-engine-store" aria-label="Disposable engine storage" value={previews.disposableEngineStore ? "on" : "off"}
@@ -212,7 +212,7 @@ export function ServersSettingsPage({ client, project, canEdit, orgName, sizes, 
         </SettingRow>
         {([
           ["firstWakeTimeoutMinutes", "First wake timeout", "How long lux waits until this preview has served once. Its first start may build images; default 15 minutes."],
-          ["wakeTimeoutMinutes", "Wake timeout", "How long lux waits on every later wake from the preview’s snapshot; default 5 minutes. A shorter timeout waits until an open wake is over."],
+          ["wakeTimeoutMinutes", "Wake timeout", "How long lux waits on every later wake; default 5 minutes. With disposable engine storage on, a wake may rebuild containers rather than restore them from a snapshot. A shorter timeout waits until an open wake is over."],
         ] as const).map(([field, label, help]) => (
           <SettingRow key={field} label={label} help={help}>
             <Select aria-label={label} value={String(previews[field])} disabled={!canEdit || previewSave.busy}

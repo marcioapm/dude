@@ -29,6 +29,7 @@ import {
   type ProjectRunningServers,
   type ProjectSecret,
   type PreviewSettings,
+  type PreviewSettingsInput,
   type RunningRun,
   type RunningServer,
   type RunningServerFeedback,
@@ -129,7 +130,8 @@ async function deleteProjectServer(ctx: RequestContext): Promise<Response> {
 async function putPreviewSettings(ctx: RequestContext): Promise<Response> {
   const projectId = ctx.params.id!;
   await requireProjectEditor(ctx, projectId);
-  const input = await parseBody(ctx.request, previewSettingsSchema);
+  // parseBody returns the validated output, with defaults applied.
+  const input = (await parseBody(ctx.request, previewSettingsSchema)) as PreviewSettingsInput;
   const previews = await withOrg(ctx.principal.organizationId, async (scope) => {
     const [current] = (await scope.sql`
       SELECT preview_settings->>'image' AS image, preview_image_id AS "imageId",

@@ -162,6 +162,8 @@ export const previewSettingsSchema = z.object({
   disposableEngineStore: z.boolean().optional(),
 });
 export type PreviewSettings = z.infer<typeof previewSettingsSchema> & { disposableEngineStore: boolean };
+// The PUT body may omit disposableEngineStore (keep the stored choice); a read always carries it.
+export type PreviewSettingsInput = z.infer<typeof previewSettingsSchema>;
 
 export type ServerState = "stopped" | "starting" | "ready" | "unreachable" | "exited";
 

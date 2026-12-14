@@ -1039,7 +1039,7 @@ export class FixtureClient extends ApiClient {
   }
   // The image library is empty in the fixtures: the real backend's browser
   // tests show it full. Builds are off (no dude layer), as on a dude without one.
-  override imageChoices() {
+  override imageChoices(): ReturnType<ApiClient["imageChoices"]> {
     return Promise.resolve({ images: [], defaultImageId: null });
   }
   override images() {
