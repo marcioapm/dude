@@ -129,7 +129,7 @@ describe("a project's servers", () => {
   test("start empty, with the default preview settings", async () => {
     const res = await call(memberKey, "GET", `/v1/projects/${PROJECT}/servers`);
     expect(res.status).toBe(200);
-    expect(await body(res)).toEqual({ servers: [], previews: { image: null, imageId: null, egress: [], idleTimeoutMinutes: 15, firstWakeTimeoutMinutes: 15, wakeTimeoutMinutes: 5, machineSize: null, autoTaskPreview: false } });
+    expect(await body(res)).toEqual({ servers: [], previews: { image: null, imageId: null, egress: [], idleTimeoutMinutes: 15, firstWakeTimeoutMinutes: 15, wakeTimeoutMinutes: 5, machineSize: null, autoTaskPreview: false, disposableEngineStore: false } });
   });
 
   test("a maintainer saves one, and everyone reads it with who changed it", async () => {
@@ -215,11 +215,33 @@ describe("a project's servers", () => {
       wakeTimeoutMinutes: 5,
       machineSize: null,
       autoTaskPreview: false,
+      disposableEngineStore: false,
     });
     const reset = await body(await call(adminKey, "PUT", `/v1/projects/${PROJECT}/preview-settings`, {}));
-    expect(reset).toEqual({ image: null, imageId: null, egress: [], idleTimeoutMinutes: 15, firstWakeTimeoutMinutes: 15, wakeTimeoutMinutes: 5, machineSize: null, autoTaskPreview: false });
+    expect(reset).toEqual({ image: null, imageId: null, egress: [], idleTimeoutMinutes: 15, firstWakeTimeoutMinutes: 15, wakeTimeoutMinutes: 5, machineSize: null, autoTaskPreview: false, disposableEngineStore: false });
     expect((await call(adminKey, "PUT", `/v1/projects/${PROJECT}/preview-settings`, { idleTimeoutMinutes: 0 })).status).toBe(400);
     expect((await call(adminKey, "PUT", `/v1/projects/${PROJECT}/preview-settings`, { image: "ghcr.io/acme/new:1" })).status).toBe(400);
+  });
+
+  test("disposable engine storage is opt-in and an older PUT preserves the choice", async () => {
+    const path = `/v1/projects/${PROJECT}/preview-settings`;
+    const read = async () => (await body(await call(memberKey, "GET", `/v1/projects/${PROJECT}/servers`))).previews;
+    const put = async (input: unknown) => {
+      const res = await call(adminKey, "PUT", path, input);
+      expect(res.status).toBe(200);
+      const saved = await body(res);
+      expect(await read()).toEqual(saved);
+      return saved;
+    };
+    expect((await read()).disposableEngineStore).toBe(false);
+    expect((await call(memberKey, "PUT", path, { disposableEngineStore: true })).status).toBe(403);
+    expect((await put({ disposableEngineStore: true })).disposableEngineStore).toBe(true);
+    expect(await put({ idleTimeoutMinutes: 21 })).toMatchObject({ disposableEngineStore: true, idleTimeoutMinutes: 21 });
+    for (const value of ["true", null]) {
+      expect((await call(adminKey, "PUT", path, { disposableEngineStore: value })).status).toBe(400);
+    }
+    expect((await put({ disposableEngineStore: false })).disposableEngineStore).toBe(false);
+    expect((await put({})).disposableEngineStore).toBe(false);
   });
 
   test("wake timeouts survive PUT and GET, with integer bounds", async () => {

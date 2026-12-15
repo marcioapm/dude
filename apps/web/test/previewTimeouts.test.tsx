@@ -42,3 +42,40 @@ test("preview form shows both defaults and saves each timeout without replacing 
   }
   expect(client.saved.map(s => [s.firstWakeTimeoutMinutes, s.wakeTimeoutMinutes])).toEqual([[120, 5], [120, 1]]);
 });
+
+// One container-capable image, the organization's default, so previews run in it.
+class WithContainerImage extends Recording {
+  override imageChoices() {
+    return Promise.resolve({
+      images: [{ id: "img-docker", name: "docker-base", description: "", version: 1, isDefault: true, archived: false, canRunContainers: true, status: null }],
+      defaultImageId: "img-docker",
+    });
+  }
+}
+
+test("disposable engine storage is off by default and can be enabled and disabled", async () => {
+  const client = new WithContainerImage("a");
+  const mounted = await mount(<TooltipProvider><ToastProvider>
+    <ProjectSettingsScreen client={client} projectId={PROJECT.id} projects={[]} admin page="servers"
+      onPage={() => {}} onChanged={() => {}} onBack={() => {}} onOrganization={() => {}} />
+  </ToastProvider></TooltipProvider>);
+  unmount = mounted.unmount;
+  const page = await until(() => mounted.container.querySelector<HTMLElement>("[data-testid=preview-settings]"), "previews");
+  const field = () => byRole<HTMLButtonElement>(page, "combobox", "Disposable engine storage");
+  expect(field().textContent).toBe("Off");
+  expect(page.textContent).toContain("Docker-managed volumes and writable layers are not durable");
+  expect(page.textContent).toContain("persist anything needed across wakes on /workspace");
+  expect(page.textContent).toContain("only applies to new or replacement Runs");
+  const note = () => page.querySelector("[data-testid=preview-containers-note]");
+  const keepsContainers = "A preview keeps its containers while it sleeps";
+  expect((await until(note, "containers note")).textContent).toContain(keepsContainers);
+  for (const pick of ["On", "Off"]) {
+    await click(field());
+    const option = await until(() => allByRole(document.body, "option").find((o) => accessibleName(o) === pick), pick);
+    await click(option);
+    await until(() => field().textContent === pick && !field().disabled, "saved");
+    if (pick === "On") expect(page.textContent).not.toContain(keepsContainers);
+    else expect(page.textContent).toContain(keepsContainers);
+  }
+  expect(client.saved.map(s => s.disposableEngineStore)).toEqual([true, false]);
+});

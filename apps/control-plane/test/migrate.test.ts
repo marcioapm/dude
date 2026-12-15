@@ -93,6 +93,21 @@ test("from source, the runner reads every .sql file in migrations/, in order", a
   expect(files.map((f) => f.name)).toEqual(await repoSqlFiles());
 });
 
+test("279 projects an opt-in boolean without rewriting existing preview settings", async () => {
+  const { url, sql } = await migratedBefore("279");
+  try {
+    await sql`INSERT INTO organizations (id, name, slug) VALUES ('org_279', 'O', 'o279')`;
+    await sql`INSERT INTO projects (id, organization_id, name, slug, key_prefix, preview_settings)
+      VALUES ('prj_279', 'org_279', 'P', 'p279', 'P', '{"idleTimeoutMinutes":30}')`;
+    expect((await migrate(url, { log: () => {} })).applied).toEqual(await listFrom("279_preview_disposable_engine_store.sql"));
+    const [row] = await sql`SELECT p.preview_settings AS stored, preview_settings(p) AS projected FROM projects p WHERE id = 'prj_279'`;
+    expect(row.stored).toEqual({ idleTimeoutMinutes: 30 });
+    expect(row.projected).toMatchObject({ idleTimeoutMinutes: 30, disposableEngineStore: false });
+  } finally {
+    await sql.end();
+  }
+});
+
 test("the migrations shipped through 275 are never renamed or removed", async () => {
   // Shipped names never change; move this pin forward only when a release ships.
   const shipped = (await repoSqlFiles()).filter((f) => f <= "275_events_run_stage_idx.sql");

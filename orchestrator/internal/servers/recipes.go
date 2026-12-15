@@ -143,6 +143,8 @@ type PreviewSettings struct {
 	WakeTimeoutMinutes      int `json:"wakeTimeoutMinutes"`
 	// A machine size's id; nil: the organization's default (migration 064).
 	MachineSize *string `json:"machineSize"`
+	// Use a disposable engine cache on new nested Lux Runs instead of state.
+	DisposableEngineStore bool `json:"disposableEngineStore"`
 }
 
 // primaryRepo is the repository a Run's servers run in: the first the Run

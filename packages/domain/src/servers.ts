@@ -158,8 +158,12 @@ export const previewSettingsSchema = z.object({
    * over a person's) or reopens, dude prepares the task's preview, asleep until someone opens it. A task may say otherwise.
    */
   autoTaskPreview: z.boolean().default(false),
+  /** Whether new Lux Runs of nested previews use disposable engine storage. Omission on PUT keeps the stored choice. */
+  disposableEngineStore: z.boolean().optional(),
 });
-export type PreviewSettings = z.infer<typeof previewSettingsSchema>;
+export type PreviewSettings = z.infer<typeof previewSettingsSchema> & { disposableEngineStore: boolean };
+// The PUT body may omit disposableEngineStore (keep the stored choice); a read always carries it.
+export type PreviewSettingsInput = z.infer<typeof previewSettingsSchema>;
 
 export type ServerState = "stopped" | "starting" | "ready" | "unreachable" | "exited";
 

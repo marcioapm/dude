@@ -3,6 +3,7 @@ package servers
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -269,9 +270,17 @@ func (p *Previews) imageOutcome(ctx context.Context, r previewRun, err error, wa
 	return false, err
 }
 
-// EngineStore is where a preview that can run containers keeps podman's
-// and Docker's images, containers and data across sleep.
+// EngineStore is where a nested preview keeps Podman's and Docker's
+// images, containers and data. Its backing volume can be state or cache.
 const EngineStore = "/home/agent/.local/share"
+
+// A retry uses the same name; replacements must not share a writable engine
+// root with the old Lux Run even if their placements overlap. Quote each ID
+// so the fields cannot be confused. Stay within Lux's volume name limit.
+func engineCacheName(r previewRun) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%d", r.ProjectID, r.ID, r.Generation))
+	return fmt.Sprintf("eng-%x", sum[:14])
+}
 
 // previewRef is one repository of a preview, at the ref it previews, and
 // its setup script.
@@ -537,7 +546,13 @@ func (p *Previews) spec(ctx context.Context, r previewRun) (lux.Spec, string, *d
 		// engines agree on it whatever HOME passwd gives the image's uid:
 		// library images and DUDE_AGENT_IMAGE run as agent, home /home/agent.
 		spec.Env = map[string]string{"XDG_DATA_HOME": EngineStore}
-		spec.Volumes = append(spec.Volumes, lux.Volume{Name: "engines", Path: EngineStore, Kind: "state"})
+		engine := lux.Volume{Name: "engines", Path: EngineStore, Kind: "state"}
+		if settings.DisposableEngineStore {
+			// The cache can be empty on any wake, even on the same host.
+			// Resume keeps the submitted spec; only new Lux Runs pick this setting.
+			engine.Name, engine.Kind = engineCacheName(r), "cache"
+		}
+		spec.Volumes = append(spec.Volumes, engine)
 	}
 	return spec, branch, machine, got, nil
 }
