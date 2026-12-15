@@ -402,6 +402,11 @@ added keep their old labels until they are replaced.
   park, at the cost of a larger snapshot. It runs only on a host whose
   runner offers nested containers; until one does, its Servers tab says it
   waits for one. See [the image library](design/images.md#can-run-containers).
+- **Marked as a preview**: every preview Run (a task's or a branch's,
+  nested or not) has `DUDE_PREVIEW=1` in its Run env, so its init (the
+  repositories' setup scripts), its servers and every exec session see it;
+  an agent's Run never has it. A setup script should test `DUDE_PREVIEW`
+  rather than `XDG_DATA_HOME`, which only nested previews get.
 - **A new commit** on the task's branch (an agent's, or a push the forge
   reports on its pull request) is synced into a running preview at once; a
   sleeping one gets it on its next wake.
@@ -481,6 +486,17 @@ such as an `LUX_*` env) is not updated, so its own vars can go stale; its
 siblings are still told its URL. A recipe that sets a `DUDE_SERVER_URL_*`
 itself keeps its own value. An old-style preview (no preview domain) and a
 task's own Run get none.
+
+The same `DUDE_SERVER_URL_*` vars are in the Run env of every Run a
+wakeable preview submits (its first wake, and each new Run that replaces
+one), so init, exec sessions and any other process of the preview see them
+too, not only its servers. They are the addresses as of that submit, when
+every server already exists. A wake that resumes the Run keeps its env, so
+a server added or removed since shows up there only in the next new Run;
+each server's own env is still made right at every wake, as above. A
+server's own env is over the Run's, so a recipe that sets a
+`DUDE_SERVER_URL_*` still wins for that server; init and exec sessions see
+dude's value.
 
 Every orchestrator follows the feed; each event is applied once, keyed in
 the database, and a wake is acted on by one orchestrator. The feed's

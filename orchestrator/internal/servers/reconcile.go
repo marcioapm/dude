@@ -41,8 +41,9 @@ import (
 // Secrets are not part of a server: a resume or a submit sends them.
 //
 // done: the preview was failed or ended here, and the caller does nothing
-// more with it.
-func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, err error) {
+// more with it. urls are the DUDE_SERVER_URL_* vars every kept server was
+// told (serverURLs): submitWoken also puts them in the new Run's env.
+func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, urls map[string]string, err error) {
 	var recipes []Recipe
 	var settings PreviewSettings
 	// Every server dude recorded for the preview, gone ones too: one lux
@@ -69,7 +70,7 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 		}
 		return loadSettings(ctx, tx, r.ProjectID, &settings)
 	}); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	// What lux has of them, by id: what each recipe is compared with. A
 	// first declare has nothing to compare (createServer looks for its own).
@@ -77,7 +78,7 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 	if r.Status != "pending" || slices.ContainsFunc(recorded, func(s recordedServer) bool { return s.Live }) {
 		var err error
 		if inLux, err = p.Lux.ListServers(ctx, "", "dude.preview="+r.ID); err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	byID := map[string]lux.TenantServer{}
@@ -86,7 +87,7 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 	}
 	primary, err := p.primaryRepoName(ctx, r)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	wanted := map[string]bool{}
 	for _, rc := range recipes {
@@ -99,7 +100,7 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 		case !sv.Live:
 		case !wanted[sv.Name]:
 			if err := p.dropServer(ctx, r, sv.LuxID); err != nil {
-				return false, err
+				return false, nil, err
 			}
 			dropped++
 		default:
@@ -118,17 +119,17 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 				continue
 			}
 			if err := p.Lux.DeleteServer(ctx, ts.ID); err != nil && !lux.IsNotFound(err) {
-				return false, err
+				return false, nil, err
 			}
 		}
 	}
 	// A refusal no retry changes fails the preview, as lux's answer to a
 	// submit does.
-	refused := func(name string, err error) (bool, error) {
+	refused := func(name string, err error) (bool, map[string]string, error) {
 		if le, ok := lux.AsError(err); ok && !le.Retryable() {
-			return true, p.fail(ctx, r.previewRun, fmt.Sprintf("lux refused preview server %s: %s", name, le.Message))
+			return true, nil, p.fail(ctx, r.previewRun, fmt.Sprintf("lux refused preview server %s: %s", name, le.Message))
 		}
-		return false, err
+		return false, nil, err
 	}
 	// First every autostart recipe's server exists (created when it has
 	// none); then, with every hostname lux gave them known, each is made
@@ -174,7 +175,7 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 			served = append(served, cur)
 		}
 	}
-	urls := p.serverURLs(served)
+	urls = p.serverURLs(served)
 	for _, s := range have {
 		s.in.Env = withServerURLs(s.in.Env, urls)
 		if err := p.updateServer(ctx, r, s.cur, s.in, timeout); err != nil {
@@ -184,9 +185,9 @@ func (p *Previews) reconcileServers(ctx context.Context, r wakeRun) (done bool, 
 	if dropped > 0 && kept == 0 {
 		// Its last server dropped: nothing is left to open, as when lux
 		// deletes one (Feed.Apply).
-		return true, p.complete(ctx, r, "no server starts in previews", ledger.ActorSystem, r.ID)
+		return true, nil, p.complete(ctx, r, "no server starts in previews", ledger.ActorSystem, r.ID)
 	}
-	return false, nil
+	return false, urls, nil
 }
 
 // recordedServer is a preview_servers row; Live: not marked deleted.
