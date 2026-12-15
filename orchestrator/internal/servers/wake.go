@@ -873,13 +873,10 @@ func (p *Previews) submitWoken(ctx context.Context, r wakeRun) error {
 	if err != nil || done {
 		return err
 	}
-	// The servers exist by now (made on declare, made what the recipes say
-	// just above), so every process of the Run, init and exec sessions
-	// included, is told their addresses too. The Run's env holds them as of
-	// this submit: a resume keeps the submitted spec, so a later wake that
-	// resumes this Run leaves them as they were here, while each server's
-	// own env (reconcileServers) is made right at every wake. lux gives a
-	// server's process the Run's env with the server's own over it, so a
+	// The servers exist by now, so every process of the Run (init and exec
+	// sessions too) is told their addresses as of this submit. A resume
+	// keeps this env; each server's own env is made right at every wake
+	// (reconcileServers). lux puts a server's own env over the Run's, so a
 	// recipe's own DUDE_SERVER_URL_* still wins for its server.
 	maps.Copy(spec.Env, urls)
 	spec.Workload.Servers = nil
