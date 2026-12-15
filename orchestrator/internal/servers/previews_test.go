@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -62,7 +63,7 @@ func TestPreviewEngineStoreSubmission(t *testing.T) {
 		}
 		spec := fake.spec
 		if kind == "" {
-			if spec.Sandbox != nil || len(spec.Env) != 0 || !slices.Equal(spec.Volumes, []lux.Volume{workspace}) {
+			if spec.Sandbox != nil || !maps.Equal(spec.Env, map[string]string{"DUDE_PREVIEW": "1"}) || !slices.Equal(spec.Volumes, []lux.Volume{workspace}) {
 				t.Fatalf("non-nested spec: sandbox=%+v env=%v volumes=%+v", spec.Sandbox, spec.Env, spec.Volumes)
 			}
 			return lux.Volume{}

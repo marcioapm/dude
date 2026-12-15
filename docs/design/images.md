@@ -234,6 +234,10 @@ with rootless Podman or Docker (lux's `sandbox.nestedContainers`; lux
   containers gets a state volume at `/home/agent/.local/share`, with
   `XDG_DATA_HOME` set to it, over each engine's store, so its images,
   containers and data survive sleep. Agent Runs do not get this volume.
+  Every preview Run, nested or not, also has `DUDE_PREVIEW=1` in its env
+  (init and its setup scripts, servers, exec sessions); agent Runs never
+  do, so a setup script tells a preview by `DUDE_PREVIEW`, not by
+  `XDG_DATA_HOME`.
   A project can opt in to **Disposable engine storage** for nested previews:
   the engine root is a cache scoped to one preview's Lux generation, so it
   is not snapshotted. The cache can be empty on any wake, even on the same

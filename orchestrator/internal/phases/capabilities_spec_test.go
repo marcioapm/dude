@@ -217,3 +217,22 @@ func TestATiersCodexSearchCannotOverrideAMissingGrant(t *testing.T) {
 		}
 	}
 }
+
+// An agent's Run, of any role, on any harness, nested or not, is never
+// marked as a preview's (servers.PreviewEnv): a repository's setup script
+// tells the two apart by DUDE_PREVIEW alone.
+func TestAnAgentRunIsNeverMarkedAsAPreview(t *testing.T) {
+	for role := range everyRole {
+		for _, harness := range []string{delivery.HarnessOpenCode, delivery.HarnessClaudeCode, delivery.HarnessCodex} {
+			for _, nested := range []bool{false, true} {
+				c, in := goldenInput("claude-sonnet-5")
+				everyRole[role](&in)
+				in.Harness, in.NestedContainers = harness, nested
+				spec := buildSpec(c, in)
+				if v, ok := spec.Env["DUDE_PREVIEW"]; ok {
+					t.Errorf("%s on %s (nested %v): DUDE_PREVIEW=%q in an agent's Run", role, harness, nested, v)
+				}
+			}
+		}
+	}
+}

@@ -402,6 +402,11 @@ added keep their old labels until they are replaced.
   park, at the cost of a larger snapshot. It runs only on a host whose
   runner offers nested containers; until one does, its Servers tab says it
   waits for one. See [the image library](design/images.md#can-run-containers).
+- **Marked as a preview**: every preview Run (a task's or a branch's,
+  nested or not) has `DUDE_PREVIEW=1` in its Run env, so its init (the
+  repositories' setup scripts), its servers and every exec session see it;
+  an agent's Run never has it. A setup script should test `DUDE_PREVIEW`
+  rather than `XDG_DATA_HOME`, which only nested previews get.
 - **A new commit** on the task's branch (an agent's, or a push the forge
   reports on its pull request) is synced into a running preview at once; a
   sleeping one gets it on its next wake.

@@ -270,6 +270,10 @@ func (p *Previews) imageOutcome(ctx context.Context, r previewRun, err error, wa
 	return false, err
 }
 
+// PreviewEnv is set to "1" in the env of every preview's Run, task or
+// branch, nested or not; never in an agent's.
+const PreviewEnv = "DUDE_PREVIEW"
+
 // EngineStore is where a nested preview keeps Podman's and Docker's
 // images, containers and data. Its backing volume can be state or cache.
 const EngineStore = "/home/agent/.local/share"
@@ -537,6 +541,9 @@ func (p *Previews) spec(ctx context.Context, r previewRun) (lux.Spec, string, *d
 	}
 	login.Apply(&spec)
 	phases.MachineSpec(machine, &spec)
+	// Every process of the preview (init and its setup scripts, servers,
+	// exec sessions) can tell it is a preview's, not an agent's.
+	spec.Env = map[string]string{PreviewEnv: "1"}
 	if nested {
 		spec.Sandbox = &lux.Sandbox{NestedContainers: true}
 		// lux puts each engine's store on an ephemeral volume under
@@ -545,7 +552,7 @@ func (p *Previews) spec(ctx context.Context, r previewRun) (lux.Spec, string, *d
 		// (lux runspec "Nested containers"). Set in env so lux and the
 		// engines agree on it whatever HOME passwd gives the image's uid:
 		// library images and DUDE_AGENT_IMAGE run as agent, home /home/agent.
-		spec.Env = map[string]string{"XDG_DATA_HOME": EngineStore}
+		spec.Env["XDG_DATA_HOME"] = EngineStore
 		engine := lux.Volume{Name: "engines", Path: EngineStore, Kind: "state"}
 		if settings.DisposableEngineStore {
 			// The cache can be empty on any wake, even on the same host.

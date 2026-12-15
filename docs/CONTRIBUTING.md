@@ -777,6 +777,9 @@ row held by a follower. Keep the lock order.
   dude never guesses lux's suffix. `reconcileServers` creates the missing
   servers first, then PATCHes each with the URLs (a recipe's own value of one
   wins).
+  Every preview's spec (`Previews.spec`) has `DUDE_PREVIEW=1`
+  (`servers.PreviewEnv`) in its env, beside a nested one's `XDG_DATA_HOME`;
+  an agent's never does.
 - **An old-style preview** (`wakeable = false`: before lux#41, or a lux with
   no preview domain) serves the recipes as the spec's `workload.servers`.
   It is parked (`dude_pause = 'unused'`) after the project's idle timeout
