@@ -172,11 +172,9 @@ func TestAWokenPreviewsRunCarriesItsServersURLs(t *testing.T) {
 	}
 	want := maps.Clone(urls)
 	want["DUDE_PREVIEW"] = "1"
+	// Exact: docs, a bare label, has no DUDE_SERVER_URL_DOCS.
 	if !maps.Equal(fake.spec.Env, want) {
 		t.Errorf("the woken preview's Run env is %v; want %v", fake.spec.Env, want)
-	}
-	if _, ok := fake.spec.Env["DUDE_SERVER_URL_DOCS"]; ok {
-		t.Errorf("a bare label's server is in the Run env: %v", fake.spec.Env)
 	}
 	// Each server as reconcile made it: the recipe's own value wins for web.
 	if got := fake.patched["web"]; got["DUDE_SERVER_URL_API"] != "http://localhost:4000" || got["DUDE_SERVER_URL_WEB"] != urls["DUDE_SERVER_URL_WEB"] {
