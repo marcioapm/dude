@@ -776,7 +776,9 @@ row held by a follower. Keep the lock order.
   (`completeHostname`). A server lux reports only a bare label for gets none:
   dude never guesses lux's suffix. `reconcileServers` creates the missing
   servers first, then PATCHes each with the URLs (a recipe's own value of one
-  wins).
+  wins), and returns them: `submitWoken` also puts them in the new Run's
+  `spec.Env`, as of that submit (a resume keeps the spec's env; lux puts a
+  server's own env over the Run's, so the recipe's value still wins there).
   Every preview's spec (`Previews.spec`) has `DUDE_PREVIEW=1`
   (`servers.PreviewEnv`) in its env, beside a nested one's `XDG_DATA_HOME`;
   an agent's never does.

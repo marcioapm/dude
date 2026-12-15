@@ -487,6 +487,18 @@ siblings are still told its URL. A recipe that sets a `DUDE_SERVER_URL_*`
 itself keeps its own value. An old-style preview (no preview domain) and a
 task's own Run get none.
 
+The same `DUDE_SERVER_URL_*` vars are in the Run env of every Run a
+wakeable preview submits (its first wake, and each new Run that replaces
+one), so init, exec sessions and any other process of the preview see them
+too, not only its servers. They are the addresses as of that submit: the
+servers already exist then (made on declare, and made what the recipes say
+just before the submit), so every one with an address is there. A wake that
+resumes the Run keeps its env (lux keeps the submitted spec), so a server
+added or removed since shows up there only in the next new Run, while each
+server's own env is made right at every wake as above. A server's own env
+is over the Run's, so a recipe that sets a `DUDE_SERVER_URL_*` still wins
+for that server; init and exec sessions see dude's value.
+
 Every orchestrator follows the feed; each event is applied once, keyed in
 the database, and a wake is acted on by one orchestrator. The feed's
 position is kept in `lux_feed`: the highest event id whose lux time is

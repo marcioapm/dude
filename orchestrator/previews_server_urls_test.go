@@ -311,3 +311,32 @@ func TestARelativePreviewWithBareLabelsSetsNoServerURLs(t *testing.T) {
 	w.until("api started", func() bool { return w.lux.ServerEnv(luxRun, "api") != nil })
 	w.startedWithURLs(luxRun, map[string]string{}, "web", "api")
 }
+
+// The woken preview's Run carries the same URLs in its own env, beside
+// DUDE_PREVIEW=1, so init and exec sessions see them too; a server whose
+// recipe sets one of them itself still starts with the recipe's value, as
+// lux puts a server's own env over the Run's.
+func TestAWokenPreviewsRunEnvCarriesTheURLs(t *testing.T) {
+	w := newWorld(t)
+	w.wakeable()
+	w.luxsWakeTimeout()
+	w.recipe("web", 3000, "npm run dev", "", nil, true)
+	w.recipe("api", 4000, "go run .", "api", nil, true)
+	w.editRecipe("web", "npm run dev", `[{"name":"PORT","value":"1"},{"name":"DUDE_SERVER_URL_API","value":"http://localhost:4000"}]`)
+	_, runID := w.declare()
+	urls := w.luxURLs(runID, "web", "api")
+	w.open(w.serverID(runID, "web"))
+	luxRun := w.luxRuns()[0]
+	spec := submitted(t, luxRun)
+	if got := serverURLVars(spec.Env); !maps.Equal(got, urls) || spec.Env["DUDE_PREVIEW"] != "1" {
+		t.Errorf("the Run's env is %v; want DUDE_PREVIEW=1 and %v", spec.Env, urls)
+	}
+	w.until("api started", func() bool { return w.lux.ServerEnv(luxRun.ID, "api") != nil })
+	if got := w.lux.ServerEnv(luxRun.ID, "web")["DUDE_SERVER_URL_API"]; got != "http://localhost:4000" {
+		t.Errorf("web started with DUDE_SERVER_URL_API = %q; want the recipe's over the Run's", got)
+	}
+	w.startedWithURLs(luxRun.ID, urls, "api")
+	if got := w.lux.ServerEnv(luxRun.ID, "api")["DUDE_PREVIEW"]; got != "1" {
+		t.Errorf("api started with DUDE_PREVIEW = %q", got)
+	}
+}

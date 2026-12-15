@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -330,7 +331,7 @@ func agentWakes(actorType string) bool { return actorType == ledger.ActorAgent }
 // waking when a wake was asked for meanwhile (agentWakes, a URL's request):
 // wake_wanted_at is kept, and the next sweep wakes it.
 func (p *Previews) createServers(ctx context.Context, r wakeRun) error {
-	if done, err := p.reconcileServers(ctx, r); err != nil || done {
+	if done, _, err := p.reconcileServers(ctx, r); err != nil || done {
 		return err
 	}
 	return p.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
@@ -568,7 +569,7 @@ func (p *Previews) wakeClaimed(ctx context.Context, r wakeRun) error {
 				// Never runs again: a new one below.
 			default:
 				// On its way up or running already: its servers come with it.
-				if done, err := p.reconcileServers(ctx, r); err != nil || done {
+				if done, _, err := p.reconcileServers(ctx, r); err != nil || done {
 					return err
 				}
 				if err := p.attachAll(ctx, r, r.LuxRunID); err != nil {
@@ -661,7 +662,7 @@ func (p *Previews) resumeWoken(ctx context.Context, r wakeRun, lr lux.Run) error
 		_ = p.releaseWake(ctx, r, 5*time.Second)
 		return err
 	}
-	if done, err := p.reconcileServers(ctx, r); err != nil || done {
+	if done, _, err := p.reconcileServers(ctx, r); err != nil || done {
 		return err
 	}
 	// Attached before the resume, so lux starts them on its placement. A
@@ -868,9 +869,19 @@ func (p *Previews) submitWoken(ctx context.Context, r wakeRun) error {
 		_ = p.releaseWake(ctx, r, 5*time.Second)
 		return err
 	}
-	if done, err := p.reconcileServers(ctx, r); err != nil || done {
+	done, urls, err := p.reconcileServers(ctx, r)
+	if err != nil || done {
 		return err
 	}
+	// The servers exist by now (made on declare, made what the recipes say
+	// just above), so every process of the Run, init and exec sessions
+	// included, is told their addresses too. The Run's env holds them as of
+	// this submit: a resume keeps the submitted spec, so a later wake that
+	// resumes this Run leaves them as they were here, while each server's
+	// own env (reconcileServers) is made right at every wake. lux gives a
+	// server's process the Run's env with the server's own over it, so a
+	// recipe's own DUDE_SERVER_URL_* still wins for its server.
+	maps.Copy(spec.Env, urls)
 	spec.Workload.Servers = nil
 	spec.Labels["dude.preview"] = r.ID
 	// Submitted only while the wake is this orchestrator's: one whose claim
