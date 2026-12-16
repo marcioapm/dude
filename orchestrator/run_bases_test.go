@@ -62,6 +62,25 @@ func TestAConductorsChildStartsFromThePullRequestsHeadAfterGitHubUpdatedIt(t *te
 	}
 }
 
+// So does each Run of a cohort the conductor starts together.
+func TestACohortStartsFromThePullRequestsHeadAfterGitHubUpdatedIt(t *testing.T) {
+	w, task, merged, _ := updatedUnderTheDelivery(t)
+	w.onModel("qa_browser", "fake/scripted")
+	w.onModel("investigator", "fake/scripted")
+	out := w.must(task, "start_agents", `{"key":"pair","runs":[{"profile":"qa_browser","prompt":"Test it."},
+		{"profile":"investigator","prompt":"Look at it."}]}`)
+	runs, _ := out["runs"].([]any)
+	if len(runs) != 2 {
+		t.Fatalf("start_agents: %v", out)
+	}
+	for _, r := range runs {
+		child, _ := r.(map[string]any)["runId"].(string)
+		if got := w.childBases(child); len(got) != 1 || got["target"] != merged {
+			t.Errorf("cohort member %s base_refs %v, want target at %s", child, got, merged)
+		}
+	}
+}
+
 // The commit a caller names still wins over the pull request's head: a
 // verification of the head from before GitHub's merge checks that commit.
 func TestAChildsExplicitBaseWinsOverThePullRequestsHead(t *testing.T) {
