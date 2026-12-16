@@ -21,6 +21,10 @@ const (
 	// tried on a transient failure: a provider's outage of hours, not a
 	// count shared with deliveries, where a person is waiting.
 	noticeWindow = 6 * time.Hour
+	// cardPendingWait is how long a task's started notice waits before
+	// looking again for its card post still retrying: long enough that
+	// many such notices in a provider's outage don't crowd noticeBatch.
+	cardPendingWait = 30 * time.Second
 )
 
 type dueNotice struct {
@@ -150,7 +154,7 @@ func (s *Service) postNotice(ctx context.Context, d dueNotice) (bool, error) {
 			// The initial post can still retry. Recheck without consuming a
 			// provider attempt; after the notice window use the plain reply.
 			_, err = tx.Exec(ctx, `UPDATE chat_notices SET next_attempt_at = now() + $2::interval WHERE id = $1`,
-				n.ID, retryBackoff(0, 0).String())
+				n.ID, cardPendingWait.String())
 			return err
 		}); err != nil {
 			return false, err

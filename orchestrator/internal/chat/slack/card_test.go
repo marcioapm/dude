@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/marciomartins/dude/orchestrator/internal/chat"
 )
@@ -122,5 +123,35 @@ func TestACardUpdatesToOneLine(t *testing.T) {
 	if len(u) != 1 || u[0].Text != "Discarded by Márcia" || strings.Contains(string(u[0].Blocks), "actions") ||
 		!strings.Contains(string(u[0].Blocks), "Discarded by Márcia") {
 		t.Fatalf("updates %+v", u)
+	}
+}
+
+// A line whose escaping alone takes it past a section's limit is clipped
+// on its escaped text, never inside an entity: within the limit, its last
+// whole entity kept and a partial one dropped before the ellipsis.
+func TestACardLineClipsOnItsEscapedTextAndKeepsEntitiesWhole(t *testing.T) {
+	const limit = 3000
+	for _, tc := range []struct {
+		name, line, suffix string
+	}{
+		// 601 runes, 3005 once escaped: clipped after the 599th whole &amp;.
+		{"ampersands", strings.Repeat("&", 601), "&amp;…"},
+		// limit-3 runes ending in &: its &amp; would end past the limit.
+		{"trailing ampersand", strings.Repeat("x", limit-4) + "&", "x…"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := postedCard(t, chat.Card{Lines: []string{tc.line}})
+			got := textOf(blocks[0])
+			if n := utf8.RuneCountInString(got); n > limit {
+				t.Fatalf("%d runes, over %d", n, limit)
+			}
+			if !strings.HasSuffix(got, tc.suffix) {
+				t.Errorf("ends %q, not %q", got[max(0, len(got)-12):], tc.suffix)
+			}
+			body := strings.TrimSuffix(got, "…")
+			if strings.Count(body, "&") != strings.Count(body, "&amp;") {
+				t.Errorf("a partial entity in %q", got[max(0, len(got)-12):])
+			}
+		})
 	}
 }

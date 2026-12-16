@@ -2,7 +2,6 @@ package chat_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -503,27 +502,83 @@ func TestChatTaskCardPendingPostConvergesWithoutStartedReply(t *testing.T) {
 	}
 }
 
-func TestChatTaskCardFailedOrExpiredPendingPostFallsBack(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		t.Run(fmt.Sprint(expired), func(t *testing.T) {
-			w := setup(t)
-			c := w.filedTask("Eli", "Exports time out.")
-			if expired {
-				w.exec(`UPDATE chat_requests SET question_message_id = NULL, replied_at = NULL,
-					effects = jsonb_set(effects, '{0,done}', 'false'::jsonb) WHERE id = $1`, c.request)
-			} else {
-				w.exec(`UPDATE chat_requests SET question_message_id = NULL,
-					effects = jsonb_set(effects, '{0,failed}', '"invalid_blocks"'::jsonb) WHERE id = $1`, c.request)
-			}
-			w.move(c.subject, "running", "implementing")
-			if expired {
-				w.exec(`UPDATE chat_notices SET created_at = now() - interval '7 hours' WHERE task_id = $1`, c.subject)
-			}
-			w.postNotices()
-			if got := w.threadNotices("C1", c.root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
-				t.Fatalf("fallback replies: %q", got)
-			}
-		})
+// unpostedCardTask is a task filed from Eli's mention whose card post
+// failed once with code, then started from outside Slack (the web) and
+// moved to running: its task, root and request.
+func (w *world) unpostedCardTask(code string) (task, root, request string) {
+	w.t.Helper()
+	w.model.queue(answer(map[string]any{"route": "task", "confidence": 0.92, "reasoning": "r", "project": "BIL", "epic": "Exports",
+		"title": "Fix the export timeout", "goal": "g"}))
+	w.fake.FailNext("chat.postMessage", code)
+	root, _ = w.receive("Eli", "C1", "", "please fix the export timeout")
+	w.once()
+	if err := w.owner.QueryRow(w.ctx, `SELECT id, result_id FROM chat_requests WHERE thread_id = $1 AND question_message_id IS NULL`, root).
+		Scan(&request, &task); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := w.svc.DB.InOrg(w.ctx, w.org, func(tx pgx.Tx) error {
+		_, err := delivery.StartTx(w.ctx, tx, w.svc.Starter, delivery.StartInput{Org: w.org, TaskID: task, How: delivery.HowDeliver,
+			Writer: delivery.Writer{ActorType: "person", ActorID: w.people["Márcia"][0], Person: w.people["Márcia"][0]}})
+		return err
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+	w.move(task, "running", "implementing")
+	return task, root, request
+}
+
+// A card post still retrying holds the started notice back, but only for
+// the notice window: past it the notice is posted as a plain reply even
+// though the card was never posted.
+func TestChatTaskCardExpiredPendingPostFallsBack(t *testing.T) {
+	w := setup(t)
+	task, root, request := w.unpostedCardTask("ratelimited")
+	pending := func() bool {
+		return w.count(`SELECT count(*) FROM chat_requests WHERE id = $1 AND question_message_id IS NULL AND replied_at IS NULL
+			AND EXISTS (SELECT 1 FROM jsonb_array_elements(effects) e WHERE e->>'kind' = 'reply' AND e ? 'card'
+			  AND e->>'done' IS DISTINCT FROM 'true')`, request) == 1
+	}
+	if !pending() {
+		t.Fatal("the card post is not pending")
+	}
+	// Fresh: the notice waits for the card, without spending an attempt.
+	w.postNotices()
+	if got := w.threadNotices("C1", root); len(got) != 0 {
+		t.Fatalf("a fresh notice did not wait: %q", got)
+	}
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND kind = 'started' AND attempts = 0 AND posted_at IS NULL
+		AND gave_up_at IS NULL AND next_attempt_at > now()`, task); n != 1 {
+		t.Fatal("the fresh notice is not waiting")
+	}
+	// Past the notice window, the card post still unfinished: a plain reply.
+	w.exec(`UPDATE chat_notices SET created_at = now() - interval '7 hours', next_attempt_at = now() WHERE task_id = $1`, task)
+	w.postNotices()
+	if got := w.threadNotices("C1", root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
+		t.Fatalf("fallback replies: %q", got)
+	}
+	if !pending() {
+		t.Error("the card post was finished meanwhile")
+	}
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND kind = 'started' AND posted_at IS NOT NULL`, task); n != 1 {
+		t.Error("the expired notice is not settled")
+	}
+}
+
+// A card post Slack refused for good does not hold the started notice:
+// it is posted as a plain reply at once.
+func TestChatTaskCardFailedPostFallsBack(t *testing.T) {
+	w := setup(t)
+	task, root, request := w.unpostedCardTask("invalid_blocks")
+	if n := w.count(`SELECT count(*) FROM chat_requests WHERE id = $1 AND question_message_id IS NULL AND replied_at IS NOT NULL
+		AND effects->0->>'kind' = 'reply' AND effects->0->>'done' = 'true' AND effects->0->>'failed' LIKE '%invalid_blocks%'`, request); n != 1 {
+		t.Fatal("the card post did not fail for good")
+	}
+	w.postNotices()
+	if got := w.threadNotices("C1", root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
+		t.Fatalf("fallback replies: %q", got)
+	}
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND kind = 'started' AND posted_at IS NOT NULL`, task); n != 1 {
+		t.Error("the notice is not settled")
 	}
 }
 
