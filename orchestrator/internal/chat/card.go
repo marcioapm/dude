@@ -612,6 +612,20 @@ func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb s
 			return false, nil, "", errors.New("chat: no starter to start a task with")
 		}
 		started := false
+		// Every task it acts on locked first, each delivery then task row
+		// (LockEscalationTx, the web's order), by id: StartTx may take a
+		// shared lock after a task's row (HoldBranchTx's repository row), so
+		// no other task's row is waited for while holding one.
+		ids := make([]string, 0, len(todo))
+		for _, t := range todo {
+			ids = append(ids, t.ID)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			if _, _, err := delivery.LockEscalationTx(ctx, tx, id); err != nil {
+				return false, nil, "", err
+			}
+		}
 		// Those that can start now first: the rest wait on them.
 		for _, t := range todo {
 			if len(t.Blockers) > 0 {

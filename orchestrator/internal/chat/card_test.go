@@ -851,3 +851,73 @@ func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
 		t.Errorf("Márcia was told %q", got)
 	}
 }
+
+// Start the epic holds a repository's row once it starts a task that took
+// over a branch there (HoldBranchTx); a web Start of another of its tasks
+// holds that task's delivery and row and then wants the same repository.
+// Start the epic locks every task it acts on first, before any such lock:
+// it waits for the web's holding no lock the web needs. Neither is a
+// deadlock victim, and the epic starts at its first attempt.
+func TestChatEpicCardStartWaitsForAWebStartWithoutDeadlock(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	first, second := w.epicTask(c, 1), w.epicTask(c, 2)
+	w.exec(`INSERT INTO repositories (id, organization_id, project_id, name, url) VALUES ('repo_epic', $1, $2, 'example', 'https://github.com/acme/example')`,
+		w.org, w.project)
+	w.exec(`INSERT INTO task_sources (task_id, organization_id, repository_id, kind, head_branch, base_branch, mode)
+		VALUES ($1, $2, 'repo_epic', 'branch', 'feature/measure', 'main', 'continue')`, first, w.org)
+	conn, err := pgx.Connect(w.ctx, w.owner.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(w.ctx)
+	swept := make(chan error, 1)
+	if err := db.InOrgOn(w.ctx, conn, w.org, func(tx pgx.Tx) error {
+		// A web Start of the second task: its delivery and row (StartTx's
+		// order), then, below, its source's repository (HoldBranchTx).
+		if _, _, err := delivery.LockEscalationTx(w.ctx, tx, second); err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, w.people["Eli"][1], "card:start_epic:"+c.request))
+		body := []byte(url.Values{"payload": {string(raw)}}.Encode())
+		req, _ := fakeslack.SignedRequest("http://x/", signingSecret, "application/x-www-form-urlencoded", body, time.Now())
+		if _, err := w.svc.Receive(w.ctx, "slack", true, req.Header, body); err != nil {
+			return err
+		}
+		go func() {
+			_, err := w.svc.Sweep(w.ctx)
+			w.svc.Wait()
+			swept <- err
+		}()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var n int
+			if err := w.owner.QueryRow(w.ctx, `SELECT count(*) FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))`,
+				conn.PgConn().PID()).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("Start the epic never waited on the web's Start")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := delivery.HolderUnderLockTx(w.ctx, tx, "repo_epic", "feature/other", second, ""); err != nil {
+			return fmt.Errorf("the web's repository lock: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-swept; err != nil {
+		t.Fatal(err)
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1`, first); n != 1 {
+		t.Errorf("%d deliveries of the ready task after the first attempt", n)
+	}
+	if n := w.count(`SELECT count(*) FROM task_auto_starts WHERE task_id = $1`, second); n != 1 {
+		t.Errorf("the blocked task is not set to start")
+	}
+}
