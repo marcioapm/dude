@@ -76,22 +76,14 @@ func cardBlocks(c chat.Card) []any {
 		sections(lines)
 	}
 	if len(c.Lines) > 0 {
-		lines := make([]string, len(c.Lines))
-		for i, l := range c.Lines {
-			lines[i] = mrkdwnEscape(l)
-		}
-		sections(lines)
+		sections(escapeAll(c.Lines))
 	}
 	if c.State != "" {
 		out = append(out, section(clipCardText(mrkdwnEscape(c.State), cardSectionMax, true)))
 	}
 	if len(c.Context) > 0 {
-		parts := make([]string, len(c.Context))
-		for i, p := range c.Context {
-			parts[i] = mrkdwnEscape(p)
-		}
 		out = append(out, map[string]any{"type": "context", "elements": []any{
-			map[string]any{"type": "mrkdwn", "text": clipCardText(strings.Join(parts, " · "), cardSectionMax, true)}}})
+			map[string]any{"type": "mrkdwn", "text": clipCardText(strings.Join(escapeAll(c.Context), " · "), cardSectionMax, true)}}})
 	}
 	var buttons []any
 	for _, b := range c.Buttons {
@@ -128,6 +120,14 @@ func cardBlocks(c chat.Card) []any {
 	}
 	if len(out) == 0 {
 		out = append(out, section(" "))
+	}
+	return out
+}
+
+func escapeAll(words []string) []string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		out[i] = mrkdwnEscape(w)
 	}
 	return out
 }
