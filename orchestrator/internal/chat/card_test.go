@@ -388,6 +388,12 @@ func TestChatTaskCardStopStopsTheTask(t *testing.T) {
 	}
 	w.press("Eli", c, "start")
 	w.move(c.subject, "running", "implementing")
+	// A stale Discard action cannot close an already started task.
+	updates := len(w.fake.Updates())
+	w.press("Eli", c, "discard")
+	if len(w.fake.Updates()) != updates || w.one(`SELECT COALESCE(resolution::text, '') FROM tasks WHERE id = $1`, c.subject) != "" {
+		t.Fatal("Discard changed an already started task")
+	}
 	w.press("Márcia", c, "stop")
 	if s := w.one(`SELECT status::text FROM tasks WHERE id = $1`, c.subject); s != "aborted" {
 		t.Fatalf("status %s", s)
@@ -526,6 +532,48 @@ func TestChatEpicCardStartStartsTheUnblockedAndAutoStartsTheRest(t *testing.T) {
 	}
 	if got := w.ephemeralsTo("Eli"); len(got) != 0 {
 		t.Errorf("Eli was told %q", got)
+	}
+}
+
+func TestChatEpicStartReplacesTalkButKeepsDeliver(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	w.exec(`INSERT INTO task_auto_starts (task_id, organization_id, how, set_by_person)
+		SELECT id, organization_id, CASE WHEN number = 2 THEN 'deliver' ELSE 'talk' END, $2
+		FROM tasks WHERE epic_id = $1 AND number IN (2, 3)`, c.subject, w.people["Eli"][0])
+	generation := func(number int) string {
+		return w.one(`SELECT a.generation::text FROM task_auto_starts a JOIN tasks t ON t.id = a.task_id WHERE t.epic_id = $1 AND number = $2`, c.subject, number)
+	}
+	keep, replace := generation(2), generation(3)
+	w.press("Gus", c, "start_epic")
+	if generation(2) != keep || generation(3) != replace || len(w.fake.Updates()) != 0 ||
+		w.count(`SELECT count(*) FROM workflow_runs r JOIN tasks t ON t.id = r.task_id WHERE t.epic_id = $1`, c.subject) != 0 {
+		t.Fatal("non-owner changed the epic")
+	}
+	w.press("Márcia", c, "start_epic")
+	if generation(2) != keep || generation(3) == replace ||
+		w.count(`SELECT count(*) FROM task_auto_starts a JOIN tasks t ON t.id = a.task_id
+			WHERE t.epic_id = $1 AND a.how = 'deliver' AND a.set_by_person = $2 AND t.number = 3`, c.subject, w.people["Márcia"][0]) != 1 ||
+		w.count(`SELECT count(*) FROM workflow_runs r JOIN tasks t ON t.id = r.task_id WHERE t.epic_id = $1 AND number = 1`, c.subject) != 1 {
+		t.Fatal("admin Start should keep Deliver, replace Talk, and start the ready task")
+	}
+}
+
+func TestChatEpicStartRollsBackOnUnstartableDependent(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	w.exec(`INSERT INTO tasks (id, organization_id, project_id, number, title, status) VALUES ('wi_never', $1, $2, 40, 'Never merges', 'done')`, w.org, w.project)
+	w.exec(`INSERT INTO task_relations (organization_id, from_task_id, to_task_id, kind, created_by_person)
+		SELECT $1, 'wi_never', id, 'blocks', $3 FROM tasks WHERE epic_id = $2 AND number = 3`, w.org, c.subject, w.people["Eli"][0])
+	w.press("Eli", c, "start_epic")
+	if got := w.ephemeralsTo("Eli"); len(got) != 1 || !strings.Contains(got[0], "BIL-40") {
+		t.Fatalf("expected blocker refusal, got %q", got)
+	}
+	if n := w.count(`SELECT count(*) FROM tasks t WHERE t.epic_id = $1 AND (
+		EXISTS (SELECT 1 FROM workflow_runs r WHERE r.task_id = t.id) OR
+		EXISTS (SELECT 1 FROM task_auto_starts a WHERE a.task_id = t.id) OR
+		EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND event_type IN ('task.auto_start_set', 'task.decider_changed')))`, c.subject); n != 0 || len(w.fake.Updates()) != 0 {
+		t.Fatalf("refusal left changes to %d tasks or edited the card", n)
 	}
 }
 

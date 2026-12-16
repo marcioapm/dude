@@ -18,8 +18,9 @@ func (r AutoStartRefusal) Error() string { return r.Msg }
 // SetAutoStartTx sets a not-started, blocked task to start by itself once
 // its blockers merge, as how (HowDeliver or HowTalk), for person: what the
 // web's PUT /v1/tasks/{id}/auto-start writes (apps/control-plane
-// relations.ts setAutoStart), with its events and its Chat line. Who may
-// is the caller's to check (the task's owner).
+// relations.ts setAutoStart), with its events and its Chat line. This is a
+// policy-neutral internal write. Slack permits the owner or an org admin;
+// the web/CLI setter permits the owner or an unowned task, without admin bypass.
 func SetAutoStartTx(ctx context.Context, tx pgx.Tx, org, taskID, how string, w Writer) error {
 	var projectID, key, status string
 	if err := tx.QueryRow(ctx, `SELECT t.project_id, p.key_prefix || '-' || t.number, t.status::text FROM tasks t

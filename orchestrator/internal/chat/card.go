@@ -214,7 +214,8 @@ func (s *Service) taskCard(f taskFacts, request, slug string, confidence *float6
 // epicTaskFacts is one of an epic's tasks as its card says it.
 type epicTaskFacts struct {
 	ID, Key, Title, Status, Resolution, OwnerID, OwnerName, ClosedBy string
-	Live, AutoStart                                                  bool
+	Live                                                             bool
+	AutoStartHow                                                     string
 	// Its open blockers, by key.
 	Blockers []string
 }
@@ -241,7 +242,7 @@ func loadEpicFacts(ctx context.Context, tx pgx.Tx, epicID string) (epicFacts, er
 	rows, err := tx.Query(ctx, `SELECT t.id, p.key_prefix || '-' || t.number, t.title, t.status::text, COALESCE(t.resolution::text, ''),
 			COALESCE(o.id, ''), COALESCE(o.name, ''), COALESCE(cb.name, ''),
 			EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = t.id AND w.workflow_type = $2 AND w.status IN ('running', 'waiting')),
-			EXISTS (SELECT 1 FROM task_auto_starts a WHERE a.task_id = t.id),
+			COALESCE((SELECT a.how FROM task_auto_starts a WHERE a.task_id = t.id), ''),
 			ARRAY(SELECT b.key FROM task_blocked_by(t.id) b ORDER BY b.key)
 		FROM tasks t JOIN projects p ON p.id = t.project_id
 		LEFT JOIN people o ON o.id = `+delivery.TaskOwnerOf+`
@@ -270,7 +271,7 @@ func (f epicFacts) state() cardState {
 		case cardStarted:
 			started = true
 		}
-		started = started || t.AutoStart
+		started = started || t.AutoStartHow != ""
 	}
 	switch {
 	case len(f.Tasks) > 0 && closed == len(f.Tasks):
@@ -337,7 +338,7 @@ func epicTaskWords(t epicTaskFacts, epic cardState) string {
 	if len(t.Blockers) == 0 {
 		return "ready to start"
 	}
-	if epic == cardStarted || t.AutoStart {
+	if epic == cardStarted || t.AutoStartHow != "" {
 		return "starts after " + strings.Join(t.Blockers, ", ")
 	}
 	return "after " + strings.Join(t.Blockers, ", ")
@@ -610,7 +611,7 @@ func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb s
 			started = true
 		}
 		for _, t := range todo {
-			if len(t.Blockers) == 0 || t.AutoStart {
+			if len(t.Blockers) == 0 || t.AutoStartHow == delivery.HowDeliver {
 				continue
 			}
 			if err := delivery.SetAutoStartTx(ctx, tx, org, t.ID, delivery.HowDeliver, who.writer()); err != nil {
