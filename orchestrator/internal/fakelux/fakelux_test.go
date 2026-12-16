@@ -318,15 +318,10 @@ func TestClosingTheFakeReleasesGatedInput(t *testing.T) {
 	if err := c.Input(context.Background(), run.ID, lux.InputRequest{Text: "more", RequestID: "req_1"}); err != nil {
 		t.Fatal(err)
 	}
-	// The fake can answer the POST before its gated worker goroutine runs,
-	// so poll for it instead of counting once.
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		n := inputWorkers()
-		if n == 1 {
-			break
-		}
+	// The fake can answer the POST before its gated worker runs, so poll.
+	for deadline := time.Now().Add(2 * time.Second); inputWorkers() != 1; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d gated workers, want 1", n)
+			t.Fatalf("%d gated workers, want 1", inputWorkers())
 		}
 	}
 	fake.Close()
