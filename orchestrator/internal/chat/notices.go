@@ -199,11 +199,10 @@ func (s *Service) editCardNotice(ctx context.Context, d dueNotice, p Provider, i
 		s.log().Warn("a chat card's edit failed; trying again", "notice", n.ID, "attempt", n.Attempts+1, "in", wait, "error", err)
 		return false, s.settleNotice(ctx, d.Org, n, "", err, wait)
 	}
+	s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
 	if !strings.HasSuffix(err.Error(), ": message_not_found") {
-		s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
 		return true, s.settleNotice(ctx, d.Org, n, "", err, 0)
 	}
-	s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
 	settle := context.WithoutCancel(ctx)
 	return true, s.DB.InOrg(settle, d.Org, func(tx pgx.Tx) error {
 		_, err := tx.Exec(settle, `UPDATE chat_notices SET attempts = attempts + 1, last_error = $2, gave_up_at = now() WHERE id = $1`,

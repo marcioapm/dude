@@ -3,6 +3,7 @@ package chat_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -885,32 +886,24 @@ func waitSwept(t *testing.T, swept <-chan error) {
 	}
 }
 
-// A web Close of one of the epic's tasks, holding its locks before the
-// org's task_relations lock, while the epic's Discard runs: the Discard
-// closed the task before it in a transaction of its own and committed, so
-// it waits for the web's holding nothing the web needs. Neither is a
-// deadlock victim, and every task ends closed.
-func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
-	w := setup(t)
-	c := w.filedEpic("Márcia")
-	second := w.epicTask(c, 2)
+// pressWhileHeld is name pressing the card's button verb while a web
+// transaction on another connection holds what hold locks: the click is
+// received and swept in the background, and once the sweep waits on that
+// transaction (waited names it, should it never), then runs in it before
+// it commits. It returns when the sweep is done.
+func (w *world) pressWhileHeld(c card, name, verb, waited string, hold, then func(tx pgx.Tx) error) {
+	w.t.Helper()
 	conn, err := pgx.Connect(w.ctx, w.owner.Config().ConnString())
 	if err != nil {
-		t.Fatal(err)
+		w.t.Fatal(err)
 	}
 	defer conn.Close(w.ctx)
-	var web pgx.Tx
 	swept := make(chan error, 1)
 	if err := db.InOrgOn(w.ctx, conn, w.org, func(tx pgx.Tx) error {
-		web = tx
-		// What CloseTx locks before the task_relations lock (StopAllTx).
-		if _, err := delivery.LockLiveWorkTx(w.ctx, tx, second); err != nil {
+		if err := hold(tx); err != nil {
 			return err
 		}
-		if _, _, err := delivery.LockEscalationTx(w.ctx, tx, second); err != nil {
-			return err
-		}
-		raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, w.people["Márcia"][1], "card:discard:"+c.request))
+		raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, w.people[name][1], "card:"+verb+":"+c.request))
 		body := []byte(url.Values{"payload": {string(raw)}}.Encode())
 		req, _ := fakeslack.SignedRequest("http://x/", signingSecret, "application/x-www-form-urlencoded", body, time.Now())
 		if _, err := w.svc.Receive(w.ctx, "slack", true, req.Header, body); err != nil {
@@ -921,7 +914,6 @@ func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
 			w.svc.Wait()
 			swept <- err
 		}()
-		// The Discard waits on the web's locks.
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			var n int
@@ -933,19 +925,40 @@ func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("the Discard never waited on the web's Close")
+				return errors.New(waited)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		return then(tx)
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+	waitSwept(w.t, swept)
+}
+
+// A web Close of one of the epic's tasks, holding its locks before the
+// org's task_relations lock, while the epic's Discard runs: the Discard
+// closed the task before it in a transaction of its own and committed, so
+// it waits for the web's holding nothing the web needs. Neither is a
+// deadlock victim, and every task ends closed.
+func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	second := w.epicTask(c, 2)
+	w.pressWhileHeld(c, "Márcia", "discard", "the Discard never waited on the web's Close", func(tx pgx.Tx) error {
+		// What CloseTx locks before the task_relations lock (StopAllTx).
+		if _, err := delivery.LockLiveWorkTx(w.ctx, tx, second); err != nil {
+			return err
+		}
+		_, _, err := delivery.LockEscalationTx(w.ctx, tx, second)
+		return err
+	}, func(web pgx.Tx) error {
 		if _, err := delivery.CloseTx(w.ctx, web, w.org, delivery.CloseInput{TaskID: second, Resolution: delivery.ResolutionWontDo,
 			Actor: delivery.Actor{ActorType: "person", ActorID: w.people["Eli"][0], Person: w.people["Eli"][0], Name: "Eli"}}); err != nil {
 			return fmt.Errorf("the web's Close: %w", err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	waitSwept(t, swept)
+	})
 	// Handled at its first attempt: no retry of a deadlock victim.
 	if r := w.one(`SELECT string_agg(number || ':' || COALESCE(resolution::text, '') || ':' || COALESCE(closed_by, ''), ',' ORDER BY number)
 		FROM tasks WHERE epic_id = $1`, c.subject); r != fmt.Sprintf("1:wont_do:%[1]s,2:wont_do:%[2]s,3:wont_do:%[1]s", w.people["Márcia"][0], w.people["Eli"][0]) {
@@ -970,52 +983,17 @@ func TestChatEpicCardStartWaitsForAWebStartWithoutDeadlock(t *testing.T) {
 		w.org, w.project)
 	w.exec(`INSERT INTO task_sources (task_id, organization_id, repository_id, kind, head_branch, base_branch, mode)
 		VALUES ($1, $2, 'repo_epic', 'branch', 'feature/measure', 'main', 'continue')`, first, w.org)
-	conn, err := pgx.Connect(w.ctx, w.owner.Config().ConnString())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(w.ctx)
-	swept := make(chan error, 1)
-	if err := db.InOrgOn(w.ctx, conn, w.org, func(tx pgx.Tx) error {
+	w.pressWhileHeld(c, "Eli", "start_epic", "Start the epic never waited on the web's Start", func(tx pgx.Tx) error {
 		// A web Start of the second task: its delivery and row (StartTx's
 		// order), then, below, its source's repository (HoldBranchTx).
-		if _, _, err := delivery.LockEscalationTx(w.ctx, tx, second); err != nil {
-			return err
-		}
-		raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, w.people["Eli"][1], "card:start_epic:"+c.request))
-		body := []byte(url.Values{"payload": {string(raw)}}.Encode())
-		req, _ := fakeslack.SignedRequest("http://x/", signingSecret, "application/x-www-form-urlencoded", body, time.Now())
-		if _, err := w.svc.Receive(w.ctx, "slack", true, req.Header, body); err != nil {
-			return err
-		}
-		go func() {
-			_, err := w.svc.Sweep(w.ctx)
-			w.svc.Wait()
-			swept <- err
-		}()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			var n int
-			if err := w.owner.QueryRow(w.ctx, `SELECT count(*) FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))`,
-				conn.PgConn().PID()).Scan(&n); err != nil {
-				return err
-			}
-			if n > 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("Start the epic never waited on the web's Start")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		_, _, err := delivery.LockEscalationTx(w.ctx, tx, second)
+		return err
+	}, func(tx pgx.Tx) error {
 		if _, err := delivery.HolderUnderLockTx(w.ctx, tx, "repo_epic", "feature/other", second, ""); err != nil {
 			return fmt.Errorf("the web's repository lock: %w", err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	waitSwept(t, swept)
+	})
 	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1`, first); n != 1 {
 		t.Errorf("%d deliveries of the ready task after the first attempt", n)
 	}
