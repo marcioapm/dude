@@ -311,22 +311,37 @@ func TestCloseCancelsDelayedStop(t *testing.T) {
 // closes: no worker outlives it.
 func TestClosingTheFakeReleasesGatedInput(t *testing.T) {
 	fake := New("", "k", func(map[string]any) Behaviour { return Behaviour{Reply: "Done."} })
+	t.Cleanup(fake.Close)
 	fake.InputGate = make(chan struct{})
 	c, run := submitRun(t, fake)
 	awaitRun(t, fake, run.ID, "the first turn never ended", func(r *Run) bool { return r.turnsEnded == 1 })
+	// Drain workers released by prior tests before taking the baseline.
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		n := inputWorkers()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d gated workers before Input, want 0", n)
+		}
+	}
+	base := inputWorkers()
 	if err := c.Input(context.Background(), run.ID, lux.InputRequest{Text: "more", RequestID: "req_1"}); err != nil {
 		t.Fatal(err)
 	}
-	// The fake answers the POST before its gated worker goroutine is
-	// scheduled, so wait for the worker rather than counting at once.
-	for deadline := time.Now().Add(2 * time.Second); inputWorkers() != 1; time.Sleep(10 * time.Millisecond) {
+	// The fake can answer the POST before its gated worker goroutine runs,
+	// so poll for it instead of counting once.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		n := inputWorkers()
+		if n == base+1 {
+			break
+		}
 		if time.Now().After(deadline) {
-			fake.Close()
-			t.Fatalf("%d gated workers, want 1", inputWorkers())
+			t.Fatalf("%d gated workers, want %d", n, base+1)
 		}
 	}
 	fake.Close()
-	for deadline := time.Now().Add(2 * time.Second); inputWorkers() > 0; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); inputWorkers() > base; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d gated workers after Close", inputWorkers())
 		}
