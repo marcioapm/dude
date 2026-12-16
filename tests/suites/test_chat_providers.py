@@ -249,7 +249,11 @@ def test_an_epic_route_files_the_epic_and_its_tasks_in_the_backlog(client: ApiCl
         JOIN tasks t ON t.id = r.to_task_id WHERE t.epic_id = %s AND r.kind = 'blocks' ORDER BY t.title""", (epic,))
     assert edges == [{"blocker": "Measure export time", "blocked": "Batch the readings query"},
                      {"blocker": "Measure export time", "blocked": "Stream the CSV response"}]
-    assert wait_until(lambda: [m for m in slack.bot_messages(f"C{team}") if m["Text"].startswith("Opened epic")], message="the reply")
+    [card] = wait_until(lambda: [m for m in slack.bot_messages(f"C{team}") if m["Text"].startswith("Opened epic")], message="the reply")
+    # The epic's card: a line per task, what each waits on, and its buttons.
+    blocks = json.dumps(card["Blocks"], ensure_ascii=False)
+    assert "Measure export time — ready to start" in blocks and "Batch the readings query — after " in blocks, blocks
+    assert '"card_start_epic"' in blocks and '"card_discard"' in blocks and f"epic/{epic}" in blocks, blocks
 
 
 def test_someone_dude_never_linked_is_refused_privately_with_a_connect_button(client: ApiClient, env, owner_dsn: str, org: dict):
