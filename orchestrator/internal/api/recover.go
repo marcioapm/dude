@@ -522,14 +522,8 @@ func endLiveConductorTx(ctx context.Context, tx pgx.Tx, org, projectID, taskID, 
 // quietly or for Deliver's own policy (a person accepted its defaults).
 func (t stoppedTask) decider() string { return wireDecider(&t.State) }
 
-// wireDecider is who decides a delivery, as /stop and /recover say it:
-// conductor for a chatty conductor, policy for a quiet one or Deliver's.
-func wireDecider(st *delivery.State) string {
-	if st.Decider == delivery.DeciderConductor && st.Voice != delivery.VoiceQuiet {
-		return delivery.DeciderConductor
-	}
-	return delivery.DeciderPolicy
-}
+// wireDecider is who decides a delivery, as /stop and /recover say it.
+func wireDecider(st *delivery.State) string { return delivery.WireDecider(st) }
 
 // nextAttempt is who decides a Start over's attempt, asked on the wire as
 // decider: conductor is a chatty conductor; policy a quiet one — every
