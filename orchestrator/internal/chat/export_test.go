@@ -42,7 +42,9 @@ func (s *Service) SetBeforeLinkRead(fn func(ctx context.Context) error) { s.befo
 
 // SetBeforeDiscard sets the hook run before an epic card's Discard closes
 // each task, outside any transaction.
-func (s *Service) SetBeforeDiscard(fn func(ctx context.Context, taskID string) error) { s.beforeDiscard = fn }
+func (s *Service) SetBeforeDiscard(fn func(ctx context.Context, taskID string) error) {
+	s.beforeDiscard = fn
+}
 
 // RequestsKeptDays is how many days a card's buttons work (requestsKept).
 var RequestsKeptDays = int(requestsKept.Hours() / 24)

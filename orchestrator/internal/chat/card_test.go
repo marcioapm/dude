@@ -473,24 +473,7 @@ func TestChatTaskCardEditRetriesTransientlyAndGivesUpOnAGoneCard(t *testing.T) {
 
 func TestChatTaskCardPendingPostConvergesWithoutStartedReply(t *testing.T) {
 	w := setup(t)
-	w.model.queue(answer(map[string]any{"route": "task", "confidence": 0.92, "reasoning": "r", "project": "BIL", "epic": "Exports",
-		"title": "Fix the export timeout", "goal": "g"}))
-	w.fake.FailNext("chat.postMessage", "ratelimited")
-	root, _ := w.receive("Eli", "C1", "", "please fix the export timeout")
-	w.once()
-	var request, task string
-	if err := w.owner.QueryRow(w.ctx, `SELECT id, result_id FROM chat_requests WHERE thread_id = $1 AND question_message_id IS NULL`, root).
-		Scan(&request, &task); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.svc.DB.InOrg(w.ctx, w.org, func(tx pgx.Tx) error {
-		_, err := delivery.StartTx(w.ctx, tx, w.svc.Starter, delivery.StartInput{Org: w.org, TaskID: task, How: delivery.HowDeliver,
-			Writer: delivery.Writer{ActorType: "person", ActorID: w.people["Márcia"][0], Person: w.people["Márcia"][0]}})
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	w.move(task, "running", "implementing")
+	task, root, _ := w.unpostedCardTask("ratelimited")
 	w.postNotices()
 	if len(w.fake.BotMessages()) != 0 || len(w.fake.Updates()) != 0 ||
 		w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND attempts = 0 AND posted_at IS NULL AND next_attempt_at > now()`, task) != 1 {
@@ -557,7 +540,7 @@ func TestChatTaskCardExpiredPendingPostFallsBack(t *testing.T) {
 	// Past the notice window, the card post still unfinished: a plain reply.
 	w.exec(`UPDATE chat_notices SET created_at = now() - interval '7 hours', next_attempt_at = now() WHERE task_id = $1`, task)
 	w.postNotices()
-	if got := w.threadNotices("C1", root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
+	if got := w.threadNotices("C1", root); len(got) != 1 || got[0] != "Started BIL-1 Fix the export timeout." {
 		t.Fatalf("fallback replies: %q", got)
 	}
 	if !pending() {
@@ -578,11 +561,14 @@ func TestChatTaskCardFailedPostFallsBack(t *testing.T) {
 		t.Fatal("the card post did not fail for good")
 	}
 	w.postNotices()
-	if got := w.threadNotices("C1", root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
+	if got := w.threadNotices("C1", root); len(got) != 1 || got[0] != "Started BIL-1 Fix the export timeout." {
 		t.Fatalf("fallback replies: %q", got)
 	}
 	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND kind = 'started' AND posted_at IS NOT NULL`, task); n != 1 {
 		t.Error("the notice is not settled")
+	}
+	if u := w.fake.Updates(); len(u) != 0 || w.fake.Calls("chat.update") != 0 {
+		t.Errorf("a card edit was attempted: %d calls, %+v", w.fake.Calls("chat.update"), u)
 	}
 }
 
