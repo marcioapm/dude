@@ -145,6 +145,45 @@ type Reply struct {
 	LinkURL   string
 	LinkLabel string
 	Row       *Row
+	// A card in place of the words and the link: what dude filed, with its
+	// buttons. Text stays the plain words a notification shows.
+	Card *Card
+}
+
+// Card is what dude filed, as a provider draws it: a bold header, a body
+// in Markdown, a titled list (More: how many were left out), plain lines,
+// a context line of facts, a state line, and buttons. Each part is
+// optional; plain parts are words the provider escapes.
+type Card struct {
+	Header      string       `json:"header"`
+	Body        string       `json:"body,omitempty"`
+	ListHeading string       `json:"listHeading,omitempty"`
+	List        []string     `json:"list,omitempty"`
+	More        int          `json:"more,omitempty"`
+	Lines       []string     `json:"lines,omitempty"`
+	Context     []string     `json:"context,omitempty"`
+	State       string       `json:"state,omitempty"`
+	Buttons     []CardButton `json:"buttons,omitempty"`
+}
+
+// CardButton is a card's button: a link (URL), or a choice whose Value
+// comes back as an Interaction. Style is "", "primary" or "danger";
+// Confirm asks before the click is sent.
+type CardButton struct {
+	ID      string   `json:"id"`
+	Label   string   `json:"label"`
+	Value   string   `json:"value,omitempty"`
+	URL     string   `json:"url,omitempty"`
+	Style   string   `json:"style,omitempty"`
+	Confirm *Confirm `json:"confirm,omitempty"`
+}
+
+// Confirm is the dialog a button asks before its click is sent.
+type Confirm struct {
+	Title string `json:"title"`
+	Text  string `json:"text"`
+	Yes   string `json:"yes"`
+	No    string `json:"no"`
 }
 
 // Row is a set of choices under a reply, each coming back as an

@@ -740,6 +740,9 @@ var mrkdwnEscape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").R
 // blocks is a reply as Block Kit: its words, its link as a button, and its
 // row: a line per choice made from it, then a button per choice left.
 func blocks(r chat.Reply) []any {
+	if r.Card != nil {
+		return cardBlocks(*r.Card)
+	}
 	section := func(text string) any {
 		return map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": mrkdwnEscape(text)}}
 	}

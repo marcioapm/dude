@@ -263,7 +263,7 @@ func run(log *slog.Logger) error {
 
 	embedder, notifier := memoryAndPush(set, database, log)
 	chatService := &chat.Service{DB: database, Providers: chat.Registry{"slack": slack.New(set.Slack)}, Judge: judgeService,
-		PublicURL: set.PublicURL, Log: log, Workers: set.ChatWorkers}
+		PublicURL: set.PublicURL, Log: log, Workers: set.ChatWorkers, Starter: runtime}
 	indexer := &memory.Indexer{DB: database, Embedder: embedder, Log: log}
 	// The guide this build embeds, for search_memory: before the tools
 	// listen, so an agent's first search finds this build's text.

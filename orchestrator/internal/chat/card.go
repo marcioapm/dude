@@ -1,0 +1,668 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/marciomartins/dude/orchestrator/internal/db"
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
+	"github.com/marciomartins/dude/orchestrator/internal/ledger"
+)
+
+// A task or epic dude filed from a mention is answered with a card: what
+// was filed and why, with Start, Edit in dude and Discard (Start the epic,
+// Open in dude and Discard on an epic's). A click comes back as
+// cardValuePrefix + verb + ":" + the request's id; the request names what
+// it made and the card's message (question_message_id, kept by deliver).
+// The card is edited in place as the task moves: started (from here, the
+// web or the CLI: the started notice edits it), stopped, discarded.
+const (
+	cardValuePrefix = "card:"
+	cardStart       = "start"
+	cardDiscard     = "discard"
+	cardStop        = "stop"
+	cardStartEpic   = "start_epic"
+	// How much of a goal or description a card shows, and how many
+	// criteria: the rest is a click away in dude.
+	cardBodyMax     = 600
+	cardCriteriaMax = 5
+	cardItemMax     = 200
+	cardEpicTasks   = 10
+)
+
+// taskFacts is a task as its card says it.
+type taskFacts struct {
+	ID, Key, Title, Goal, ProjectKey, ProjectName, Epic string
+	OwnerID, OwnerName, Status, Resolution, ClosedBy    string
+	Criteria                                            []string
+	// Its latest delivery is running or waiting.
+	Live bool
+	// Who started its delivery last, and when (zero when never).
+	StartedBy string
+	StartedAt time.Time
+}
+
+// cardState is where a task's card stands.
+type cardState int
+
+const (
+	cardBacklog cardState = iota
+	cardStarted
+	cardClosed
+)
+
+func (f taskFacts) state() cardState {
+	switch {
+	case f.Resolution != "":
+		return cardClosed
+	case f.Live || !delivery.NotStarted(f.Status):
+		return cardStarted
+	}
+	return cardBacklog
+}
+
+// inProgress is a started task that has not ended: what Stop stops.
+func (f taskFacts) inProgress() bool { return f.state() == cardStarted && !delivery.Ended(f.Status) }
+
+// loadTaskFacts reads the task as its card says it.
+func loadTaskFacts(ctx context.Context, tx pgx.Tx, taskID string) (taskFacts, error) {
+	var f taskFacts
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT t.id, p.key_prefix || '-' || t.number, t.title, t.goal, t.acceptance_criteria, p.key_prefix, p.name,
+			COALESCE(e.title, ''), COALESCE(o.id, ''), COALESCE(o.name, ''), t.status::text, COALESCE(t.resolution::text, ''),
+			COALESCE(cb.name, ''),
+			EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = t.id AND w.workflow_type = $2 AND w.status IN ('running', 'waiting'))
+		FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN epics e ON e.id = t.epic_id
+		LEFT JOIN people o ON o.id = `+delivery.TaskOwnerOf+`
+		LEFT JOIN people cb ON cb.id = t.closed_by
+		WHERE t.id = $1`, taskID, delivery.WorkflowType).
+		Scan(&f.ID, &f.Key, &f.Title, &f.Goal, &raw, &f.ProjectKey, &f.ProjectName, &f.Epic, &f.OwnerID, &f.OwnerName, &f.Status,
+			&f.Resolution, &f.ClosedBy, &f.Live)
+	if err != nil {
+		return f, err
+	}
+	_ = json.Unmarshal(raw, &f.Criteria)
+	f.StartedBy, f.StartedAt, err = startedBy(ctx, tx, []string{taskID})
+	return f, err
+}
+
+// startedBy is who made the latest start of one of the tasks (its
+// task.decider_changed from no decider), by name ("dude" for a start when
+// unblocked), and when; the latest delivery's creation when no event says.
+func startedBy(ctx context.Context, tx pgx.Tx, taskIDs []string) (string, time.Time, error) {
+	var name string
+	var at time.Time
+	err := tx.QueryRow(ctx, `SELECT COALESCE(pe.name, pk.name, CASE WHEN e.actor_id = 'dude' THEN 'dude' END, ''), e.occurred_at
+		FROM events e
+		LEFT JOIN people pe ON pe.id = e.actor_id
+		LEFT JOIN api_keys k ON k.id = e.actor_id LEFT JOIN people pk ON pk.id = k.person_id
+		WHERE e.task_id = ANY($1) AND e.event_type = $2 AND e.payload->'from' = 'null'::jsonb
+		ORDER BY e.cursor DESC LIMIT 1`, taskIDs, delivery.EvDeciderChanged).Scan(&name, &at)
+	if !db.IsNotFound(err) {
+		return name, at, err
+	}
+	err = tx.QueryRow(ctx, `SELECT created_at FROM workflow_runs WHERE task_id = ANY($1) AND workflow_type = $2
+		ORDER BY created_at DESC LIMIT 1`, taskIDs, delivery.WorkflowType).Scan(&at)
+	if db.IsNotFound(err) {
+		return "", time.Time{}, nil
+	}
+	return "", at, err
+}
+
+// goalOf is a task's goal as filed, without the thread or channel dude
+// quoted under it (withThread).
+func goalOf(goal string) string {
+	for _, cut := range []string{"\n\n**From the thread:**", "\n\n**From the channel, before the request:**"} {
+		if i := strings.Index(goal, cut); i >= 0 {
+			goal = goal[:i]
+		}
+	}
+	return strings.TrimSpace(goal)
+}
+
+// startedLine is a card's state line once started: by whom and when.
+func startedLine(by string, at time.Time) string {
+	line := "▶ Started"
+	if by != "" {
+		line += " by " + by
+	}
+	if !at.IsZero() {
+		line += " · " + at.UTC().Format("15:04") + " UTC"
+	}
+	return line
+}
+
+// closedLine is a card's one line once its task was closed: Discard closes
+// as Won't do; a close in dude says its resolution.
+func closedLine(resolution, by string) string {
+	line := "Discarded"
+	if resolution != delivery.ResolutionWontDo {
+		line = "Closed as " + strings.ToLower(delivery.ResolutionLabel[resolution])
+	}
+	if by != "" {
+		line += " by " + by
+	}
+	return line
+}
+
+// endedWords are a started task's end, as its card adds it.
+var endedWords = map[string]string{"done": "done", "failed": "failed", "aborted": "stopped"}
+
+func cardValue(verb, request string) string { return cardValuePrefix + verb + ":" + request }
+
+// taskCard is the task's card as it stands: in the Backlog, its goal,
+// criteria, facts and Start, Edit in dude and Discard; started, its state
+// with Open in dude and (while in progress) Stop; closed, one line.
+// confidence is the routing's, shown on a new card.
+func (s *Service) taskCard(f taskFacts, request, slug string, confidence *float64) Reply {
+	page := s.link(slug, "task/"+url.PathEscape(f.ID))
+	header := f.Key + " · " + f.Title
+	open := CardButton{ID: "card_open", Label: "Open in dude", URL: page}
+	switch f.state() {
+	case cardClosed:
+		line := closedLine(f.Resolution, f.ClosedBy)
+		return Reply{Text: line, LinkURL: page, LinkLabel: "Open in dude", Card: &Card{State: line}}
+	case cardStarted:
+		state := startedLine(f.StartedBy, f.StartedAt)
+		if w, ok := endedWords[f.Status]; ok && delivery.Ended(f.Status) {
+			state += " · " + w
+		}
+		c := &Card{Header: header, State: state, Buttons: []CardButton{open}}
+		if f.inProgress() {
+			c.Buttons = append(c.Buttons, CardButton{ID: "card_stop", Label: "Stop", Value: cardValue(cardStop, request), Style: "danger",
+				Confirm: &Confirm{Title: "Stop " + f.Key + "?", Text: "Every Run of it stops where it stands; you can pick it up again in dude.",
+					Yes: "Stop", No: "Cancel"}})
+		}
+		return Reply{Text: "Started " + f.Key + " " + f.Title + ".", LinkURL: page, LinkLabel: "Open in dude", Card: c}
+	}
+	c := &Card{Header: header, Body: clip(goalOf(f.Goal), cardBodyMax)}
+	for i, cr := range f.Criteria {
+		if i == cardCriteriaMax {
+			c.More = len(f.Criteria) - cardCriteriaMax
+			break
+		}
+		c.List = append(c.List, clip(trimmed(cr), cardItemMax))
+	}
+	if len(c.List) > 0 {
+		c.ListHeading = "Done when"
+	}
+	c.Context = append(c.Context, f.ProjectKey+" "+f.ProjectName)
+	if f.Epic != "" {
+		c.Context = append(c.Context, "Epic: "+f.Epic)
+	}
+	if f.OwnerName != "" {
+		c.Context = append(c.Context, "Owner: "+f.OwnerName)
+	}
+	c.Context = append(c.Context, "Backlog")
+	if confidence != nil {
+		c.Context = append(c.Context, fmt.Sprintf("routed %d%% sure", int(math.Round(*confidence*100))))
+	}
+	c.Buttons = []CardButton{
+		{ID: "card_start", Label: "Start", Value: cardValue(cardStart, request), Style: "primary"},
+		{ID: "card_edit", Label: "Edit in dude", URL: page},
+		{ID: "card_discard", Label: "Discard", Value: cardValue(cardDiscard, request), Style: "danger",
+			Confirm: &Confirm{Title: "Discard " + f.Key + "?", Text: "It is closed as Won't do. You can reopen it in dude.", Yes: "Discard", No: "Cancel"}},
+	}
+	return Reply{Text: fmt.Sprintf("Filed %s %s in Backlog", f.Key, f.Title), LinkURL: page, LinkLabel: "Open in dude", Card: c}
+}
+
+// epicTaskFacts is one of an epic's tasks as its card says it.
+type epicTaskFacts struct {
+	ID, Key, Title, Status, Resolution, OwnerID, OwnerName, ClosedBy string
+	Live, AutoStart                                                  bool
+	// Its open blockers, by key.
+	Blockers []string
+}
+
+func (t epicTaskFacts) facts() taskFacts {
+	return taskFacts{ID: t.ID, Status: t.Status, Resolution: t.Resolution, Live: t.Live}
+}
+
+// epicFacts is an epic as its card says it.
+type epicFacts struct {
+	ID, Title, Description, ProjectKey string
+	Tasks                              []epicTaskFacts
+	StartedBy                          string
+	StartedAt                          time.Time
+}
+
+// loadEpicFacts reads the epic and its tasks (not archived), by number.
+func loadEpicFacts(ctx context.Context, tx pgx.Tx, epicID string) (epicFacts, error) {
+	var f epicFacts
+	if err := tx.QueryRow(ctx, `SELECT e.id, e.title, COALESCE(e.description, ''), p.key_prefix FROM epics e
+		JOIN projects p ON p.id = e.project_id WHERE e.id = $1`, epicID).Scan(&f.ID, &f.Title, &f.Description, &f.ProjectKey); err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(ctx, `SELECT t.id, p.key_prefix || '-' || t.number, t.title, t.status::text, COALESCE(t.resolution::text, ''),
+			COALESCE(o.id, ''), COALESCE(o.name, ''), COALESCE(cb.name, ''),
+			EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = t.id AND w.workflow_type = $2 AND w.status IN ('running', 'waiting')),
+			EXISTS (SELECT 1 FROM task_auto_starts a WHERE a.task_id = t.id),
+			ARRAY(SELECT b.key FROM task_blocked_by(t.id) b ORDER BY b.key)
+		FROM tasks t JOIN projects p ON p.id = t.project_id
+		LEFT JOIN people o ON o.id = `+delivery.TaskOwnerOf+`
+		LEFT JOIN people cb ON cb.id = t.closed_by
+		WHERE t.epic_id = $1 AND t.archived_at IS NULL ORDER BY t.number`, epicID, delivery.WorkflowType)
+	if err != nil {
+		return f, err
+	}
+	if f.Tasks, err = pgx.CollectRows(rows, pgx.RowToStructByPos[epicTaskFacts]); err != nil {
+		return f, err
+	}
+	var ids []string
+	for _, t := range f.Tasks {
+		ids = append(ids, t.ID)
+	}
+	f.StartedBy, f.StartedAt, err = startedBy(ctx, tx, db.NonNil(ids))
+	return f, err
+}
+
+func (f epicFacts) state() cardState {
+	closed, started := 0, false
+	for _, t := range f.Tasks {
+		switch t.facts().state() {
+		case cardClosed:
+			closed++
+		case cardStarted:
+			started = true
+		}
+		started = started || t.AutoStart
+	}
+	switch {
+	case len(f.Tasks) > 0 && closed == len(f.Tasks):
+		return cardClosed
+	case started:
+		return cardStarted
+	}
+	return cardBacklog
+}
+
+// epicCard is the epic's card as it stands: in the Backlog, a line per task
+// (ready to start, or after its blockers) with Start the epic, Open in dude
+// and Discard; started, its state and where each task is; discarded, one line.
+func (s *Service) epicCard(f epicFacts, request, slug string) Reply {
+	page := s.link(slug, "epic/"+url.PathEscape(f.ID))
+	open := CardButton{ID: "card_open", Label: "Open in dude", URL: page}
+	header := fmt.Sprintf("%s › %s · %d %s", f.ProjectKey, f.Title, len(f.Tasks), plural(len(f.Tasks), "task", "tasks"))
+	state := f.state()
+	if state == cardClosed {
+		by := ""
+		for _, t := range f.Tasks {
+			by = firstNonEmpty(by, t.ClosedBy)
+		}
+		line := closedLine(delivery.ResolutionWontDo, by)
+		return Reply{Text: line, LinkURL: page, LinkLabel: "Open in dude", Card: &Card{State: line}}
+	}
+	c := &Card{Header: header}
+	for i, t := range f.Tasks {
+		if i == cardEpicTasks {
+			c.Lines = append(c.Lines, fmt.Sprintf("+%d more", len(f.Tasks)-cardEpicTasks))
+			break
+		}
+		c.Lines = append(c.Lines, t.Key+" "+clip(t.Title, 120)+" — "+epicTaskWords(t, state))
+	}
+	if state == cardStarted {
+		c.State = startedLine(f.StartedBy, f.StartedAt)
+		c.Buttons = []CardButton{open}
+		return Reply{Text: fmt.Sprintf("Started the epic %s › %s.", f.ProjectKey, f.Title), LinkURL: page, LinkLabel: "Open in dude", Card: c}
+	}
+	c.Body = clip(strings.TrimSpace(f.Description), cardBodyMax)
+	c.Buttons = []CardButton{
+		{ID: "card_start_epic", Label: "Start the epic", Value: cardValue(cardStartEpic, request), Style: "primary"},
+		open,
+		{ID: "card_discard", Label: "Discard", Value: cardValue(cardDiscard, request), Style: "danger",
+			Confirm: &Confirm{Title: "Discard " + f.Title + "?", Text: "Every task of it not started yet is closed as Won't do. You can reopen them in dude.",
+				Yes: "Discard", No: "Cancel"}},
+	}
+	return Reply{Text: fmt.Sprintf("Opened epic %s › %s with %d tasks in Backlog", f.ProjectKey, f.Title, len(f.Tasks)),
+		LinkURL: page, LinkLabel: "Open in dude", Card: c}
+}
+
+// epicTaskWords is where one of an epic's tasks stands, on its card.
+func epicTaskWords(t epicTaskFacts, epic cardState) string {
+	f := t.facts()
+	switch f.state() {
+	case cardClosed:
+		return "closed"
+	case cardStarted:
+		if w, ok := endedWords[t.Status]; ok && delivery.Ended(t.Status) {
+			return w
+		}
+		return "started"
+	}
+	if len(t.Blockers) == 0 {
+		return "ready to start"
+	}
+	if epic == cardStarted || t.AutoStart {
+		return "starts after " + strings.Join(t.Blockers, ", ")
+	}
+	return "after " + strings.Join(t.Blockers, ", ")
+}
+
+// cardRef is a request whose reply is a card: what it made, and where.
+type cardRef struct {
+	Request, Kind, Subject, Conversation, Message string
+}
+
+// errCardRefused rolls a click's transaction back once its refusal is known.
+var errCardRefused = errors.New("the card's action was refused")
+
+// cardClick is a click on a card's Start, Stop, Discard or Start the epic.
+// Only the task's owner (every task's an epic click acts on) or an admin
+// may: anyone else is told privately and nothing changes. A refusal (the
+// start's own words) is said privately too, the card unchanged. A click on
+// what moved already (a double click, a start from dude) changes nothing
+// and shows the card as it stands: a retried click is deduplicated by its
+// delivery, and clicks of one thread are handled one at a time.
+func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Interaction) error {
+	verb, reqID, _ := strings.Cut(strings.TrimPrefix(in.Value, cardValuePrefix), ":")
+	providerID := p.Info().ID
+	var (
+		inst      Installation
+		installed bool
+		ref       cardRef
+		found     bool
+		who       asker
+		admin     bool
+	)
+	if err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
+		var err error
+		if inst, installed, err = loadInstallation(ctx, tx, providerID); err != nil || !installed || inst.WorkspaceID != in.WorkspaceID {
+			installed = false
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT id, result_kind, result_id, conversation_id, COALESCE(question_message_id, '') FROM chat_requests
+			WHERE id = $1 AND provider = $2 AND external_workspace_id = $3 AND conversation_id = $4 AND result_kind IN ('task', 'epic')`,
+			reqID, providerID, in.WorkspaceID, in.ConversationID).Scan(&ref.Request, &ref.Kind, &ref.Subject, &ref.Conversation, &ref.Message)
+		if err != nil && !db.IsNotFound(err) {
+			return err
+		}
+		found = err == nil
+		if who, err = whoIs(ctx, tx, providerID, in.WorkspaceID, in.User.ID); err != nil || who.Person == "" {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1`, who.Person).Scan(&admin)
+	}); err != nil || !installed {
+		return err
+	}
+	private := func(text string) error {
+		s.noteFailure(ctx, d.Org, providerID, p.PostEphemeral(ctx, inst, in.ConversationID, in.ThreadID, in.User.ID, Reply{Text: text}))
+		return nil
+	}
+	known := map[string]bool{cardStart: ref.Kind == "task", cardDiscard: true, cardStop: ref.Kind == "task", cardStartEpic: ref.Kind == "epic"}
+	if !found || !known[verb] {
+		return private("dude doesn't know this card any more: open the task in dude.")
+	}
+	// The click came from the card: its message is the card's, kept or not.
+	ref.Message = firstNonEmpty(ref.Message, in.MessageID)
+	var (
+		refusal  string
+		started  bool
+		refused  error
+		closures []delivery.Closed
+	)
+	err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
+		var err error
+		if ref.Kind == "task" {
+			started, closures, refusal, err = s.taskAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
+		} else {
+			started, closures, refusal, err = s.epicAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
+		}
+		if err != nil {
+			if words, ok := actionRefusal(err); ok {
+				refusal, refused = words, err
+				return errCardRefused
+			}
+			return err
+		}
+		if refusal != "" {
+			return errCardRefused
+		}
+		return nil
+	})
+	if errors.Is(err, errCardRefused) {
+		if refused != nil && delivery.StartRefusalReason(refused) != "" && ref.Kind == "task" {
+			// Recorded as the web's refused start is (task.start_refused).
+			_ = s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
+				return delivery.RecordRefusalTx(ctx, tx, d.Org, ref.Subject, "deliver", "person", who.Person, refused)
+			})
+		}
+		return private(refusal)
+	}
+	if err != nil {
+		return err
+	}
+	if (started || len(closures) > 0) && s.RunStarted != nil {
+		s.RunStarted()
+	}
+	// What moved is committed: the card's edit is tried again on a
+	// transient failure (the click again, which now changes nothing), and
+	// a card that is gone is let be.
+	err = s.updateCard(ctx, d.Org, p, inst, ref, who.Slug)
+	if transient, _ := IsTransient(err); transient && d.Attempts+1 < MaxAttempts {
+		return err
+	}
+	if err != nil {
+		s.log().Warn("a chat card was not updated", "provider", providerID, "request", ref.Request, "event", d.ID, "error", err)
+	}
+	return nil
+}
+
+// actionRefusal is a start's, stop's or close's own refusal, in its words,
+// to say privately; false for any other error.
+func actionRefusal(err error) (string, bool) {
+	var (
+		source   delivery.SourceRefusal
+		life     delivery.LifecycleRefusal
+		notIn    delivery.NotInProgressError
+		auto     delivery.AutoStartRefusal
+		missing  delivery.TaskNotFound
+		policy   delivery.PolicyError
+		agentRef delivery.Refusal
+	)
+	switch {
+	case delivery.StartRefusalReason(err) != "", errors.As(err, &source), errors.As(err, &life), errors.As(err, &notIn),
+		errors.As(err, &auto), errors.As(err, &missing), errors.As(err, &policy):
+		return err.Error(), true
+	case errors.As(err, &agentRef):
+		return agentRef.Msg, true
+	}
+	return "", false
+}
+
+// onlyOwner is the refusal of a click by someone who is neither the owner
+// nor an admin.
+func onlyOwner(owner, verb string) string {
+	who := "the owner"
+	if f := strings.Fields(owner); len(f) > 0 {
+		who = f[0] + ", the owner,"
+	}
+	return fmt.Sprintf("Only %s or an admin can %s this.", who, verb)
+}
+
+var cardVerbWords = map[string]string{cardStart: "start", cardDiscard: "discard", cardStop: "stop", cardStartEpic: "start"}
+
+// writer is who a card's click acts as: the person.
+func (a asker) writer() delivery.Writer {
+	return delivery.Writer{ActorType: "person", ActorID: a.Person, Person: a.Person, Name: a.Name}
+}
+
+// taskAction does a task card's click in tx: Start as the web's Start
+// does (StartTx, Deliver), Discard as its Close (Won't do), Stop as its
+// Stop. A task that moved already is left as it is.
+func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb string, who asker, admin bool) (bool, []delivery.Closed, string, error) {
+	f, err := loadTaskFacts(ctx, tx, taskID)
+	if db.IsNotFound(err) {
+		return false, nil, "That task is gone.", nil
+	}
+	if err != nil {
+		return false, nil, "", err
+	}
+	if who.Person == "" || (!admin && f.OwnerID != who.Person) {
+		return false, nil, onlyOwner(f.OwnerName, cardVerbWords[verb]), nil
+	}
+	switch verb {
+	case cardStart:
+		if f.state() != cardBacklog {
+			return false, nil, "", nil
+		}
+		if s.Starter == nil {
+			return false, nil, "", errors.New("chat: no starter to start a task with")
+		}
+		if _, err := delivery.LoadDelivery(ctx, tx, taskID); err != nil {
+			return false, nil, "", err
+		}
+		_, err := delivery.StartTx(ctx, tx, s.Starter, delivery.StartInput{Org: org, TaskID: taskID, How: delivery.HowDeliver, Writer: who.writer()})
+		return err == nil, nil, "", err
+	case cardDiscard:
+		switch f.state() {
+		case cardClosed:
+			return false, nil, "", nil
+		case cardStarted:
+			return false, nil, f.Key + " has started: Stop it instead, or close it in dude.", nil
+		}
+		closed, err := delivery.CloseTx(ctx, tx, org, delivery.CloseInput{TaskID: taskID, Resolution: delivery.ResolutionWontDo,
+			Actor: delivery.Actor{ActorType: "person", ActorID: who.Person, Person: who.Person, Name: who.Name}})
+		return false, []delivery.Closed{closed}, "", err
+	case cardStop:
+		if !f.inProgress() {
+			if f.state() == cardBacklog {
+				return false, nil, f.Key + " hasn't started: there is nothing to stop.", nil
+			}
+			return false, nil, "", nil
+		}
+		why := "a person stopped the task"
+		stopped, decider, err := delivery.StopTaskTx(ctx, tx, org, taskID, "", why, "stop", "person", who.Person, false)
+		if err != nil {
+			return false, nil, "", err
+		}
+		_, err = ledger.Append(ctx, tx, ledger.Event{Type: "task.stopped", OrganizationID: org, ProjectID: stopped.ProjectID, TaskID: taskID,
+			ActorType: "person", ActorID: who.Person, Source: ledger.SourceOrchestrator, CorrelationID: taskID,
+			Payload: map[string]any{"by": who.Person, "note": "", "runIds": db.NonNil(stopped.All()), "decider": decider}})
+		return false, nil, "", err
+	}
+	return false, nil, "", nil
+}
+
+// epicAction does an epic card's click in tx. Start the epic starts every
+// task not started with no open blocker now (StartTx, Deliver) and sets
+// every other to start when unblocked (Deliver); Discard closes every task
+// not started as Won't do (CloseTx). Each task it acts on must be the
+// person's, unless they are an admin.
+func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb string, who asker, admin bool) (bool, []delivery.Closed, string, error) {
+	f, err := loadEpicFacts(ctx, tx, epicID)
+	if db.IsNotFound(err) {
+		return false, nil, "That epic is gone.", nil
+	}
+	if err != nil {
+		return false, nil, "", err
+	}
+	var todo []epicTaskFacts
+	for _, t := range f.Tasks {
+		if t.facts().state() == cardBacklog && !t.Live {
+			todo = append(todo, t)
+		}
+	}
+	// The tasks it would act on; once none is left, every task: a click
+	// on an epic that moved already is still only theirs to make.
+	mine := todo
+	if len(mine) == 0 {
+		mine = f.Tasks
+	}
+	for _, t := range mine {
+		if who.Person == "" || (!admin && t.OwnerID != who.Person) {
+			return false, nil, onlyOwner(t.OwnerName, cardVerbWords[verb]), nil
+		}
+	}
+	if who.Person == "" {
+		return false, nil, onlyOwner("", cardVerbWords[verb]), nil
+	}
+	switch verb {
+	case cardStartEpic:
+		if s.Starter == nil {
+			return false, nil, "", errors.New("chat: no starter to start a task with")
+		}
+		started := false
+		// Those that can start now first: the rest wait on them.
+		for _, t := range todo {
+			if len(t.Blockers) > 0 {
+				continue
+			}
+			if _, err := delivery.LoadDelivery(ctx, tx, t.ID); err != nil {
+				return false, nil, "", err
+			}
+			if _, err := delivery.StartTx(ctx, tx, s.Starter, delivery.StartInput{Org: org, TaskID: t.ID, How: delivery.HowDeliver,
+				Writer: who.writer()}); err != nil {
+				return false, nil, "", err
+			}
+			started = true
+		}
+		for _, t := range todo {
+			if len(t.Blockers) == 0 || t.AutoStart {
+				continue
+			}
+			if err := delivery.SetAutoStartTx(ctx, tx, org, t.ID, delivery.HowDeliver, who.writer()); err != nil {
+				return false, nil, "", err
+			}
+		}
+		return started, nil, "", nil
+	case cardDiscard:
+		var out []delivery.Closed
+		for _, t := range todo {
+			closed, err := delivery.CloseTx(ctx, tx, org, delivery.CloseInput{TaskID: t.ID, Resolution: delivery.ResolutionWontDo,
+				Actor: delivery.Actor{ActorType: "person", ActorID: who.Person, Person: who.Person, Name: who.Name}})
+			if err != nil {
+				return false, nil, "", err
+			}
+			out = append(out, closed)
+		}
+		return false, out, "", nil
+	}
+	return false, nil, "", nil
+}
+
+// updateCard edits the card to say where its task or epic stands now.
+func (s *Service) updateCard(ctx context.Context, org string, p Provider, inst Installation, ref cardRef, slug string) error {
+	if ref.Message == "" {
+		return nil
+	}
+	var reply Reply
+	if err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
+		if ref.Kind == "epic" {
+			f, err := loadEpicFacts(ctx, tx, ref.Subject)
+			reply = s.epicCard(f, ref.Request, slug)
+			return err
+		}
+		f, err := loadTaskFacts(ctx, tx, ref.Subject)
+		reply = s.taskCard(f, ref.Request, slug, nil)
+		return err
+	}); err != nil {
+		return err
+	}
+	err := p.UpdateReply(ctx, inst, ref.Conversation, ref.Message, reply)
+	if err != nil {
+		s.noteFailure(ctx, org, inst.Provider, err)
+	}
+	return err
+}
+
+// taskCardOf is the card of a task a request made, for its started notice
+// to edit: false when the task has none (filed in dude, or an epic's).
+func taskCardOf(ctx context.Context, tx pgx.Tx, provider, workspace, taskID string) (cardRef, bool, error) {
+	ref := cardRef{Kind: "task", Subject: taskID}
+	err := tx.QueryRow(ctx, `SELECT id, conversation_id, question_message_id FROM chat_requests
+		WHERE organization_id = current_organization_id() AND result_kind = 'task' AND result_id = $1
+		  AND provider = $2 AND external_workspace_id = $3 AND question_message_id IS NOT NULL
+		ORDER BY created_at DESC LIMIT 1`, taskID, provider, workspace).Scan(&ref.Request, &ref.Conversation, &ref.Message)
+	if db.IsNotFound(err) {
+		return ref, false, nil
+	}
+	return ref, err == nil, err
+}

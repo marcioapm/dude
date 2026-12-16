@@ -137,6 +137,20 @@ func (s *Service) postNotice(ctx context.Context, d dueNotice) (bool, error) {
 	if !ok || perr != nil || inst.WorkspaceID != n.Workspace {
 		return true, s.settleNotice(ctx, d.Org, n, "", fmt.Errorf("the %s installation this thread was in is gone", n.Provider), 0)
 	}
+	if n.Kind == delivery.NoticeStarted && n.TaskID != "" {
+		// A task filed with a card: the card says it started, in place.
+		var ref cardRef
+		var carded bool
+		if err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) (err error) {
+			ref, carded, err = taskCardOf(ctx, tx, n.Provider, n.Workspace, n.TaskID)
+			return err
+		}); err != nil {
+			return false, err
+		}
+		if carded {
+			return s.editCardNotice(ctx, d, p, inst, n, ref)
+		}
+	}
 	page := "task/" + url.PathEscape(n.TaskID)
 	if n.EpicID != "" {
 		page = "epic/" + url.PathEscape(n.EpicID)
@@ -154,6 +168,28 @@ func (s *Service) postNotice(ctx context.Context, d dueNotice) (bool, error) {
 	}
 	s.log().Warn("a chat notice failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
 	return true, s.settleNotice(ctx, d.Org, n, "", err, 0)
+}
+
+// editCardNotice is a started notice of a task with a card: the card
+// edited to say it started. A transient failure is tried again as a post
+// is; a card the provider no longer has (deleted) is given up quietly.
+func (s *Service) editCardNotice(ctx context.Context, d dueNotice, p Provider, inst Installation, n notice, ref cardRef) (bool, error) {
+	err := s.updateCard(ctx, d.Org, p, inst, ref, n.Slug)
+	if err == nil {
+		return true, s.settleNotice(ctx, d.Org, n, ref.Message, nil, 0)
+	}
+	if transient, after := IsTransient(err); transient && !n.Expired {
+		wait := retryBackoff(n.Attempts, after)
+		s.log().Warn("a chat card's edit failed; trying again", "notice", n.ID, "attempt", n.Attempts+1, "in", wait, "error", err)
+		return false, s.settleNotice(ctx, d.Org, n, "", err, wait)
+	}
+	s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
+	settle := context.WithoutCancel(ctx)
+	return true, s.DB.InOrg(settle, d.Org, func(tx pgx.Tx) error {
+		_, err := tx.Exec(settle, `UPDATE chat_notices SET attempts = attempts + 1, last_error = $2, gave_up_at = now() WHERE id = $1`,
+			n.ID, clip(strings.TrimSpace(err.Error()), 2000))
+		return err
+	})
 }
 
 // settleNotice records an attempt: posted (ts), due again after retry, or
