@@ -69,9 +69,6 @@ func (f taskFacts) state() cardState {
 	return cardBacklog
 }
 
-// inProgress is a started task that has not ended: what Stop stops.
-func (f taskFacts) inProgress() bool { return f.state() == cardStarted && !delivery.Ended(f.Status) }
-
 // loadTaskFacts reads the task as its card says it.
 func loadTaskFacts(ctx context.Context, tx pgx.Tx, taskID string) (taskFacts, error) {
 	var f taskFacts
@@ -176,7 +173,7 @@ func (s *Service) taskCard(f taskFacts, request, slug string, confidence *float6
 			state += " · " + w
 		}
 		c := &Card{Header: header, State: state, Buttons: []CardButton{open}}
-		if f.inProgress() {
+		if f.Live && !delivery.Ended(f.Status) {
 			c.Buttons = append(c.Buttons, CardButton{ID: "card_stop", Label: "Stop", Value: cardValue(cardStop, request), Style: "danger",
 				Confirm: &Confirm{Title: "Stop " + f.Key + "?", Text: "Every Run of it stops where it stands; you can pick it up again in dude.",
 					Yes: "Stop", No: "Cancel"}})
@@ -532,10 +529,11 @@ func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb s
 			Actor: delivery.Actor{ActorType: "person", ActorID: who.Person, Person: who.Person, Name: who.Name}})
 		return false, []delivery.Closed{closed}, "", err
 	case cardStop:
-		if !f.inProgress() {
-			if f.state() == cardBacklog {
-				return false, nil, f.Key + " hasn't started: there is nothing to stop.", nil
-			}
+		switch {
+		case f.state() == cardBacklog:
+			return false, nil, f.Key + " hasn't started: there is nothing to stop.", nil
+		case f.state() == cardClosed || delivery.Ended(f.Status):
+			// Stopped or ended already: the card shows it.
 			return false, nil, "", nil
 		}
 		why := "a person stopped the task"

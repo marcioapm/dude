@@ -1,0 +1,438 @@
+package chat_test
+
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
+	"github.com/marciomartins/dude/orchestrator/internal/fakeslack"
+)
+
+// card is a task or epic dude filed from a mention, with its card.
+type card struct {
+	subject, request, root, ts string
+}
+
+// filedTask is a task routed from name's mention in #support, filed with
+// three criteria and the given goal: its card.
+func (w *world) filedTask(name, goal string, criteria ...string) card {
+	w.t.Helper()
+	w.model.queue(answer(map[string]any{"route": "task", "confidence": 0.92, "reasoning": "r", "project": "BIL", "epic": "Exports",
+		"title": "Fix the export timeout", "goal": goal, "criteria": criteria}))
+	root := w.mention(name, "C1", "", "please fix the export timeout")
+	return w.cardOf(root, "task")
+}
+
+// cardOf is the card dude posted in the thread at root for what it made.
+func (w *world) cardOf(root, kind string) card {
+	w.t.Helper()
+	c := card{root: root}
+	if err := w.owner.QueryRow(w.ctx, `SELECT id, result_id, COALESCE(question_message_id, '') FROM chat_requests
+		WHERE organization_id = $1 AND thread_id = $2 AND result_kind = $3`, w.org, root, kind).Scan(&c.request, &c.subject, &c.ts); err != nil {
+		w.t.Fatal(err)
+	}
+	if c.ts == "" {
+		w.t.Fatal("the card's message was not kept")
+	}
+	return c
+}
+
+// press is name pressing the card's button verb.
+func (w *world) press(name string, c card, verb string) {
+	w.t.Helper()
+	w.click(name, "C1", c.ts, c.root, "card:"+verb+":"+c.request)
+}
+
+// cardMessage is the card's message as Slack shows it now.
+func (w *world) cardMessage(c card) fakeslack.Message {
+	w.t.Helper()
+	for _, m := range w.fake.BotMessages() {
+		if m.TS == c.ts {
+			return m
+		}
+	}
+	w.t.Fatalf("no message %s", c.ts)
+	return fakeslack.Message{}
+}
+
+// buttons are the card's buttons now, by action id: their value or URL.
+func (w *world) buttons(c card) map[string]string {
+	w.t.Helper()
+	var blocks []map[string]any
+	_ = json.Unmarshal(w.cardMessage(c).Blocks, &blocks)
+	out := map[string]string{}
+	for _, b := range blocks {
+		if b["type"] != "actions" {
+			continue
+		}
+		for _, e := range b["elements"].([]any) {
+			btn := e.(map[string]any)
+			v, _ := btn["value"].(string)
+			if u, ok := btn["url"].(string); ok {
+				v = u
+			}
+			out[btn["action_id"].(string)] = v
+		}
+	}
+	return out
+}
+
+func (w *world) deliveries(task string) int {
+	w.t.Helper()
+	return w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1`, task)
+}
+
+func (w *world) ephemeralsTo(name string) []string {
+	var out []string
+	for _, e := range w.fake.Ephemerals() {
+		if e.User == w.people[name][1] {
+			out = append(out, e.Text)
+		}
+	}
+	return out
+}
+
+// A task routed from Slack is answered with its card: the key and title,
+// the goal (clipped, without the thread quoted under it), "Done when" with
+// at most five criteria and "+N more", its project, epic, owner, Backlog
+// and how sure the routing was, and Start, Edit in dude and Discard.
+func TestChatTaskCardSaysWhatWasFiledWithItsButtons(t *testing.T) {
+	w := setup(t)
+	long := strings.Repeat("Exports time out on large accounts. ", 40)
+	c := w.filedTask("Eli", long, "a", "b", "c", "d", "e", "f", "g")
+	m := w.cardMessage(c)
+	if m.ThreadTS != c.root || m.Text != "Filed BIL-1 Fix the export timeout in Backlog" {
+		t.Fatalf("card %+v", m)
+	}
+	var blocks []map[string]any
+	_ = json.Unmarshal(m.Blocks, &blocks)
+	text := func(i int) string { return blocks[i]["text"].(map[string]any)["text"].(string) }
+	if len(blocks) != 5 || text(0) != "*BIL-1 · Fix the export timeout*" {
+		t.Fatalf("blocks %s", m.Blocks)
+	}
+	if body := text(1); len([]rune(body)) != 600 || !strings.HasSuffix(body, "…") || strings.Contains(body, "From the thread") {
+		t.Errorf("goal %q (%d)", body, len([]rune(body)))
+	}
+	if got := text(2); got != "*Done when*\n• a\n• b\n• c\n• d\n• e\n_+2 more_" {
+		t.Errorf("criteria %q", got)
+	}
+	ctx := blocks[3]["elements"].([]any)[0].(map[string]any)["text"]
+	if ctx != "BIL Billing · Epic: Exports · Owner: Eli · Backlog · routed 92% sure" {
+		t.Errorf("context %q", ctx)
+	}
+	b := w.buttons(c)
+	if b["card_start"] != "card:start:"+c.request || b["card_discard"] != "card:discard:"+c.request ||
+		b["card_edit"] != "https://dude.example.com/#/o/acme/task/"+c.subject || len(b) != 3 {
+		t.Errorf("buttons %v", b)
+	}
+	// ✅ as before: filing is done.
+	if r := w.fake.Reactions("C1", c.root); strings.Join(r, ",") != "white_check_mark" {
+		t.Errorf("reactions %v", r)
+	}
+}
+
+// Start by the task's owner starts its delivery as the web's Start does,
+// once however often it is pressed, and edits the card in place: who
+// started it, when, Open in dude and Stop.
+func TestChatTaskCardStartByTheOwnerStartsOnceAndEditsTheCard(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.", "fast")
+	posted := len(w.fake.BotMessages())
+	w.press("Eli", c, "start")
+	if n := w.deliveries(c.subject); n != 1 {
+		t.Fatalf("%d deliveries", n)
+	}
+	if who := w.one(`SELECT actor_id FROM events WHERE task_id = $1 AND event_type = 'task.decider_changed'`, c.subject); who != w.people["Eli"][0] {
+		t.Errorf("started as %q", who)
+	}
+	m := w.cardMessage(c)
+	if !strings.Contains(string(m.Blocks), "▶ Started by Eli · ") || !strings.Contains(string(m.Blocks), " UTC") {
+		t.Errorf("card %s", m.Blocks)
+	}
+	b := w.buttons(c)
+	if b["card_stop"] != "card:stop:"+c.request || b["card_open"] != "https://dude.example.com/#/o/acme/task/"+c.subject || len(b) != 2 {
+		t.Errorf("buttons %v", b)
+	}
+	// A double click: nothing starts twice, nothing is said, the card stands.
+	updates := len(w.fake.Updates())
+	w.press("Eli", c, "start")
+	if n := w.deliveries(c.subject); n != 1 || len(w.ephemeralsTo("Eli")) != 0 || len(w.fake.BotMessages()) != posted {
+		t.Fatalf("%d deliveries; told %q; %d posts", n, w.ephemeralsTo("Eli"), len(w.fake.BotMessages()))
+	}
+	if len(w.fake.Updates()) != updates+1 || !strings.Contains(string(w.cardMessage(c).Blocks), "Started by Eli") {
+		t.Errorf("updates %d", len(w.fake.Updates()))
+	}
+	// Slack's retry of one click (the same action) is handled once.
+	raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, "U2", "card:stop:"+c.request))
+	body := []byte(url.Values{"payload": {string(raw)}}.Encode())
+	for range 2 {
+		req, _ := fakeslack.SignedRequest("http://x/", signingSecret, "application/x-www-form-urlencoded", body, time.Now())
+		if _, err := w.svc.Receive(w.ctx, "slack", true, req.Header, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.sweep()
+	// Its delivery has not moved it yet: Stop's own refusal, once.
+	if got := w.ephemeralsTo("Eli"); len(got) != 1 || !strings.Contains(got[0], "only a task in progress can be stopped") {
+		t.Errorf("a stop of a task not in progress yet said %q", got)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'task.stopped'`, c.subject); n != 0 {
+		t.Errorf("%d stops", n)
+	}
+}
+
+// An admin may press the owner's buttons; another member is told
+// privately only the owner or an admin can, and nothing changes.
+func TestChatTaskCardButtonsAreTheOwnersOrAnAdmins(t *testing.T) {
+	w := setup(t)
+	mine := w.filedTask("Márcia", "Exports time out.")
+	for _, verb := range []string{"start", "discard"} {
+		w.press("Eli", mine, verb)
+	}
+	if n := w.deliveries(mine.subject); n != 0 || w.one(`SELECT COALESCE(resolution::text, '') FROM tasks WHERE id = $1`, mine.subject) != "" {
+		t.Fatalf("Eli changed Márcia's task: %d deliveries", n)
+	}
+	if got := w.ephemeralsTo("Eli"); len(got) != 2 || got[0] != "Only Márcia, the owner, or an admin can start this." ||
+		got[1] != "Only Márcia, the owner, or an admin can discard this." {
+		t.Fatalf("Eli was told %q", got)
+	}
+	if len(w.fake.Updates()) != 0 {
+		t.Errorf("the card was edited: %+v", w.fake.Updates())
+	}
+	// Márcia is an admin: Eli's task is hers to start.
+	elis := w.filedTask("Eli", "Exports time out.")
+	w.press("Márcia", elis, "start")
+	if n := w.deliveries(elis.subject); n != 1 || !strings.Contains(string(w.cardMessage(elis).Blocks), "Started by Márcia") {
+		t.Fatalf("the admin's start: %d deliveries, %s", n, w.cardMessage(elis).Blocks)
+	}
+	// Someone dude does not know is refused too.
+	w.clickAs("U9", "C1", elis.ts, elis.root, "card:stop:"+elis.request)
+	if got := w.fake.Ephemerals(); !strings.Contains(got[len(got)-1].Text, "Only Eli, the owner, or an admin can stop this.") {
+		t.Errorf("Zed was told %+v", got[len(got)-1])
+	}
+}
+
+// A start the rule refuses (blocked) is said privately in its own words;
+// the card is unchanged and the refusal recorded as the web's.
+func TestChatTaskCardStartRefusalIsSaidPrivately(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	blocker := "wi_blocker_" + w.org
+	w.exec(`INSERT INTO tasks (id, organization_id, project_id, number, title, status) VALUES ($1, $2, $3, 40, 'Index readings', 'received')`,
+		blocker, w.org, w.project)
+	w.exec(`INSERT INTO task_relations (organization_id, from_task_id, to_task_id, kind, created_by_person) VALUES ($1, $2, $3, 'blocks', $4)`,
+		w.org, blocker, c.subject, w.people["Eli"][0])
+	w.press("Eli", c, "start")
+	if n := w.deliveries(c.subject); n != 0 {
+		t.Fatalf("%d deliveries", n)
+	}
+	got := w.ephemeralsTo("Eli")
+	if len(got) != 1 || !strings.Contains(got[0], "BIL-40") {
+		t.Fatalf("Eli was told %q", got)
+	}
+	if len(w.fake.Updates()) != 0 {
+		t.Errorf("the card was edited")
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'task.start_refused' AND payload->>'reason' = 'blocked'`,
+		c.subject); n != 1 {
+		t.Errorf("%d refusals recorded", n)
+	}
+}
+
+// Discard closes the task as a person's Close does (Won't do), never a
+// delete, and the card becomes one line with no buttons; again, nothing.
+func TestChatTaskCardDiscardClosesItAndTheCardSaysWho(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	w.press("Eli", c, "discard")
+	w.press("Eli", c, "discard")
+	if r := w.one(`SELECT resolution::text || ' ' || status::text || ' ' || closed_by FROM tasks WHERE id = $1`, c.subject); r != "wont_do aborted "+w.people["Eli"][0] {
+		t.Fatalf("task %q", r)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'task.closed'`, c.subject); n != 1 {
+		t.Errorf("%d closes", n)
+	}
+	m := w.cardMessage(c)
+	if m.Text != "Discarded by Eli" || strings.Contains(string(m.Blocks), "actions") || len(w.ephemeralsTo("Eli")) != 0 {
+		t.Fatalf("card %+v; told %q", m, w.ephemeralsTo("Eli"))
+	}
+	// Start on a discarded card: the start's own refusal, privately.
+	w.press("Eli", c, "start")
+	if got := w.ephemeralsTo("Eli"); w.deliveries(c.subject) != 0 || len(got) != 0 {
+		t.Errorf("a discarded task: told %q", got)
+	}
+}
+
+// Stop on a started card stops it as the web's Stop does; a refusal
+// (nothing in progress) is said privately.
+func TestChatTaskCardStopStopsTheTask(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	w.press("Eli", c, "stop")
+	if got := w.ephemeralsTo("Eli"); len(got) != 1 || got[0] != "BIL-1 hasn't started: there is nothing to stop." {
+		t.Fatalf("told %q", got)
+	}
+	w.press("Eli", c, "start")
+	w.move(c.subject, "running", "implementing")
+	w.press("Márcia", c, "stop")
+	if s := w.one(`SELECT status::text FROM tasks WHERE id = $1`, c.subject); s != "aborted" {
+		t.Fatalf("status %s", s)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'task.stopped' AND actor_id = $2`, c.subject,
+		w.people["Márcia"][0]); n != 1 {
+		t.Errorf("%d stops recorded", n)
+	}
+	b := w.buttons(c)
+	if _, ok := b["card_stop"]; ok || !strings.Contains(string(w.cardMessage(c).Blocks), "stopped") {
+		t.Errorf("card %s", w.cardMessage(c).Blocks)
+	}
+}
+
+// Started from the web (or the CLI, or by itself once unblocked): its
+// started notice edits the card instead of posting in the thread.
+func TestChatTaskCardStartedElsewhereIsEditedNotRepliedTo(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	posted := len(w.fake.BotMessages())
+	if err := w.svc.DB.InOrg(w.ctx, w.org, func(tx pgx.Tx) error {
+		_, err := delivery.StartTx(w.ctx, tx, w.svc.Starter, delivery.StartInput{Org: w.org, TaskID: c.subject, How: delivery.HowDeliver,
+			Writer: delivery.Writer{ActorType: "person", ActorID: w.people["Márcia"][0], Person: w.people["Márcia"][0]}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.move(c.subject, "running", "implementing")
+	w.postNotices()
+	if len(w.fake.BotMessages()) != posted {
+		t.Fatalf("a reply was posted: %q", w.threadNotices("C1", c.root))
+	}
+	u := w.fake.Updates()
+	if len(u) != 1 || u[0].TS != c.ts || !strings.Contains(string(u[0].Blocks), "▶ Started by Márcia") {
+		t.Fatalf("updates %+v", u)
+	}
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND kind = 'started' AND posted_at IS NOT NULL AND message_id = $2`,
+		c.subject, c.ts); n != 1 {
+		t.Errorf("the notice is not settled on the card")
+	}
+	// Its later notices are replies, as before.
+	w.prOpened(c.subject)
+	w.postNotices()
+	if got := w.fake.BotMessages(); len(got) != posted+1 || got[posted].Text != "Opened a pull request for BIL-1 Fix the export timeout." {
+		t.Errorf("the thread got %+v", got)
+	}
+}
+
+// A card Slack no longer has (deleted) is given up quietly; a transient
+// failure is tried again with the notices' backoff.
+func TestChatTaskCardEditRetriesTransientlyAndGivesUpOnAGoneCard(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	w.move(c.subject, "running", "implementing")
+	w.fake.FailNext("chat.update", "ratelimited")
+	w.postNotices()
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND attempts = 1 AND posted_at IS NULL AND gave_up_at IS NULL
+		AND next_attempt_at > now()`, c.subject); n != 1 {
+		t.Fatalf("not waiting to try again")
+	}
+	w.exec(`UPDATE chat_notices SET next_attempt_at = now() WHERE task_id = $1`, c.subject)
+	w.fake.FailNext("chat.update", "message_not_found")
+	w.postNotices()
+	if n := w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND gave_up_at IS NOT NULL AND last_error LIKE '%message_not_found%'`,
+		c.subject); n != 1 {
+		t.Fatalf("not given up")
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND payload->>'about' = 'thread_notice_failed'`, c.subject); n != 0 ||
+		len(w.threadNotices("C1", c.root)) != 0 {
+		t.Errorf("a gone card was not let be quietly")
+	}
+}
+
+// filedEpic is an epic routed from name's mention: Measure (ready), then
+// Batch and Stream after it.
+func (w *world) filedEpic(name string) card {
+	w.t.Helper()
+	tasks := []map[string]any{
+		{"ref": "t1", "title": "Measure export time", "goal": "g", "blocked_by": []string{}},
+		{"ref": "t2", "title": "Batch the readings query", "goal": "g", "blocked_by": []string{"t1"}},
+		{"ref": "t3", "title": "Stream the response", "goal": "g", "blocked_by": []string{"t1", "t2"}},
+	}
+	w.model.queue(answer(map[string]any{"route": "epic", "confidence": 0.88, "reasoning": "r", "project": "BIL",
+		"new_epic": map[string]any{"title": "CSV exports", "description": "Make exports **fast**.", "tasks": tasks}}))
+	root := w.mention(name, "C1", "", "open an epic for fast CSV exports")
+	return w.cardOf(root, "epic")
+}
+
+// An epic's card: its project, title and size, its description, a line
+// per task (ready, or after what), and Start the epic, Open in dude and
+// Discard.
+func TestChatEpicCardListsItsTasksInOrder(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	m := w.cardMessage(c)
+	for _, want := range []string{"*BIL › CSV exports · 3 tasks*", "Make exports *fast*.",
+		"BIL-1 Measure export time — ready to start\nBIL-2 Batch the readings query — after BIL-1\nBIL-3 Stream the response — after BIL-1, BIL-2"} {
+		if !strings.Contains(string(m.Blocks), strings.ReplaceAll(want, "\n", `\n`)) {
+			t.Errorf("no %q in %s", want, m.Blocks)
+		}
+	}
+	b := w.buttons(c)
+	if b["card_start_epic"] != "card:start_epic:"+c.request || b["card_open"] != "https://dude.example.com/#/o/acme/epic/"+c.subject ||
+		b["card_discard"] != "card:discard:"+c.request {
+		t.Errorf("buttons %v", b)
+	}
+}
+
+// Start the epic starts every task with no open blocker now and sets the
+// rest to start when unblocked, once; the card says so. Another member
+// may not.
+func TestChatEpicCardStartStartsTheUnblockedAndAutoStartsTheRest(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	w.press("Gus", c, "start_epic")
+	w.click("Márcia", "C1", c.ts, c.root, "card:nonsense:"+c.request)
+	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id IN (SELECT id FROM tasks WHERE epic_id = $1)`, c.subject); n != 0 {
+		t.Fatalf("%d deliveries before the owner pressed", n)
+	}
+	w.press("Eli", c, "start_epic")
+	w.press("Eli", c, "start_epic")
+	started := w.one(`SELECT string_agg(t.title, ',' ORDER BY t.number) FROM tasks t WHERE t.epic_id = $1
+		AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.task_id = t.id)`, c.subject)
+	auto := w.one(`SELECT string_agg(t.title || ':' || a.how || ':' || (a.set_by_person = $2)::text, ',' ORDER BY t.number)
+		FROM tasks t JOIN task_auto_starts a ON a.task_id = t.id WHERE t.epic_id = $1`, c.subject, w.people["Eli"][0])
+	if started != "Measure export time" || auto != "Batch the readings query:deliver:true,Stream the response:deliver:true" {
+		t.Fatalf("started %q, set to start %q", started, auto)
+	}
+	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id IN (SELECT id FROM tasks WHERE epic_id = $1)`, c.subject); n != 1 {
+		t.Errorf("%d deliveries", n)
+	}
+	blocks := string(w.cardMessage(c).Blocks)
+	if !strings.Contains(blocks, "▶ Started by Eli") || !strings.Contains(blocks, "BIL-1 Measure export time — started") ||
+		!strings.Contains(blocks, "BIL-2 Batch the readings query — starts after BIL-1") || strings.Contains(blocks, "card:start_epic") {
+		t.Errorf("card %s", blocks)
+	}
+	if got := w.ephemeralsTo("Eli"); len(got) != 0 {
+		t.Errorf("Eli was told %q", got)
+	}
+}
+
+// Discard on an epic's card closes each task not started as Won't do.
+func TestChatEpicCardDiscardClosesItsTasks(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	w.press("Eli", c, "discard")
+	if n := w.count(`SELECT count(*) FROM tasks WHERE epic_id = $1 AND resolution IS NOT NULL`, c.subject); n != 0 {
+		t.Fatalf("another member closed %d", n)
+	}
+	w.press("Márcia", c, "discard")
+	if n := w.count(`SELECT count(*) FROM tasks WHERE epic_id = $1 AND resolution = 'wont_do' AND status = 'aborted'`, c.subject); n != 3 {
+		t.Fatalf("%d closed", n)
+	}
+	if m := w.cardMessage(c); m.Text != "Discarded by Márcia" || strings.Contains(string(m.Blocks), "actions") {
+		t.Errorf("card %+v", m)
+	}
+}

@@ -20,9 +20,12 @@ import (
 	"github.com/marciomartins/dude/orchestrator/internal/chat/slack"
 	"github.com/marciomartins/dude/orchestrator/internal/db"
 	"github.com/marciomartins/dude/orchestrator/internal/dbtest"
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakeslack"
+	"github.com/marciomartins/dude/orchestrator/internal/forge"
 	"github.com/marciomartins/dude/orchestrator/internal/judge"
 	"github.com/marciomartins/dude/orchestrator/internal/llm"
+	"github.com/marciomartins/dude/orchestrator/internal/workflow"
 )
 
 const signingSecret = "test-signing-secret"
@@ -153,8 +156,12 @@ func setup(t *testing.T) *world {
 	modelSrv := httptest.NewServer(w.model)
 	t.Cleanup(modelSrv.Close)
 	p := slack.New(slack.Config{SigningSecret: signingSecret, ClientID: "cid", ClientSecret: "csecret", APIURL: slackSrv.URL + "/api"})
+	// A card's Start starts a delivery as the web's does: the workflow's
+	// row, which no dispatcher runs here.
+	runtime := workflow.New(app, "chat-test", nil)
+	runtime.Register(delivery.Workflow(&delivery.Store{DB: app}, forge.Resolver{DB: app}))
 	w.svc = &chat.Service{DB: app, Providers: chat.Registry{"slack": p}, PublicURL: "https://dude.example.com",
-		Judge: &judge.Service{DB: app, LLM: llm.Client{URL: modelSrv.URL + "/v1", Key: "k"}}}
+		Judge: &judge.Service{DB: app, LLM: llm.Client{URL: modelSrv.URL + "/v1", Key: "k"}}, Starter: runtime}
 
 	for _, who := range []struct {
 		name, slackID, role string
