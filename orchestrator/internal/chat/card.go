@@ -363,6 +363,13 @@ func (r cardRef) matchesCardLocation(m Mention, in Interaction) bool {
 // errCardRefused rolls a click's transaction back once its refusal is known.
 var errCardRefused = errors.New("the card's action was refused")
 
+// staleCard is the reply to a click dude can't resolve: most often a card
+// whose request was let go after requestsKept. Every card with an action
+// button also has an "Edit in dude" or "Open in dude" link (taskCard,
+// epicCard), which never stops working.
+var staleCard = fmt.Sprintf(`This card's buttons stop working after %d days. Use its "Edit in dude" or "Open in dude" link to open it in dude.`,
+	int(requestsKept.Hours()/24))
+
 // cardClick is a click on a card's Start, Stop, Discard or Start the epic.
 // Only the task's owner (every task's an epic click acts on) or an admin
 // may: anyone else is told privately and nothing changes. A refusal (the
@@ -406,7 +413,7 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		}
 		known := map[string]bool{cardStart: ref.Kind == "task", cardDiscard: true, cardStop: ref.Kind == "task", cardStartEpic: ref.Kind == "epic"}
 		if err != nil || !known[verb] || !ref.matchesCardLocation(mention, in) {
-			refusal = "dude doesn't know this card any more: open the task in dude."
+			refusal = staleCard
 			return errCardRefused
 		}
 		if who, err = whoIs(ctx, tx, providerID, in.WorkspaceID, in.User.ID); err != nil {

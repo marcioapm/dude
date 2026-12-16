@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/marciomartins/dude/orchestrator/internal/chat"
 	"github.com/marciomartins/dude/orchestrator/internal/db"
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakeslack"
@@ -919,5 +920,25 @@ func TestChatEpicCardStartWaitsForAWebStartWithoutDeadlock(t *testing.T) {
 	}
 	if n := w.count(`SELECT count(*) FROM task_auto_starts WHERE task_id = $1`, second); n != 1 {
 		t.Errorf("the blocked task is not set to start")
+	}
+}
+
+// A card whose request was let go (requestsKept) says why its buttons do
+// nothing and where to go instead; so does any click dude can't resolve.
+func TestChatCardPastItsRequestSaysItsButtonsExpired(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	if chat.RequestsKeptDays != 30 {
+		t.Fatalf("requestsKept is %d days", chat.RequestsKeptDays)
+	}
+	want := `This card's buttons stop working after 30 days. Use its "Edit in dude" or "Open in dude" link to open it in dude.`
+	w.click("Eli", "C1", c.ts, c.root, "card:nonsense:"+c.request)
+	w.exec(`DELETE FROM chat_requests WHERE id = $1`, c.request)
+	w.press("Eli", c, "start")
+	if got := w.ephemeralsTo("Eli"); len(got) != 2 || got[0] != want || got[1] != want {
+		t.Fatalf("Eli was told %q", got)
+	}
+	if w.deliveries(c.subject) != 0 || len(w.fake.Updates()) != 0 {
+		t.Error("an expired card acted or was edited")
 	}
 }
