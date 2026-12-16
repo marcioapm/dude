@@ -315,7 +315,7 @@ func (s *Service) epicCard(f epicFacts, request, slug string) Reply {
 		{ID: "card_start_epic", Label: "Start the epic", Value: cardValue(cardStartEpic, request), Style: "primary"},
 		open,
 		{ID: "card_discard", Label: "Discard", Value: cardValue(cardDiscard, request), Style: "danger",
-			Confirm: &Confirm{Title: "Discard " + f.Title + "?", Text: "Every task of it not started yet is closed as Won't do. You can reopen them in dude.",
+			Confirm: &Confirm{Title: "Discard this epic?", Text: "Every task of it not started yet is closed as Won't do. You can reopen them in dude.",
 				Yes: "Discard", No: "Cancel"}},
 	}
 	return Reply{Text: fmt.Sprintf("Opened epic %s › %s with %d tasks in Backlog", f.ProjectKey, f.Title, len(f.Tasks)),

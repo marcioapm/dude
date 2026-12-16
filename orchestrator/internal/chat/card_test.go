@@ -136,6 +136,94 @@ func TestChatTaskCardSaysWhatWasFiledWithItsButtons(t *testing.T) {
 	}
 }
 
+func TestChatCardSerializedPayloadBounds(t *testing.T) {
+	w := setup(t)
+	heavy := strings.Repeat("&<>", 66) + "&&"
+	check := func(c card, epic bool) string {
+		t.Helper()
+		var blocks []map[string]any
+		if err := json.Unmarshal(w.cardMessage(c).Blocks, &blocks); err != nil {
+			t.Fatal(err)
+		}
+		var text []string
+		checkText := func(v any, max int) string {
+			s := v.(map[string]any)["text"].(string)
+			if n := len([]rune(s)); n < 1 || n > max {
+				t.Errorf("text length %d outside [1,%d]", n, max)
+			}
+			return s
+		}
+		if len(blocks) > 50 {
+			t.Fatalf("%d blocks", len(blocks))
+		}
+		for _, b := range blocks {
+			switch b["type"] {
+			case "section":
+				text = append(text, checkText(b["text"], 3000))
+			case "context":
+				es := b["elements"].([]any)
+				if len(es) > 10 {
+					t.Errorf("%d context elements", len(es))
+				}
+				for _, e := range es {
+					checkText(e, 3000)
+				}
+			case "actions":
+				es := b["elements"].([]any)
+				if len(es) > 25 {
+					t.Errorf("%d action elements", len(es))
+				}
+				for _, e := range es {
+					btn := e.(map[string]any)
+					checkText(btn["text"], 75)
+					for key, max := range map[string]int{"action_id": 255, "value": 2000, "url": 3000} {
+						if s, ok := btn[key].(string); ok && len([]rune(s)) > max {
+							t.Errorf("%s exceeds %d", key, max)
+						}
+					}
+					if f, ok := btn["confirm"].(map[string]any); ok {
+						for key, max := range map[string]int{"title": 100, "text": 300, "confirm": 30, "deny": 30} {
+							checkText(f[key], max)
+						}
+						if epic && (f["title"].(map[string]any)["type"] != "plain_text" || checkText(f["title"], 100) != "Discard this epic?") {
+							t.Errorf("epic confirmation: %v", f)
+						}
+					}
+				}
+			}
+		}
+		return strings.Join(text, "\n")
+	}
+	task := w.filedTask("Eli", strings.Repeat("&", 600), heavy, heavy, heavy, heavy, heavy)
+	if got := check(task, false); strings.Count(got, "• &amp;&lt;&gt;") != 5 {
+		t.Error("not all five criteria survived escaping")
+	}
+
+	tasks := []map[string]any{{"ref": "t1", "title": "Waiting on many tasks", "goal": "g"}}
+	title := heavy
+	w.model.queue(answer(map[string]any{"route": "epic", "confidence": 0.9, "project": "BIL",
+		"new_epic": map[string]any{"title": title, "tasks": tasks}}))
+	root := w.mention("Eli", "C1", "", "open an epic")
+	epic := w.cardOf(root, "epic")
+	// Later relation changes are not limited by the intake's epic task cap.
+	w.exec(`INSERT INTO tasks (id, organization_id, project_id, number, title, status)
+		SELECT 'wi_card_bound_' || i, $1, $2, i, 'Blocker', 'received' FROM generate_series(1000, 1600) i`, w.org, w.project)
+	w.exec(`INSERT INTO task_relations (organization_id, from_task_id, to_task_id, kind, created_by_person)
+		SELECT $1, 'wi_card_bound_' || i, t.id, 'blocks', $3 FROM generate_series(1000, 1600) i CROSS JOIN tasks t WHERE t.epic_id = $2`,
+		w.org, epic.subject, w.people["Eli"][0])
+	if got := check(epic, true); !strings.Contains(got, strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(title)) {
+		t.Error("full epic title missing")
+	}
+	// Start refreshes the same card with the new list of blockers.
+	w.press("Eli", epic, "start_epic")
+	if got := check(epic, true); !strings.Contains(got, "Waiting on many tasks — starts after BIL-1000") || !strings.Contains(got, "…") {
+		t.Error("long epic blocker line lost its useful prefix")
+	}
+	if w.buttons(epic)["card_open"] == "" {
+		t.Error("full epic link missing")
+	}
+}
+
 // Start by the task's owner starts its delivery as the web's Start does,
 // once however often it is pressed, and edits the card in place: who
 // started it, when, Open in dude and Stop.
