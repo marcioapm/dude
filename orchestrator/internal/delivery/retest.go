@@ -181,13 +181,10 @@ func (i *Integration) cleanServerMerge() bool {
 // pull request's CI checks the merge itself. Unmeasured: tested.
 func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st *State) (bool, error) {
 	i := st.Integration
-	// The measurement and the gate stand for the merge GitHub made; a head
-	// moved since (a publish while the step waited) is untested work.
-	if st.Heads[i.Repo] != strings.TrimPrefix(i.RunID, "server-") {
+	pre := st.preMerge()
+	if pre == nil {
 		return false, nil
 	}
-	pre := maps.Clone(st.Heads)
-	pre[i.Repo] = i.Head
 	prev, err := w.s.PreviousRound(ctx, sc.OrganizationID, st.TaskID, st.Attempt, PhaseTest, "")
 	if err != nil || prev == nil {
 		return false, err
@@ -201,7 +198,7 @@ func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st 
 		return false, err
 	}
 	m, err := w.mergeChange(ctx, sc, st)
-	if err != nil || !m.Measured || len(m.Merged) == 0 || intersects(m.Merged, m.Task) || affectsEveryChange(m.Merged) {
+	if err != nil || !m.untouched() {
 		return false, err
 	}
 	if err := w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) error {
@@ -222,6 +219,47 @@ func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st 
 	}
 	st.TestRunID = prev.ID
 	return true, nil
+}
+
+// preMerge is the heads before st's clean before-PR merge while the heads
+// are still that merge's; nil for any other integration, or once a head
+// moved since (a publish while the step waited): untested work.
+func (st *State) preMerge() map[string]string {
+	i := st.Integration
+	if i == nil || !i.cleanServerMerge() || st.Heads[i.Repo] != strings.TrimPrefix(i.RunID, "server-") {
+		return nil
+	}
+	pre := maps.Clone(nonNilMap(st.Heads))
+	pre[i.Repo] = i.Head
+	return pre
+}
+
+// untouched says the merge's paths were measured, share none with the
+// task's, and reach no other change: what lets a merge skip its re-test
+// (carryOverMerge) and keep the person's Open (carryGateOverCleanMerge).
+func (m MergeChange) untouched() bool {
+	return m.Measured && len(m.Merged) > 0 && !intersects(m.Merged, m.Task) && !affectsEveryChange(m.Merged)
+}
+
+// carryGateOverCleanMerge is carryOverMerge's carry of the gate for a clean
+// before-PR merge whose test was not skipped, once the test gate passed it:
+// an Open or Draft given at the heads before the merge holds at the merged
+// heads when the merge touched none of the task's files. Unmeasured, it is
+// left as it is, and the decision before the pull request asks again.
+func (w *steps) carryGateOverCleanMerge(ctx context.Context, sc workflow.StepContext, st *State) error {
+	pre := st.preMerge()
+	// Read again in the row, locked (carryGateOverMergeTx); this spares
+	// GitHub's compare when there is nothing to carry.
+	if pre == nil || st.GateAt == nil || !maps.Equal(nonNilMap(st.GateAt.Heads), pre) {
+		return nil
+	}
+	m, err := w.mergeChange(ctx, sc, st)
+	if err != nil || !m.untouched() {
+		return err
+	}
+	return w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) error {
+		return carryGateOverMergeTx(ctx, tx, sc.WorkflowRunID, st, pre)
+	})
 }
 
 // wakeLiveConductorTx is RecordWakeTx for a task whose conductor is live;

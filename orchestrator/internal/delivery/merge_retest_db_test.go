@@ -151,6 +151,65 @@ func TestACleanMergeSkipMovesOnlyAGateGivenAtThePreMergeHeads(t *testing.T) {
 	}
 }
 
+// A merge tested again (no skip) that passed: the person's Open given at
+// the heads before it moves to the merged heads only for dude's own clean
+// merge, measured, of files the task did not change, while the head is
+// still the merge; anything else leaves it where it was given.
+func TestACleanMergeTestedAgainCarriesTheGateOnlyWhenItTouchedNoTaskFile(t *testing.T) {
+	other := map[string]string{"lib/other.go": "package lib"}
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		set   func(f *verdictFixture, st *State)
+		carry bool
+	}{
+		{"other files", other, nil, true},
+		{"the task's file", map[string]string{"app/greet.go": "package app"}, nil, false},
+		{"a lockfile", map[string]string{"lib/other.go": "package lib", "web/bun.lock": "{}"}, nil, false},
+		{"unmeasured: GitHub refuses the compare", other, func(f *verdictFixture, _ *State) {
+			f.gh.Set(func(s *fakegithub.Server) {
+				s.Intercept = func(r *http.Request) int {
+					if strings.Contains(r.URL.Path, "/compare/") {
+						return http.StatusUnprocessableEntity
+					}
+					return 0
+				}
+			})
+		}, false},
+		{"a merge not answered by MergeCommit", other, func(_ *verdictFixture, st *State) { st.Integration.ServerMerge = false }, false},
+		{"an agent's integration", other, func(_ *verdictFixture, st *State) { st.Integration.RunID = "run_integration" }, false},
+		{"the head moved since the merge", other, func(f *verdictFixture, st *State) {
+			st.Heads["repo"] = f.gh.CommitFiles("feature", "A fix", map[string]string{"app/greet.go": "package app // fixed"})
+		}, false},
+		{"the Open given at other heads", other, func(f *verdictFixture, st *State) {
+			st.GateAt = &GateAt{Heads: map[string]string{"repo": strings.Repeat("0", 40)}}
+			f.setGate(st.GateAt.Heads, false)
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, st, sc := mergeFixture(t, c.files)
+			given := maps.Clone(st.Heads)
+			f.setGate(given, false)
+			st.GateAt = &GateAt{Heads: maps.Clone(given)}
+			f.merged(st, sc, "repo")
+			if c.set != nil {
+				c.set(f, st)
+			}
+			before := f.gate()
+			if err := f.steps.carryGateOverCleanMerge(f.ctx, sc, st); err != nil {
+				t.Fatal(err)
+			}
+			want := before
+			if c.carry {
+				want = &GateAt{Heads: map[string]string{"repo": f.gh.SHA("feature")}}
+			}
+			if got := f.gate(); !reflect.DeepEqual(got, want) || !reflect.DeepEqual(st.GateAt.Heads, want.Heads) {
+				t.Fatalf("gate in the row %+v, in the state %+v; want %+v", got, st.GateAt, want)
+			}
+		})
+	}
+}
+
 // setGate records the person's Open or Draft at heads in the delivery's row.
 func (f *verdictFixture) setGate(heads map[string]string, draft bool) {
 	f.t.Helper()

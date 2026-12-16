@@ -1860,6 +1860,11 @@ func (w *steps) awaitTest(ctx context.Context, sc workflow.StepContext) (workflo
 // requests with nothing new to open: nothing to decide.
 func (w *steps) beforePR(ctx context.Context, sc workflow.StepContext, st *State, line string) (workflow.Result, error) {
 	if st.Integration != nil {
+		// Past the merge's test (passed, or none due): dude's own clean
+		// merge keeps the person's Open when it touched no task file.
+		if err := w.carryGateOverCleanMerge(ctx, sc, st); err != nil {
+			return workflow.Result{}, err
+		}
 		return workflow.Result{Next: "openPullRequest", State: st}, nil
 	}
 	if st.adoptedPR() || st.ActingOnPR {
