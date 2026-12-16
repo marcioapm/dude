@@ -317,8 +317,13 @@ func TestClosingTheFakeReleasesGatedInput(t *testing.T) {
 	if err := c.Input(context.Background(), run.ID, lux.InputRequest{Text: "more", RequestID: "req_1"}); err != nil {
 		t.Fatal(err)
 	}
-	if n := inputWorkers(); n != 1 {
-		t.Fatalf("%d gated workers, want 1", n)
+	// The fake answers the POST before its gated worker goroutine is
+	// scheduled, so wait for the worker rather than counting at once.
+	for deadline := time.Now().Add(2 * time.Second); inputWorkers() != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			fake.Close()
+			t.Fatalf("%d gated workers, want 1", inputWorkers())
+		}
 	}
 	fake.Close()
 	for deadline := time.Now().Add(2 * time.Second); inputWorkers() > 0; time.Sleep(10 * time.Millisecond) {
