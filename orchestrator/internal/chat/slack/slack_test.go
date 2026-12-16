@@ -154,6 +154,11 @@ func TestParseInteractionReadsAClickedChoice(t *testing.T) {
 		in.Value != "chr_1:bil" || !strings.HasPrefix(in.ID, "T1:U1:") {
 		t.Fatalf("interaction %+v", in)
 	}
+	payload, _ = jsonMarshal(fakeslack.Click("T1", "D1", "1.5", "", "U1", "chr_1:bil"))
+	in, err = p.ParseInteraction([]byte(url.Values{"payload": {string(payload)}}.Encode()))
+	if err != nil || in.ThreadID != "1.5" || in.MessageID != "1.5" {
+		t.Fatalf("top-level click: %+v, %v", in, err)
+	}
 	for _, bad := range []string{"", "payload=not-json", "payload=" + url.QueryEscape(`{"type":"view_submission"}`)} {
 		if _, err := p.ParseInteraction([]byte(bad)); err == nil {
 			t.Fatalf("%q parsed", bad)

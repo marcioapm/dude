@@ -305,6 +305,27 @@ func TestChatTaskCardButtonsAreTheOwnersOrAnAdmins(t *testing.T) {
 	}
 }
 
+func TestChatCardWithMissingSavedMessageDoesNotAct(t *testing.T) {
+	w := setup(t)
+	first := w.filedTask("Eli", "First task.")
+	second := w.filedTask("Eli", "Second task.")
+	w.exec(`UPDATE chat_requests SET question_message_id = NULL WHERE id = $1`, second.request)
+	w.press("Eli", second, "start")
+	if w.deliveries(second.subject) != 0 || len(w.fake.Updates()) != 0 {
+		t.Fatal("an unresolved card changed state or was edited")
+	}
+	w.exec(`UPDATE chat_requests SET question_message_id = $2 WHERE id = $1`, second.request, second.ts)
+	w.press("Eli", second, "start")
+	if w.deliveries(second.subject) != 1 || w.deliveries(first.subject) != 0 || w.buttons(first)["card_start"] == "" || w.buttons(second)["card_stop"] == "" {
+		t.Fatal("Start did not act on and edit only the second card")
+	}
+	for _, u := range w.fake.Updates() {
+		if u.TS != second.ts {
+			t.Fatalf("edited the wrong message: %s", u.TS)
+		}
+	}
+}
+
 // A start the rule refuses (blocked) is said privately in its own words;
 // the card is unchanged and the refusal recorded as the web's.
 func TestChatTaskCardStartRefusalIsSaidPrivately(t *testing.T) {

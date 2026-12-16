@@ -348,6 +348,14 @@ type cardRef struct {
 	Request, Kind, Subject, Conversation, Message string
 }
 
+// matchesCardLocation checks the coordinates of the original bot reply.
+// A top-level DM reply is itself the root; all other replies get the
+// original mention's thread, including a top-level mention in a channel.
+func (r cardRef) matchesCardLocation(m Mention, in Interaction) bool {
+	return r.Message != "" && r.Message == in.MessageID && m.ThreadID != "" &&
+		r.Conversation == in.ConversationID && firstNonEmpty(threadOf(m), r.Message) == in.ThreadID
+}
+
 // errCardRefused rolls a click's transaction back once its refusal is known.
 var errCardRefused = errors.New("the card's action was refused")
 
@@ -365,48 +373,47 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		inst      Installation
 		installed bool
 		ref       cardRef
-		found     bool
 		who       asker
-		admin     bool
+		refusal   string
+		started   bool
+		refused   error
+		closures  []delivery.Closed
 	)
-	if err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
+	private := func(text string) error {
+		s.noteFailure(ctx, d.Org, providerID, p.PostEphemeral(ctx, inst, in.ConversationID, in.ThreadID, in.User.ID, Reply{Text: text}))
+		return nil
+	}
+	err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
 		var err error
 		if inst, installed, err = loadInstallation(ctx, tx, providerID); err != nil || !installed || inst.WorkspaceID != in.WorkspaceID {
 			installed = false
 			return err
 		}
-		err = tx.QueryRow(ctx, `SELECT id, result_kind, result_id, conversation_id, COALESCE(question_message_id, '') FROM chat_requests
-			WHERE id = $1 AND provider = $2 AND external_workspace_id = $3 AND conversation_id = $4 AND result_kind IN ('task', 'epic')`,
-			reqID, providerID, in.WorkspaceID, in.ConversationID).Scan(&ref.Request, &ref.Kind, &ref.Subject, &ref.Conversation, &ref.Message)
+		var mention Mention
+		err = tx.QueryRow(ctx, `SELECT id, result_kind, result_id, conversation_id, COALESCE(question_message_id, ''), mention FROM chat_requests
+			WHERE organization_id = current_organization_id() AND id = $1 AND provider = $2 AND external_workspace_id = $3
+			  AND conversation_id = $4 AND result_kind IN ('task', 'epic')`,
+			reqID, providerID, in.WorkspaceID, in.ConversationID).Scan(&ref.Request, &ref.Kind, &ref.Subject, &ref.Conversation, &ref.Message, &mention)
 		if err != nil && !db.IsNotFound(err) {
 			return err
 		}
-		found = err == nil
-		if who, err = whoIs(ctx, tx, providerID, in.WorkspaceID, in.User.ID); err != nil || who.Person == "" {
+		known := map[string]bool{cardStart: ref.Kind == "task", cardDiscard: true, cardStop: ref.Kind == "task", cardStartEpic: ref.Kind == "epic"}
+		if err != nil || !known[verb] || !ref.matchesCardLocation(mention, in) {
+			refusal = "dude doesn't know this card any more: open the task in dude."
+			return errCardRefused
+		}
+		if who, err = whoIs(ctx, tx, providerID, in.WorkspaceID, in.User.ID); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1`, who.Person).Scan(&admin)
-	}); err != nil || !installed {
-		return err
-	}
-	private := func(text string) error {
-		s.noteFailure(ctx, d.Org, providerID, p.PostEphemeral(ctx, inst, in.ConversationID, in.ThreadID, in.User.ID, Reply{Text: text}))
-		return nil
-	}
-	known := map[string]bool{cardStart: ref.Kind == "task", cardDiscard: true, cardStop: ref.Kind == "task", cardStartEpic: ref.Kind == "epic"}
-	if !found || !known[verb] {
-		return private("dude doesn't know this card any more: open the task in dude.")
-	}
-	// The click came from the card: its message is the card's, kept or not.
-	ref.Message = firstNonEmpty(ref.Message, in.MessageID)
-	var (
-		refusal  string
-		started  bool
-		refused  error
-		closures []delivery.Closed
-	)
-	err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
-		var err error
+		var admin bool
+		if who.Person != "" {
+			if err := tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1 AND removed_at IS NULL`, who.Person).Scan(&admin); err != nil {
+				if !db.IsNotFound(err) {
+					return err
+				}
+				who.Person = ""
+			}
+		}
 		if ref.Kind == "task" {
 			started, closures, refusal, err = s.taskAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
 		} else {
@@ -433,7 +440,7 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		}
 		return private(refusal)
 	}
-	if err != nil {
+	if err != nil || !installed {
 		return err
 	}
 	if (started || len(closures) > 0) && s.RunStarted != nil {
