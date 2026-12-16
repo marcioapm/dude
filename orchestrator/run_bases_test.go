@@ -73,6 +73,21 @@ func TestAChildsExplicitBaseWinsOverThePullRequestsHead(t *testing.T) {
 	}
 }
 
+// With no commit named, a verification checks the pull request's head
+// GitHub's update made, not the delivery's head from before it.
+func TestAVerificationWithNoCommitChecksThePullRequestsHeadAfterGitHubUpdatedIt(t *testing.T) {
+	w, task, merged, _ := updatedUnderTheDelivery(t)
+	w.onModel("investigator", "fake/scripted")
+	out := w.must(task, "verify", `{"commands":["true"]}`)
+	child, _ := out["runId"].(string)
+	if out["commit"] != merged {
+		t.Fatalf("verify answered %v, want commit %s", out, merged)
+	}
+	if got := w.childBases(child); got["target"] != merged {
+		t.Fatalf("the verifier's base_refs %v, want target at %s", got, merged)
+	}
+}
+
 // With no pull request yet, a child starts from the delivery's heads.
 func TestAChildStartsFromTheDeliverysHeadsBeforeAnyPullRequest(t *testing.T) {
 	w := conducting(t)

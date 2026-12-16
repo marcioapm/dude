@@ -119,7 +119,11 @@ func VerifyStart(ctx context.Context, tx pgx.Tx, ref RunRef, in VerifyAsk, key s
 			return StartChildInput{}, err
 		}
 		if d != nil {
-			commit = d.State.Heads[repo]
+			bases, err := runBasesTx(ctx, tx, ref.TaskID, &d.State)
+			if err != nil {
+				return StartChildInput{}, err
+			}
+			commit = bases[repo]
 		}
 		if commit == "" {
 			return StartChildInput{}, refusef(rVerifyNoCommit, repo)
