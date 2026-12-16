@@ -766,6 +766,125 @@ func TestChatEpicCardDiscardSaysWhatItCouldNotClose(t *testing.T) {
 	}
 }
 
+// beforeSecond runs fn (on the owner's connection) before the epic's
+// Discard closes its second task, and only then.
+func (w *world) beforeSecond(c card, fn func(ctx context.Context) error) {
+	second := w.epicTask(c, 2)
+	w.svc.SetBeforeDiscard(func(ctx context.Context, task string) error {
+		if task != second {
+			return nil
+		}
+		return fn(ctx)
+	})
+}
+
+// epicTasks is each of the epic's tasks as number:status:resolution.
+func (w *world) epicTasks(c card) string {
+	w.t.Helper()
+	return w.one(`SELECT string_agg(number || ':' || status::text || ':' || COALESCE(resolution::text, ''), ',' ORDER BY number)
+		FROM tasks WHERE epic_id = $1`, c.subject)
+}
+
+// discardRefused checks the epic's tasks ended as want (number:status:
+// resolution) and name was told once, in said.
+func (w *world) discardRefused(c card, name, want, said string) {
+	w.t.Helper()
+	if r := w.epicTasks(c); r != want {
+		w.t.Fatalf("tasks %s, want %s", r, want)
+	}
+	if got := w.ephemeralsTo(name); len(got) != 1 || got[0] != said {
+		w.t.Errorf("%s was told %q", name, got)
+	}
+}
+
+// Discard checks each task again in its own transaction: one given to
+// someone else meanwhile is not the clicker's to close.
+func TestChatEpicCardDiscardRefusesATaskReassignedMeanwhile(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	w.exec(`UPDATE people SET role = 'member' WHERE id = $1`, w.people["Márcia"][0])
+	before := strings.Split(w.epicTasks(c), ",")[1]
+	w.beforeSecond(c, func(ctx context.Context) error {
+		_, err := w.owner.Exec(ctx, `UPDATE task_people SET person_id = $2 WHERE task_id = $1`, w.epicTask(c, 2), w.people["Eli"][0])
+		return err
+	})
+	w.press("Márcia", c, "discard")
+	w.discardRefused(c, "Márcia", "1:aborted:wont_do,"+before+",3:aborted:wont_do",
+		"Discarded 2 of 3. Couldn't discard BIL-2: only Eli, the owner, or an admin can discard this.")
+}
+
+// An admin who is not the owner, demoted before the second task's close,
+// may no longer close what is not theirs: the second and third are left.
+func TestChatEpicCardDiscardRefusesAnAdminDemotedMeanwhile(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	before := strings.Split(w.epicTasks(c), ",")
+	w.beforeSecond(c, func(ctx context.Context) error {
+		_, err := w.owner.Exec(ctx, `UPDATE people SET role = 'member' WHERE id = $1`, w.people["Márcia"][0])
+		return err
+	})
+	w.press("Márcia", c, "discard")
+	w.discardRefused(c, "Márcia", "1:aborted:wont_do,"+before[1]+","+before[2],
+		"Discarded 1 of 3. Couldn't discard BIL-2: only Eli, the owner, or an admin can discard this; "+
+			"BIL-3: only Eli, the owner, or an admin can discard this.")
+}
+
+// The owner, removed from the organization before the second task's
+// close, owns nothing now (the task has no current owner to name).
+func TestChatEpicCardDiscardRefusesAnOwnerRemovedMeanwhile(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Eli")
+	before := strings.Split(w.epicTasks(c), ",")
+	w.beforeSecond(c, func(ctx context.Context) error {
+		_, err := w.owner.Exec(ctx, `UPDATE people SET removed_at = now() WHERE id = $1`, w.people["Eli"][0])
+		return err
+	})
+	w.press("Eli", c, "discard")
+	w.discardRefused(c, "Eli", "1:aborted:wont_do,"+before[1]+","+before[2],
+		"Discarded 1 of 3. Couldn't discard BIL-2: only the owner or an admin can discard this; "+
+			"BIL-3: only the owner or an admin can discard this.")
+}
+
+// A task someone else closed meanwhile is skipped, not refused: nothing is
+// said, and the card, every task closed, says who discarded the first.
+func TestChatEpicCardDiscardSkipsATaskClosedMeanwhile(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	w.beforeSecond(c, func(ctx context.Context) error {
+		return w.svc.DB.InOrg(ctx, w.org, func(tx pgx.Tx) error {
+			_, err := delivery.CloseTx(ctx, tx, w.org, delivery.CloseInput{TaskID: w.epicTask(c, 2), Resolution: delivery.ResolutionWontDo,
+				Actor: delivery.Actor{ActorType: "person", ActorID: w.people["Eli"][0], Person: w.people["Eli"][0], Name: "Eli"}})
+			return err
+		})
+	})
+	w.press("Márcia", c, "discard")
+	if r := w.one(`SELECT string_agg(number || ':' || status::text || ':' || COALESCE(resolution::text, '') || ':' || COALESCE(closed_by, ''), ',' ORDER BY number)
+		FROM tasks WHERE epic_id = $1`, c.subject); r != fmt.Sprintf("1:aborted:wont_do:%[1]s,2:aborted:wont_do:%[2]s,3:aborted:wont_do:%[1]s",
+		w.people["Márcia"][0], w.people["Eli"][0]) {
+		t.Fatalf("tasks %s", r)
+	}
+	if got := w.fake.Ephemerals(); len(got) != 0 {
+		t.Errorf("told %+v", got)
+	}
+	if m := w.cardMessage(c); m.Text != "Discarded by Márcia" || strings.Contains(string(m.Blocks), "actions") {
+		t.Errorf("card %+v", m)
+	}
+}
+
+// waitSwept is the sweep's error, or the test's failure if it does not
+// finish within 30 seconds (a hang, not a slow machine).
+func waitSwept(t *testing.T, swept <-chan error) {
+	t.Helper()
+	select {
+	case err := <-swept:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the sweep did not finish in 30s")
+	}
+}
+
 // A web Close of one of the epic's tasks, holding its locks before the
 // org's task_relations lock, while the epic's Discard runs: the Discard
 // closed the task before it in a transaction of its own and committed, so
@@ -826,9 +945,7 @@ func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-swept; err != nil {
-		t.Fatal(err)
-	}
+	waitSwept(t, swept)
 	// Handled at its first attempt: no retry of a deadlock victim.
 	if r := w.one(`SELECT string_agg(number || ':' || COALESCE(resolution::text, '') || ':' || COALESCE(closed_by, ''), ',' ORDER BY number)
 		FROM tasks WHERE epic_id = $1`, c.subject); r != fmt.Sprintf("1:wont_do:%[1]s,2:wont_do:%[2]s,3:wont_do:%[1]s", w.people["Márcia"][0], w.people["Eli"][0]) {
@@ -898,9 +1015,7 @@ func TestChatEpicCardStartWaitsForAWebStartWithoutDeadlock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-swept; err != nil {
-		t.Fatal(err)
-	}
+	waitSwept(t, swept)
 	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1`, first); n != 1 {
 		t.Errorf("%d deliveries of the ready task after the first attempt", n)
 	}

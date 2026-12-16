@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -419,14 +421,12 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		if who, err = whoIs(ctx, tx, providerID, in.WorkspaceID, in.User.ID); err != nil {
 			return err
 		}
-		var admin bool
-		if who.Person != "" {
-			if err := tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1 AND removed_at IS NULL`, who.Person).Scan(&admin); err != nil {
-				if !db.IsNotFound(err) {
-					return err
-				}
-				who.Person = ""
-			}
+		current, admin, err := personRole(ctx, tx, who.Person)
+		if err != nil {
+			return err
+		}
+		if !current {
+			who.Person = ""
 		}
 		if ref.Kind == "task" {
 			started, closures, refusal, err = s.taskAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
@@ -710,11 +710,12 @@ func (s *Service) discardEach(ctx context.Context, org string, tasks []epicTaskF
 				if err != nil {
 					return err
 				}
-				admin, err := isAdmin(ctx, tx, who.Person)
+				// As cardClick checks it: a person removed since owns nothing.
+				current, admin, err := personRole(ctx, tx, who.Person)
 				if err != nil {
 					return err
 				}
-				if who.Person == "" || (!admin && f.OwnerID != who.Person) {
+				if !current || (!admin && f.OwnerID != who.Person) {
 					refusal = onlyOwner(f.OwnerName, cardVerbWords[cardDiscard])
 					return errCardRefused
 				}
@@ -747,7 +748,7 @@ func (s *Service) discardEach(ctx context.Context, org string, tasks []epicTaskF
 			s.log().Warn("an epic card's Discard did not close a task", "task", t.ID, "error", err)
 			refusal = "something went wrong, try again"
 		}
-		failed = append(failed, t.Key+": "+strings.TrimRight(strings.TrimSpace(refusal), "."))
+		failed = append(failed, t.Key+": "+spliced(refusal))
 	}
 	return closed, failed, tried
 }
@@ -758,17 +759,31 @@ func taskNumber(key string) int {
 	return n
 }
 
-// isAdmin says person is an admin of the organization, now.
-func isAdmin(ctx context.Context, tx pgx.Tx, person string) (bool, error) {
+// personRole says whether person is, now, a member of the organization
+// (not removed) and whether an admin of it. A click is a person's only
+// while they are current: cardClick and discardEach's re-check both ask.
+func personRole(ctx context.Context, tx pgx.Tx, person string) (current, admin bool, err error) {
 	if person == "" {
-		return false, nil
+		return false, false, nil
 	}
-	var admin bool
-	err := tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1 AND removed_at IS NULL`, person).Scan(&admin)
+	err = tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1 AND removed_at IS NULL`, person).Scan(&admin)
 	if db.IsNotFound(err) {
-		return false, nil
+		return false, false, nil
 	}
-	return admin, err
+	return err == nil, admin, err
+}
+
+// spliced is a refusal's words to say after a colon: its first letter
+// lowered when it begins a sentence ("Only Eli…" is "only Eli…"), a key or
+// acronym ("BIL-2 …") left as it is.
+func spliced(refusal string) string {
+	refusal = strings.TrimRight(strings.TrimSpace(refusal), ".")
+	first, size := utf8.DecodeRuneInString(refusal)
+	next, _ := utf8.DecodeRuneInString(refusal[size:])
+	if !unicode.IsUpper(first) || !unicode.IsLower(next) {
+		return refusal
+	}
+	return string(unicode.ToLower(first)) + refusal[size:]
 }
 
 // updateCard edits the card to say where its task or epic stands now.
