@@ -1,12 +1,15 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -379,6 +382,9 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		started   bool
 		refused   error
 		closures  []delivery.Closed
+		// An epic's Discard: the tasks to close, each in its own
+		// transaction once this one has checked the click.
+		discard []epicTaskFacts
 	)
 	private := func(text string) error {
 		s.noteFailure(ctx, d.Org, providerID, p.PostEphemeral(ctx, inst, in.ConversationID, in.ThreadID, in.User.ID, Reply{Text: text}))
@@ -418,7 +424,7 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		if ref.Kind == "task" {
 			started, closures, refusal, err = s.taskAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
 		} else {
-			started, closures, refusal, err = s.epicAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
+			started, discard, refusal, err = s.epicAction(ctx, tx, d.Org, ref.Subject, verb, who, admin)
 		}
 		if err != nil {
 			if words, ok := actionRefusal(err); ok {
@@ -443,6 +449,15 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 	}
 	if err != nil || !installed {
 		return err
+	}
+	var failed []string
+	if len(discard) > 0 {
+		var tried int
+		closures, failed, tried = s.discardEach(ctx, d.Org, discard, who)
+		if len(failed) > 0 {
+			// Said once, before the card's edit, which a retry may repeat.
+			_ = private(fmt.Sprintf("Discarded %d of %d. Couldn't discard %s.", len(closures), tried, strings.Join(failed, "; ")))
+		}
 	}
 	if (started || len(closures) > 0) && s.RunStarted != nil {
 		s.RunStarted()
@@ -559,10 +574,11 @@ func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb s
 
 // epicAction does an epic card's click in tx. Start the epic starts every
 // task not started with no open blocker now (StartTx, Deliver) and sets
-// every other to start when unblocked (Deliver); Discard closes every task
-// not started as Won't do (CloseTx). Each task it acts on must be the
-// person's, unless they are an admin.
-func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb string, who asker, admin bool) (bool, []delivery.Closed, string, error) {
+// every other to start when unblocked (Deliver), atomically; Discard only
+// checks here and returns the tasks to close (discardEach closes each in a
+// transaction of its own). Each task it acts on must be the person's,
+// unless they are an admin.
+func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb string, who asker, admin bool) (bool, []epicTaskFacts, string, error) {
 	f, err := loadEpicFacts(ctx, tx, epicID)
 	if db.IsNotFound(err) {
 		return false, nil, "That epic is gone.", nil
@@ -620,18 +636,118 @@ func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb s
 		}
 		return started, nil, "", nil
 	case cardDiscard:
-		var out []delivery.Closed
-		for _, t := range todo {
-			closed, err := delivery.CloseTx(ctx, tx, org, delivery.CloseInput{TaskID: t.ID, Resolution: delivery.ResolutionWontDo,
-				Actor: delivery.Actor{ActorType: "person", ActorID: who.Person, Person: who.Person, Name: who.Name}})
-			if err != nil {
-				return false, nil, "", err
-			}
-			out = append(out, closed)
-		}
-		return false, out, "", nil
+		// Not here: one CloseTx per transaction (discardEach), so no
+		// transaction holds the org's task_relations lock (closeTx) while
+		// it waits for another task's row, which a web Close holds before
+		// that lock.
+		return false, todo, "", nil
 	}
 	return false, nil, "", nil
+}
+
+// discardEach closes each of an epic's tasks as Won't do, by number, each
+// in its own transaction, checked again there on current data (still not
+// started, still the person's unless they are an admin). One that is not
+// closed does not stop the others. It returns what was closed, why each
+// other was not ("KEY: reason"), and how many it tried (a task closed
+// meanwhile by someone else is not counted).
+func (s *Service) discardEach(ctx context.Context, org string, tasks []epicTaskFacts, who asker) ([]delivery.Closed, []string, int) {
+	tasks = slices.Clone(tasks)
+	slices.SortFunc(tasks, func(a, b epicTaskFacts) int { return cmp.Compare(taskNumber(a.Key), taskNumber(b.Key)) })
+	var (
+		closed []delivery.Closed
+		failed []string
+		tried  int
+	)
+	for _, t := range tasks {
+		var (
+			out     delivery.Closed
+			refusal string
+			skip    bool
+		)
+		var err error
+		if s.beforeDiscard != nil {
+			err = s.beforeDiscard(ctx, t.ID)
+		}
+		if err == nil {
+			err = s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
+				if _, err := loadTaskFacts(ctx, tx, t.ID); db.IsNotFound(err) {
+					refusal = "that task is gone"
+					return errCardRefused
+				} else if err != nil {
+					return err
+				}
+				// Locked as CloseTx locks it (its Chat, its delivery, its row:
+				// StopAllTx), so what is checked is what is closed.
+				if _, err := delivery.LockLiveWorkTx(ctx, tx, t.ID); err != nil {
+					return err
+				}
+				if _, _, err := delivery.LockEscalationTx(ctx, tx, t.ID); err != nil {
+					return err
+				}
+				f, err := loadTaskFacts(ctx, tx, t.ID)
+				if err != nil {
+					return err
+				}
+				admin, err := isAdmin(ctx, tx, who.Person)
+				if err != nil {
+					return err
+				}
+				if who.Person == "" || (!admin && f.OwnerID != who.Person) {
+					refusal = onlyOwner(f.OwnerName, cardVerbWords[cardDiscard])
+					return errCardRefused
+				}
+				switch f.state() {
+				case cardClosed:
+					skip = true
+					return nil
+				case cardStarted:
+					refusal = "it has started, so Stop it instead or close it in dude"
+					return errCardRefused
+				}
+				out, err = delivery.CloseTx(ctx, tx, org, delivery.CloseInput{TaskID: t.ID, Resolution: delivery.ResolutionWontDo,
+					Actor: delivery.Actor{ActorType: "person", ActorID: who.Person, Person: who.Person, Name: who.Name}})
+				if words, ok := actionRefusal(err); ok {
+					refusal = words
+					return errCardRefused
+				}
+				return err
+			})
+		}
+		if skip && err == nil {
+			continue
+		}
+		tried++
+		switch {
+		case err == nil:
+			closed = append(closed, out)
+			continue
+		case !errors.Is(err, errCardRefused):
+			s.log().Warn("an epic card's Discard did not close a task", "task", t.ID, "error", err)
+			refusal = "something went wrong, try again"
+		}
+		failed = append(failed, t.Key+": "+strings.TrimRight(strings.TrimSpace(refusal), "."))
+	}
+	return closed, failed, tried
+}
+
+// taskNumber is the number of a task's key (BIL-12 is 12).
+func taskNumber(key string) int {
+	n, _ := strconv.Atoi(key[strings.LastIndex(key, "-")+1:])
+	return n
+}
+
+// isAdmin says person is an admin of the organization, now.
+func isAdmin(ctx context.Context, tx pgx.Tx, person string) (bool, error) {
+	if person == "" {
+		return false, nil
+	}
+	var admin bool
+	err := tx.QueryRow(ctx, `SELECT role = 'admin' FROM people WHERE id = $1 AND removed_at IS NULL`, person).Scan(&admin)
+	if db.IsNotFound(err) {
+		return false, nil
+	}
+	return admin, err
 }
 
 // updateCard edits the card to say where its task or epic stands now.

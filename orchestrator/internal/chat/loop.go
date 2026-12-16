@@ -248,6 +248,9 @@ type serviceState struct {
 	beforeMake func(ctx context.Context) error
 	// Runs before a link click reads its request; tests fail it there.
 	beforeLinkRead func(ctx context.Context) error
+	// Runs before an epic card's Discard closes each task, in no
+	// transaction; tests change the world there.
+	beforeDiscard func(ctx context.Context, taskID string) error
 	// DeliveryTimeout, shortened by tests.
 	deliveryTimeout time.Duration
 	// Where SettleMarks reads its next page; only its loop calls it.

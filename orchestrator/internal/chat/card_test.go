@@ -1,7 +1,9 @@
 package chat_test
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/marciomartins/dude/orchestrator/internal/db"
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakeslack"
 )
@@ -711,11 +714,140 @@ func TestChatEpicCardDiscardClosesItsTasks(t *testing.T) {
 	if n := w.count(`SELECT count(*) FROM tasks WHERE epic_id = $1 AND resolution IS NOT NULL`, c.subject); n != 0 {
 		t.Fatalf("another member closed %d", n)
 	}
+	if got := w.ephemeralsTo("Eli"); len(got) != 1 || got[0] != "Only Márcia, the owner, or an admin can discard this." || len(w.fake.Updates()) != 0 {
+		t.Errorf("Eli was told %q; %d card edits", got, len(w.fake.Updates()))
+	}
 	w.press("Márcia", c, "discard")
 	if n := w.count(`SELECT count(*) FROM tasks WHERE epic_id = $1 AND resolution = 'wont_do' AND status = 'aborted'`, c.subject); n != 3 {
 		t.Fatalf("%d closed", n)
 	}
+	if n := w.count(`SELECT count(*) FROM events e JOIN tasks t ON t.id = e.task_id WHERE t.epic_id = $1 AND e.event_type = 'task.closed'
+		AND e.actor_id = $2`, c.subject, w.people["Márcia"][0]); n != 3 {
+		t.Errorf("%d task.closed events", n)
+	}
 	if m := w.cardMessage(c); m.Text != "Discarded by Márcia" || strings.Contains(string(m.Blocks), "actions") {
 		t.Errorf("card %+v", m)
+	}
+	if got := w.ephemeralsTo("Márcia"); len(got) != 0 {
+		t.Errorf("Márcia was told %q", got)
+	}
+}
+
+// epicTask is the id of the epic's task numbered n.
+func (w *world) epicTask(c card, n int) string {
+	w.t.Helper()
+	return w.one(`SELECT id FROM tasks WHERE epic_id = $1 AND number = $2`, c.subject, n)
+}
+
+// Discard closes each task in its own transaction: one that started
+// between the click and its close is said, once, in its refusal's words;
+// the others are closed, and the card shows where each stands.
+func TestChatEpicCardDiscardSaysWhatItCouldNotClose(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	second := w.epicTask(c, 2)
+	w.svc.SetBeforeDiscard(func(ctx context.Context, task string) error {
+		if task != second {
+			return nil
+		}
+		return w.svc.DB.InOrg(ctx, w.org, func(tx pgx.Tx) error {
+			_, err := delivery.SetTaskStatusTx(ctx, tx, w.org, w.project, task, "", "running", "implementing")
+			return err
+		})
+	})
+	w.press("Márcia", c, "discard")
+	if r := w.one(`SELECT string_agg(number || ':' || status::text || ':' || COALESCE(resolution::text, ''), ',' ORDER BY number)
+		FROM tasks WHERE epic_id = $1`, c.subject); r != "1:aborted:wont_do,2:running:,3:aborted:wont_do" {
+		t.Fatalf("tasks %s", r)
+	}
+	if r := w.one(`SELECT string_agg(t.number::text, ',' ORDER BY t.number) FROM events e JOIN tasks t ON t.id = e.task_id
+		WHERE t.epic_id = $1 AND e.event_type = 'task.closed'`, c.subject); r != "1,3" {
+		t.Errorf("task.closed on %q", r)
+	}
+	want := "Discarded 2 of 3. Couldn't discard BIL-2: it has started, so Stop it instead or close it in dude."
+	if got := w.ephemeralsTo("Márcia"); len(got) != 1 || got[0] != want {
+		t.Errorf("Márcia was told %q", got)
+	}
+	blocks := string(w.cardMessage(c).Blocks)
+	for _, line := range []string{"BIL-1 Measure export time — closed", "BIL-2 Batch the readings query — started", "BIL-3 Stream the response — closed"} {
+		if !strings.Contains(blocks, line) {
+			t.Errorf("no %q in %s", line, blocks)
+		}
+	}
+	if b := w.buttons(c); b["card_discard"] != "" || b["card_start_epic"] != "" || b["card_open"] == "" {
+		t.Errorf("buttons %v", b)
+	}
+}
+
+// A web Close of one of the epic's tasks, holding its locks before the
+// org's task_relations lock, while the epic's Discard runs: the Discard
+// closed the task before it in a transaction of its own and committed, so
+// it waits for the web's holding nothing the web needs. Neither is a
+// deadlock victim, and every task ends closed.
+func TestChatEpicCardDiscardWaitsForAWebCloseWithoutDeadlock(t *testing.T) {
+	w := setup(t)
+	c := w.filedEpic("Márcia")
+	second := w.epicTask(c, 2)
+	conn, err := pgx.Connect(w.ctx, w.owner.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(w.ctx)
+	var web pgx.Tx
+	swept := make(chan error, 1)
+	if err := db.InOrgOn(w.ctx, conn, w.org, func(tx pgx.Tx) error {
+		web = tx
+		// What CloseTx locks before the task_relations lock (StopAllTx).
+		if _, err := delivery.LockLiveWorkTx(w.ctx, tx, second); err != nil {
+			return err
+		}
+		if _, _, err := delivery.LockEscalationTx(w.ctx, tx, second); err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(fakeslack.Click("T1", "C1", c.ts, c.root, w.people["Márcia"][1], "card:discard:"+c.request))
+		body := []byte(url.Values{"payload": {string(raw)}}.Encode())
+		req, _ := fakeslack.SignedRequest("http://x/", signingSecret, "application/x-www-form-urlencoded", body, time.Now())
+		if _, err := w.svc.Receive(w.ctx, "slack", true, req.Header, body); err != nil {
+			return err
+		}
+		go func() {
+			_, err := w.svc.Sweep(w.ctx)
+			w.svc.Wait()
+			swept <- err
+		}()
+		// The Discard waits on the web's locks.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var n int
+			if err := w.owner.QueryRow(w.ctx, `SELECT count(*) FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))`,
+				conn.PgConn().PID()).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the Discard never waited on the web's Close")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := delivery.CloseTx(w.ctx, web, w.org, delivery.CloseInput{TaskID: second, Resolution: delivery.ResolutionWontDo,
+			Actor: delivery.Actor{ActorType: "person", ActorID: w.people["Eli"][0], Person: w.people["Eli"][0], Name: "Eli"}}); err != nil {
+			return fmt.Errorf("the web's Close: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-swept; err != nil {
+		t.Fatal(err)
+	}
+	// Handled at its first attempt: no retry of a deadlock victim.
+	if r := w.one(`SELECT string_agg(number || ':' || COALESCE(resolution::text, '') || ':' || COALESCE(closed_by, ''), ',' ORDER BY number)
+		FROM tasks WHERE epic_id = $1`, c.subject); r != fmt.Sprintf("1:wont_do:%[1]s,2:wont_do:%[2]s,3:wont_do:%[1]s", w.people["Márcia"][0], w.people["Eli"][0]) {
+		t.Fatalf("tasks %s", r)
+	}
+	if got := w.ephemeralsTo("Márcia"); len(got) != 0 {
+		t.Errorf("Márcia was told %q", got)
 	}
 }
