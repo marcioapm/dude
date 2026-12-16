@@ -140,15 +140,26 @@ func (s *Service) postNotice(ctx context.Context, d dueNotice) (bool, error) {
 	if n.Kind == delivery.NoticeStarted && n.TaskID != "" {
 		// A task filed with a card: the card says it started, in place.
 		var ref cardRef
-		var carded bool
-		if err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) (err error) {
-			ref, carded, err = taskCardOf(ctx, tx, n.Provider, n.Workspace, n.TaskID)
+		var pending bool
+		if err := s.DB.InOrg(ctx, d.Org, func(tx pgx.Tx) error {
+			var err error
+			ref, pending, err = taskCardOf(ctx, tx, n.Provider, n.Workspace, n.TaskID)
+			if err != nil || !pending || n.Expired {
+				return err
+			}
+			// The initial post can still retry. Recheck without consuming a
+			// provider attempt; after the notice window use the plain reply.
+			_, err = tx.Exec(ctx, `UPDATE chat_notices SET next_attempt_at = now() + $2::interval WHERE id = $1`,
+				n.ID, retryBackoff(0, 0).String())
 			return err
 		}); err != nil {
 			return false, err
 		}
-		if carded {
+		if ref.Message != "" {
 			return s.editCardNotice(ctx, d, p, inst, n, ref)
+		}
+		if pending && !n.Expired {
+			return false, nil
 		}
 	}
 	page := "task/" + url.PathEscape(n.TaskID)
@@ -172,7 +183,8 @@ func (s *Service) postNotice(ctx context.Context, d dueNotice) (bool, error) {
 
 // editCardNotice is a started notice of a task with a card: the card
 // edited to say it started. A transient failure is tried again as a post
-// is; a card the provider no longer has (deleted) is given up quietly.
+// is; only a card the provider no longer has is given up quietly. Other
+// permanent failures use the notice's existing audit path.
 func (s *Service) editCardNotice(ctx context.Context, d dueNotice, p Provider, inst Installation, n notice, ref cardRef) (bool, error) {
 	err := s.updateCard(ctx, d.Org, p, inst, ref, n.Slug)
 	if err == nil {
@@ -182,6 +194,10 @@ func (s *Service) editCardNotice(ctx context.Context, d dueNotice, p Provider, i
 		wait := retryBackoff(n.Attempts, after)
 		s.log().Warn("a chat card's edit failed; trying again", "notice", n.ID, "attempt", n.Attempts+1, "in", wait, "error", err)
 		return false, s.settleNotice(ctx, d.Org, n, "", err, wait)
+	}
+	if !strings.HasSuffix(err.Error(), ": message_not_found") {
+		s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
+		return true, s.settleNotice(ctx, d.Org, n, "", err, 0)
 	}
 	s.log().Warn("a chat card's edit failed; giving up", "notice", n.ID, "attempts", n.Attempts+1, "error", err)
 	settle := context.WithoutCancel(ctx)

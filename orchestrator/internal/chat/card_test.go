@@ -2,6 +2,7 @@ package chat_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -464,6 +465,76 @@ func TestChatTaskCardEditRetriesTransientlyAndGivesUpOnAGoneCard(t *testing.T) {
 	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND payload->>'about' = 'thread_notice_failed'`, c.subject); n != 0 ||
 		len(w.threadNotices("C1", c.root)) != 0 {
 		t.Errorf("a gone card was not let be quietly")
+	}
+}
+
+func TestChatTaskCardPendingPostConvergesWithoutStartedReply(t *testing.T) {
+	w := setup(t)
+	w.model.queue(answer(map[string]any{"route": "task", "confidence": 0.92, "reasoning": "r", "project": "BIL", "epic": "Exports",
+		"title": "Fix the export timeout", "goal": "g"}))
+	w.fake.FailNext("chat.postMessage", "ratelimited")
+	root, _ := w.receive("Eli", "C1", "", "please fix the export timeout")
+	w.once()
+	var request, task string
+	if err := w.owner.QueryRow(w.ctx, `SELECT id, result_id FROM chat_requests WHERE thread_id = $1 AND question_message_id IS NULL`, root).
+		Scan(&request, &task); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.svc.DB.InOrg(w.ctx, w.org, func(tx pgx.Tx) error {
+		_, err := delivery.StartTx(w.ctx, tx, w.svc.Starter, delivery.StartInput{Org: w.org, TaskID: task, How: delivery.HowDeliver,
+			Writer: delivery.Writer{ActorType: "person", ActorID: w.people["Márcia"][0], Person: w.people["Márcia"][0]}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.move(task, "running", "implementing")
+	w.postNotices()
+	if len(w.fake.BotMessages()) != 0 || len(w.fake.Updates()) != 0 ||
+		w.count(`SELECT count(*) FROM chat_notices WHERE task_id = $1 AND attempts = 0 AND posted_at IS NULL AND next_attempt_at > now()`, task) != 1 {
+		t.Fatal("pending card was treated as a plain reply")
+	}
+	w.due()
+	w.once()
+	c := w.cardOf(root, "task")
+	w.exec(`UPDATE chat_notices SET next_attempt_at = now() WHERE task_id = $1`, task)
+	w.postNotices()
+	if got := w.fake.BotMessages(); len(got) != 1 || got[0].TS != c.ts || !strings.Contains(string(got[0].Blocks), "▶ Started by Márcia") {
+		t.Fatalf("card did not converge: %+v", got)
+	}
+}
+
+func TestChatTaskCardFailedOrExpiredPendingPostFallsBack(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprint(expired), func(t *testing.T) {
+			w := setup(t)
+			c := w.filedTask("Eli", "Exports time out.")
+			if expired {
+				w.exec(`UPDATE chat_requests SET question_message_id = NULL, replied_at = NULL,
+					effects = jsonb_set(effects, '{0,done}', 'false'::jsonb) WHERE id = $1`, c.request)
+			} else {
+				w.exec(`UPDATE chat_requests SET question_message_id = NULL,
+					effects = jsonb_set(effects, '{0,failed}', '"invalid_blocks"'::jsonb) WHERE id = $1`, c.request)
+			}
+			w.move(c.subject, "running", "implementing")
+			if expired {
+				w.exec(`UPDATE chat_notices SET created_at = now() - interval '7 hours' WHERE task_id = $1`, c.subject)
+			}
+			w.postNotices()
+			if got := w.threadNotices("C1", c.root); len(got) != 1 || !strings.HasPrefix(got[0], "Started BIL-1") {
+				t.Fatalf("fallback replies: %q", got)
+			}
+		})
+	}
+}
+
+func TestChatTaskCardPermanentEditFailureUsesNoticeAudit(t *testing.T) {
+	w := setup(t)
+	c := w.filedTask("Eli", "Exports time out.")
+	w.move(c.subject, "running", "implementing")
+	w.fake.FailNext("chat.update", "invalid_blocks")
+	w.postNotices()
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND payload->>'about' = 'thread_notice_failed'`, c.subject); n != 1 {
+		t.Fatalf("%d audit events", n)
 	}
 }
 

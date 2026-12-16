@@ -659,16 +659,20 @@ func (s *Service) updateCard(ctx context.Context, org string, p Provider, inst I
 	return err
 }
 
-// taskCardOf is the card of a task a request made, for its started notice
-// to edit: false when the task has none (filed in dude, or an epic's).
-func taskCardOf(ctx context.Context, tx pgx.Tx, provider, workspace, taskID string) (cardRef, bool, error) {
-	ref := cardRef{Kind: "task", Subject: taskID}
-	err := tx.QueryRow(ctx, `SELECT id, conversation_id, question_message_id FROM chat_requests
+// taskCardOf finds the posted card, or an unfinished card post for this
+// task. A plain link reply and a terminally failed card are neither.
+func taskCardOf(ctx context.Context, tx pgx.Tx, provider, workspace, taskID string) (ref cardRef, pending bool, err error) {
+	ref = cardRef{Kind: "task", Subject: taskID}
+	err = tx.QueryRow(ctx, `SELECT id, conversation_id, COALESCE(question_message_id, '') FROM chat_requests
 		WHERE organization_id = current_organization_id() AND result_kind = 'task' AND result_id = $1
-		  AND provider = $2 AND external_workspace_id = $3 AND question_message_id IS NOT NULL
-		ORDER BY created_at DESC LIMIT 1`, taskID, provider, workspace).Scan(&ref.Request, &ref.Conversation, &ref.Message)
+		  AND provider = $2 AND external_workspace_id = $3
+		  AND (NULLIF(question_message_id, '') IS NOT NULL OR (replied_at IS NULL AND EXISTS (
+		    SELECT 1 FROM jsonb_array_elements(effects) e WHERE e->>'kind' = 'reply' AND e ? 'card'
+		      AND e->>'done' IS DISTINCT FROM 'true')))
+		ORDER BY (NULLIF(question_message_id, '') IS NOT NULL) DESC, created_at DESC LIMIT 1`,
+		taskID, provider, workspace).Scan(&ref.Request, &ref.Conversation, &ref.Message)
 	if db.IsNotFound(err) {
 		return ref, false, nil
 	}
-	return ref, err == nil, err
+	return ref, err == nil && ref.Message == "", err
 }
