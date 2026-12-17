@@ -573,7 +573,7 @@ func ConductDecideAsk(ctx context.Context, tx pgx.Tx, ref RunRef, action, note s
 		} else if n > 0 {
 			return nil, refusef(rFeedbackItemsFromPeopleAreNot, n)
 		}
-		draft, err := GateAnswer(ctx, tx, st)
+		draft, source, err := GateAnswer(ctx, tx, st)
 		var cited *CitedAnswer
 		if IsRefusal(err) {
 			// No Open or Draft to the gate's question at these heads: a
@@ -588,7 +588,10 @@ func ConductDecideAsk(ctx context.Context, tx pgx.Tx, ref RunRef, action, note s
 		if err != nil {
 			return nil, err
 		}
-		if err := AuthorizeGateTx(ctx, tx, d.WorkflowID, st, draft); err != nil {
+		if cited != nil {
+			source = cited.QuestionID
+		}
+		if err := AuthorizeGateTx(ctx, tx, d.WorkflowID, st, draft, source); err != nil {
 			return nil, err
 		}
 		if err := take(ctx, tx, ref, d, Taken{Action: action, Note: clip(note, noteChars), Draft: draft, Authorized: cited}); err != nil {
@@ -780,7 +783,7 @@ func GateAnswered(ctx context.Context, tx pgx.Tx, org, questionID string) error 
 		return err
 	}
 	// An Open or Draft answer is the person's publication request: its author is frozen now.
-	if _, err := GateAnswer(ctx, tx, &d.State); err == nil {
+	if _, _, err := GateAnswer(ctx, tx, &d.State); err == nil {
 		if err := FreezePublicationTx(ctx, tx, d.State.TaskID, d.State.Branch); err != nil {
 			return err
 		}
@@ -804,31 +807,31 @@ func (d *Delivery) AtGate() bool {
 
 // GateAnswer reads the latest gate question at the current heads. Open and
 // Draft authorize the opening; other answers return a Refusal. It writes nothing.
-func GateAnswer(ctx context.Context, tx pgx.Tx, st *State) (draft bool, err error) {
+func GateAnswer(ctx context.Context, tx pgx.Tx, st *State) (draft bool, questionID string, err error) {
 	var status, answer string
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT status::text, COALESCE(answer, ''), pr_gate_heads FROM questions
+	err = tx.QueryRow(ctx, `SELECT id, status::text, COALESCE(answer, ''), pr_gate_heads FROM questions
 		WHERE task_id = $1 AND pr_gate_heads IS NOT NULL ORDER BY asked_at DESC, id DESC LIMIT 1`, st.TaskID).
-		Scan(&status, &answer, &raw)
+		Scan(&questionID, &status, &answer, &raw)
 	if db.IsNotFound(err) {
-		return false, refusef(rPersonHasNotBeenAskedDecide, GateQuestion)
+		return false, "", refusef(rPersonHasNotBeenAskedDecide, GateQuestion)
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	var heads map[string]string
 	_ = json.Unmarshal(raw, &heads)
 	switch said := strings.ToLower(strings.TrimSpace(answer)); {
 	case status != "answered":
-		return false, refusef(rPersonHasNotAnsweredYetEnd, GateQuestion)
+		return false, "", refusef(rPersonHasNotAnsweredYetEnd, GateQuestion)
 	case !maps.Equal(heads, nonNilMap(st.Heads)):
-		return false, refuseText(rPersonAnsweredAtEarlierHeadWork)
+		return false, "", refuseText(rPersonAnsweredAtEarlierHeadWork)
 	case said == strings.ToLower(GateOpen):
-		return false, nil
+		return false, questionID, nil
 	case said == strings.ToLower(GateDraft):
-		return true, nil
+		return true, questionID, nil
 	default:
-		return false, refusef(rPersonAnsweredNotOpenOrDraft, clip(oneLine(answer), 80))
+		return false, "", refusef(rPersonAnsweredNotOpenOrDraft, clip(oneLine(answer), 80))
 	}
 }
 

@@ -445,6 +445,8 @@ type tool struct {
 	// prepare runs before the transaction opens, for slow work that must not
 	// hold a connection (an embedding); its result is c.env.prepared.
 	prepare func(ctx context.Context, c Caller, args json.RawMessage) any
+	// prepareRedacted opts into preparing from the same arguments as run and the ledger.
+	prepareRedacted bool
 	// outside, when set, splits the call around slow work that must hold
 	// no lock (a GitHub post): run's transaction commits with its result,
 	// outside does the work with no transaction open, and settle records
@@ -720,6 +722,13 @@ func (t tool) before(prepare func(ctx context.Context, c Caller, args json.RawMe
 	return t
 }
 
+// beforeWithRedactedArgs is for preparation that must agree with the handler's
+// interpretation of an argument, such as a probe on the admitted key.
+func (t tool) beforeWithRedactedArgs(prepare func(ctx context.Context, c Caller, args json.RawMessage) any) tool {
+	t.prepareRedacted = true
+	return t.before(prepare)
+}
+
 // countingAttempts makes a tool split by around spend its budgets on every
 // checked call, whatever outside then answers.
 func (t tool) countingAttempts() tool {
@@ -828,9 +837,26 @@ func (s *Server) call(ctx context.Context, c Caller, t tool, args json.RawMessag
 	c.env = env{embedder: s.Embedder, kick: s.Kick, forges: s.Forges, lux: s.Lux, validateMachine: s.ValidateMachine,
 		syncBase: s.SyncBase, syncBaseWait: cmp.Or(s.SyncBaseWait, syncBaseWait), syncPR: s.SyncPullRequest, publicURL: s.PublicURL,
 		chat: s.Chat, chatProviders: s.ChatProviders, previews: s.Previews, db: s.DB}
+	redactArgs := func() error {
+		if len(args) == 0 {
+			args = json.RawMessage("{}")
+		}
+		// Whatever a tool does with its arguments — a table, the ledger, a
+		// pull request on GitHub, a peer — it does with the Run's secret values
+		// redacted: lux redacts the agent's output stream, not its calls to dude.
+		return s.DB.InOrg(ctx, c.Org, func(tx pgx.Tx) error {
+			red, err := ledger.Redactor(ctx, tx, c.RunID)
+			args = red.JSON(args)
+			return err
+		})
+	}
+	if t.prepareRedacted {
+		if err := redactArgs(); err != nil {
+			return nil, err
+		}
+	}
 	if t.prepare != nil {
 		c.env.prepared = t.prepare(ctx, c, args)
-		// A prepare step may refuse the call before its arguments are redacted or counted.
 		if refused, ok := c.env.prepared.(refusal); ok {
 			refusalID = s.recordRefusal(ctx, c, t, refused)
 			return nil, refused
@@ -839,18 +865,10 @@ func (s *Server) call(ctx context.Context, c Caller, t tool, args json.RawMessag
 	if s.BeforeCall != nil {
 		s.BeforeCall(t.name)
 	}
-	if len(args) == 0 {
-		args = json.RawMessage("{}")
-	}
-	// Whatever a tool does with its arguments — a table, the ledger, a
-	// pull request on GitHub, a peer — it does with the Run's secret values
-	// redacted: lux redacts the agent's output stream, not its calls to dude.
-	if err := s.DB.InOrg(ctx, c.Org, func(tx pgx.Tx) error {
-		red, err := ledger.Redactor(ctx, tx, c.RunID)
-		args = red.JSON(args)
-		return err
-	}); err != nil {
-		return nil, err
+	if !t.prepareRedacted {
+		if err := redactArgs(); err != nil {
+			return nil, err
+		}
 	}
 	// record keeps the call in the ledger, with its result, in tx. The
 	// result of a call already counted by its attempt is marked attempted,

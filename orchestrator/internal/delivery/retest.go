@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -181,13 +182,10 @@ func (i *Integration) cleanServerMerge() bool {
 // pull request's CI checks the merge itself. Unmeasured: tested.
 func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st *State) (bool, error) {
 	i := st.Integration
-	// The measurement and the gate stand for the merge GitHub made; a head
-	// moved since (a publish while the step waited) is untested work.
-	if st.Heads[i.Repo] != strings.TrimPrefix(i.RunID, "server-") {
+	pre := st.preMerge()
+	if pre == nil {
 		return false, nil
 	}
-	pre := maps.Clone(st.Heads)
-	pre[i.Repo] = i.Head
 	prev, err := w.s.PreviousRound(ctx, sc.OrganizationID, st.TaskID, st.Attempt, PhaseTest, "")
 	if err != nil || prev == nil {
 		return false, err
@@ -201,13 +199,10 @@ func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st 
 		return false, err
 	}
 	m, err := w.mergeChange(ctx, sc, st)
-	if err != nil || !m.Measured || len(m.Merged) == 0 || intersects(m.Merged, m.Task) || affectsEveryChange(m.Merged) {
+	if err != nil || !m.untouched() {
 		return false, err
 	}
 	if err := w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) error {
-		if err := carryGateOverMergeTx(ctx, tx, sc.WorkflowRunID, st, pre); err != nil {
-			return err
-		}
 		// News for a live conductor, held for its next note (heldWakePrefix):
 		// it never starts or resumes one.
 		if err := wakeLiveConductorTx(ctx, tx, sc.OrganizationID, st.TaskID, "checkout", heldWakePrefix+"merge:"+i.pair(),
@@ -224,6 +219,38 @@ func (w *steps) carryOverMerge(ctx context.Context, sc workflow.StepContext, st 
 	return true, nil
 }
 
+// preMerge is the heads before st's clean before-PR merge while the heads
+// are still that merge's; nil for any other integration, or once a head
+// moved since (a publish while the step waited): untested work.
+func (st *State) preMerge() map[string]string {
+	i := st.Integration
+	if i == nil || !i.cleanServerMerge() || st.Heads[i.Repo] != strings.TrimPrefix(i.RunID, "server-") {
+		return nil
+	}
+	pre := maps.Clone(nonNilMap(st.Heads))
+	pre[i.Repo] = i.Head
+	return pre
+}
+
+// untouched says the merge's paths were measured, share none with the
+// task's, and reach no other change: what lets a merge skip its re-test
+// (carryOverMerge) and keep the person's Open (carryGateOverCleanMerge).
+func (m MergeChange) untouched() bool {
+	return m.Measured && len(m.Merged) > 0 && !intersects(m.Merged, m.Task) && !affectsEveryChange(m.Merged)
+}
+
+// carryGateOverCleanMerge stages only the measurement. The transition
+// matches it against the current row and re-reads the proof after GitHub.
+func (w *steps) carryGateOverCleanMerge(ctx context.Context, sc workflow.StepContext, st *State) error {
+	pre := st.preMerge()
+	if pre == nil || st.GateAt == nil || !maps.Equal(st.GateAt.Heads, pre) {
+		return nil
+	}
+	m, err := w.mergeChange(ctx, sc, st)
+	st.carryGate = m.untouched()
+	return err
+}
+
 // wakeLiveConductorTx is RecordWakeTx for a task whose conductor is live;
 // a task with none gets no row, since a wake would start one.
 func wakeLiveConductorTx(ctx context.Context, tx pgx.Tx, org, taskID, kind, key, line string) error {
@@ -235,41 +262,144 @@ func wakeLiveConductorTx(ctx context.Context, tx pgx.Tx, org, taskID, kind, key,
 	return err
 }
 
-// carryGateOverMergeTx moves a person's Open or Draft given at the heads
-// before the merge (pre) to the merged heads: the merge is what opening the
-// pull request brought in, not new work to authorize. One given at other
-// heads, or none, is left as it is. gateAt is Owned: read and written in
-// the row, locked.
-func carryGateOverMergeTx(ctx context.Context, tx pgx.Tx, wfID string, st *State, pre map[string]string) error {
-	var raw []byte
-	if err := tx.QueryRow(ctx, `SELECT state->'gateAt' FROM workflow_runs WHERE id = $1 FOR UPDATE`, wfID).Scan(&raw); err != nil {
-		return err
-	}
-	var at *GateAt
-	if len(raw) == 0 || json.Unmarshal(raw, &at) != nil || at == nil || !maps.Equal(nonNilMap(at.Heads), nonNilMap(pre)) {
+// carryGateAtCommitTx uses the row already locked by recheck. The runtime's
+// lease-fenced transition either commits the whole move or rolls it back.
+func carryGateAtCommitTx(ctx context.Context, tx pgx.Tx, sc workflow.StepContext, current, st *State) error {
+	pre, at := st.preMerge(), current.GateAt
+	if pre == nil || !current.GateOpened || current.Halt != nil || current.TaskID != st.TaskID ||
+		current.Attempt != st.Attempt || !maps.Equal(current.Heads, st.Heads) ||
+		current.Integration == nil || *current.Integration != *st.Integration ||
+		current.TestRunID != st.TestRunID || len(current.PullRequestIDs) != 0 ||
+		at == nil || !reflect.DeepEqual(at, st.GateAt) || !maps.Equal(at.Heads, pre) ||
+		at.Carry == nil || at.Carry.Cursor == 0 || at.Carry.Attempt != st.Attempt || at.Carry.Findings == nil {
 		return nil
 	}
-	at.Heads = maps.Clone(nonNilMap(st.Heads))
-	moved, _ := json.Marshal(at)
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET state = jsonb_set(state, '{gateAt}', $2::jsonb) WHERE id = $1`, wfID, moved); err != nil {
+	proof := at.Carry
+	if a := current.OpenAuthority; a != nil && a.QuestionID == proof.QuestionID && a.Voided != nil {
+		return nil
+	}
+	newer, err := gateSupersededTx(ctx, tx, st.TaskID, proof.Cursor)
+	if err != nil || newer {
 		return err
 	}
-	st.GateAt = at
-	return nil
+	ok, err := mergeValidationTx(ctx, tx, current, pre, proof)
+	if err != nil || !ok {
+		return err
+	}
+	facts, err := authorityFactsTx(ctx, tx, sc.WorkflowRunID, current)
+	if err != nil || slices.ContainsFunc(facts.Findings, func(f string) bool { return !slices.Contains(proof.Findings, f) }) {
+		return err
+	}
+	moved := *at
+	moved.Heads = st.Heads
+	raw, err := json.Marshal(moved)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state = jsonb_set(state, '{gateAt}', $2::jsonb) WHERE id = $1`, sc.WorkflowRunID, raw)
+	return err
+}
+
+// gateSupersededTx says publication input came after cursor: a gate question
+// or answer, or a pull request choice change. A conductor's question to the
+// person and a person's Chat count too: unclassified, they may change what
+// the old decision covered.
+func gateSupersededTx(ctx context.Context, tx pgx.Tx, taskID string, cursor int64) (bool, error) {
+	var newer bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM events e
+		LEFT JOIN questions q ON q.id = e.payload->>'questionId' AND q.task_id = e.task_id
+		LEFT JOIN runs r ON r.id = e.run_id AND r.role = 'conductor'
+		WHERE e.task_id = $1 AND e.cursor > $2 AND (
+			e.event_type = $3 OR
+			e.event_type = 'question.asked' AND (q.pr_gate_heads IS NOT NULL OR
+				r.id IS NOT NULL AND q.addressee = 'person' AND q.escalation IS NULL AND q.status = 'open') OR
+			e.event_type = 'question.answered' AND (q.pr_gate_heads IS NOT NULL OR
+				r.id IS NOT NULL AND q.addressee = 'person' AND q.escalation IS NULL) OR
+			e.event_type = $4 AND r.id IS NOT NULL AND `+personWords("e")+`
+		))`, taskID, cursor, EvPullRequestChoiceChanged, EvChatMessage).Scan(&newer)
+	return newer, err
+}
+
+func noTestRunTx(ctx context.Context, tx pgx.Tx, st *State) (bool, error) {
+	var none bool
+	err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM runs WHERE task_id = $1 AND attempt = $2
+		AND phase = 'test' AND source_kind IS NULL)`, st.TaskID, st.Attempt).Scan(&none)
+	return none, err
+}
+
+// mergeValidationTx says the merged heads are validated: a pass of the
+// latest test there, or one at pre carried by this merge's exact skip, or
+// no test due and none run, then or at the authorization.
+func mergeValidationTx(ctx context.Context, tx pgx.Tx, st *State, pre map[string]string, proof *gateCarryProof) (bool, error) {
+	if st.TestRunID == "" {
+		if !proof.NoTest || st.Policy.Test || st.RetestDue || directed(st, PhaseTest) != nil {
+			return false, nil
+		}
+		return noTestRunTx(ctx, tx, st)
+	}
+	prev, err := previousRoundTx(ctx, tx, st.TaskID, st.Attempt, PhaseTest, "")
+	if err != nil || prev == nil || prev.ID != st.TestRunID {
+		return false, err
+	}
+	if !maps.Equal(prev.BaseRefs, st.Heads) {
+		ok, err := stoodAtTx(ctx, tx, st.TaskID, prev, pre)
+		if err != nil || !ok {
+			return false, err
+		}
+		from, _ := json.Marshal(pre)
+		to, _ := json.Marshal(st.Heads)
+		var skipped bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE task_id = $1 AND event_type = $2
+			AND payload->>'fromRunId' = $3 AND payload->'from' = $4::jsonb AND payload->'heads' = $5::jsonb
+			AND payload->>'why' = $6 AND payload->'merge' = jsonb_build_object('repo', $7::text, 'base', $8::text, 'baseHead', $9::text))`,
+			st.TaskID, EvTestSkipped, prev.ID, from, to, MergeUntouchedWhy, st.Integration.Repo, st.Integration.Base, st.Integration.BaseHead).Scan(&skipped); err != nil || !skipped {
+			return false, err
+		}
+	}
+	in, err := gateInputTx(ctx, tx, st, prev.ID)
+	if err != nil || len(in.Verdicts) == 0 || judgeGate(in).Outcome != "pass" ||
+		slices.ContainsFunc(in.Verdicts, func(v StoredVerdict) bool { return v.Status != VerdictPass && v.Status != VerdictNotApplicable }) {
+		return false, err
+	}
+	var criteria []string
+	var overridden bool
+	// A findings-only settlement leaves the criteria passing: only its
+	// note shows it, on a finding of any test round settled since this one began.
+	err = tx.QueryRow(ctx, `SELECT t.acceptance_criteria,
+		EXISTS (SELECT 1 FROM review_findings f JOIN runs tr ON tr.id = f.run_id
+			WHERE f.task_id = t.id AND tr.attempt = r.attempt AND tr.phase = 'test'
+			AND f.status = 'accepted' AND f.updated_at >= r.created_at
+			AND (starts_with(f.resolution_note, $3) OR starts_with(f.resolution_note, $4)))
+		FROM tasks t JOIN runs r ON r.task_id = t.id WHERE t.id = $1 AND r.id = $2`,
+		st.TaskID, prev.ID, WaivedNote, "accepted"+settledByAPerson).Scan(&criteria, &overridden)
+	if err != nil || overridden {
+		return false, err
+	}
+	return len(criteria) == 0 || len(criteria) == len(in.Verdicts) && !slices.ContainsFunc(in.Verdicts, func(v StoredVerdict) bool {
+		return v.Criterion < 1 || v.Criterion > len(criteria) || v.Text != criteria[v.Criterion-1]
+	}), nil
 }
 
 // stoodAt says the verdicts of prev were the delivery's at heads: its
 // round ended there, or a later skip carried them there.
 func (s *Store) stoodAt(ctx context.Context, org, taskID string, prev *Predecessor, heads map[string]string) (bool, error) {
-	if maps.Equal(nonNilMap(prev.BaseRefs), nonNilMap(heads)) {
+	var stood bool
+	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) (err error) {
+		stood, err = stoodAtTx(ctx, tx, taskID, prev, heads)
+		return err
+	})
+	return stood, err
+}
+
+func stoodAtTx(ctx context.Context, tx pgx.Tx, taskID string, prev *Predecessor, heads map[string]string) (bool, error) {
+	if maps.Equal(prev.BaseRefs, heads) {
 		return true, nil
 	}
-	raw, _ := json.Marshal(nonNilMap(heads))
+	raw, _ := json.Marshal(heads)
 	var carried bool
-	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE task_id = $1 AND event_type = $2
-			AND payload->>'fromRunId' = $3 AND payload->'heads' = $4::jsonb)`, taskID, EvTestSkipped, prev.ID, raw).Scan(&carried)
-	})
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE task_id = $1 AND event_type = $2
+		AND payload->>'fromRunId' = $3 AND payload->'heads' = $4::jsonb)`, taskID, EvTestSkipped, prev.ID, raw).Scan(&carried)
 	return carried, err
 }
 

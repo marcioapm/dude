@@ -550,13 +550,14 @@ func (w *steps) recheck(ctx context.Context, tx pgx.Tx, sc workflow.StepContext,
 	}
 	if sc.Step != "decide" {
 		var raw []byte
+		var step string
 		// NO KEY UPDATE: it conflicts with LoadDelivery's FOR UPDATE, so a
 		// handover (SetDeciderTx) in flight is read committed, but lets a
 		// signal insert's FK KEY SHARE through: a writer holding the task
 		// that signals the delivery (EndConductorWait) cannot cycle with a
 		// park at Ask me first that waits on the task
 		// (choiceReleasedAtCommitTx).
-		if err := tx.QueryRow(ctx, `SELECT state FROM workflow_runs WHERE id=$1 FOR NO KEY UPDATE`, sc.WorkflowRunID).Scan(&raw); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT state, step FROM workflow_runs WHERE id=$1 FOR NO KEY UPDATE`, sc.WorkflowRunID).Scan(&raw, &step); err != nil {
 			return res, false, err
 		}
 		var current State
@@ -565,6 +566,12 @@ func (w *steps) recheck(ctx context.Context, tx pgx.Tx, sc workflow.StepContext,
 		}
 		if e := current.Escalation; e != nil && e.Reason == ReasonChecksUnverified {
 			return w.escalationWait(&current), true, nil
+		}
+		if st, ok := res.State.(*State); ok && st.carryGate && res.Next == "openPullRequest" && step == sc.Step {
+			st.carryGate = false
+			if err := carryGateAtCommitTx(ctx, tx, sc, &current, st); err != nil {
+				return res, false, err
+			}
 		}
 		// Handed to the conductor while the step escalated: told as escalate
 		// tells a conducted delivery's escalation.
@@ -1067,7 +1074,7 @@ func (w *steps) gateAuthorized(ctx context.Context, sc workflow.StepContext, st 
 		return true, nil
 	}
 	err := w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) error {
-		_, err := GateAnswer(ctx, tx, st)
+		_, _, err := GateAnswer(ctx, tx, st)
 		return err
 	})
 	var refused Refusal
@@ -1102,7 +1109,7 @@ func authorizeAtCommitTx(ctx context.Context, tx pgx.Tx, sc workflow.StepContext
 	if !maps.Equal(nonNilMap(heads), nonNilMap(st.Heads)) {
 		return nil
 	}
-	draft, err := GateAnswer(ctx, tx, st)
+	draft, source, err := GateAnswer(ctx, tx, st)
 	var refused Refusal
 	if errors.As(err, &refused) {
 		return nil
@@ -1110,7 +1117,7 @@ func authorizeAtCommitTx(ctx context.Context, tx pgx.Tx, sc workflow.StepContext
 	if err != nil {
 		return err
 	}
-	if err := AuthorizeGateTx(ctx, tx, sc.WorkflowRunID, st, draft); err != nil {
+	if err := AuthorizeGateTx(ctx, tx, sc.WorkflowRunID, st, draft, source); err != nil {
 		return err
 	}
 	st.GateOpened = true
@@ -1127,19 +1134,46 @@ func (st *State) gateHeld() bool {
 	return st.GateOpened && st.GateAt != nil && maps.Equal(nonNilMap(st.GateAt.Heads), nonNilMap(st.Heads))
 }
 
-// GateAt is the gate's authorization: the heads it was given at.
+// GateAt is the gate's authorization: the heads and mode it was given at.
+// Carry is optional; legacy authorizations still hold at their own heads.
 type GateAt struct {
 	Heads map[string]string `json:"heads"`
 	Draft bool              `json:"draft,omitempty"`
+	Carry *gateCarryProof   `json:"carry,omitempty"`
+}
+
+type gateCarryProof struct {
+	Attempt    int      `json:"attempt"`
+	Cursor     int64    `json:"cursor"`
+	QuestionID string   `json:"questionId,omitempty"`
+	Findings   []string `json:"findings"`
+	NoTest     bool     `json:"noTest,omitempty"`
 }
 
 // AuthorizeGateTx records the gate's authorization at st's heads, in the
-// row (gateAt is owned: a step's transition keeps the row's).
-func AuthorizeGateTx(ctx context.Context, tx pgx.Tx, wfID string, st *State, draft bool) error {
+// row (gateAt is owned: a step's transition keeps the row's). source is the
+// accepted answer, or empty for an explicit hand-back confirmation.
+func AuthorizeGateTx(ctx context.Context, tx pgx.Tx, wfID string, st *State, draft bool, source string) error {
 	if err := FreezePublicationTx(ctx, tx, st.TaskID, st.Branch); err != nil {
 		return err
 	}
-	st.GateAt = &GateAt{Heads: nonNilMap(st.Heads), Draft: draft}
+	proof := &gateCarryProof{Attempt: st.Attempt, QuestionID: source}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(cursor), 0) FROM events WHERE task_id = $1
+		AND ($2 = '' OR event_type = 'question.answered' AND payload->>'questionId' = $2)`, st.TaskID, source).Scan(&proof.Cursor); err != nil {
+		return err
+	}
+	facts, err := authorityFactsTx(ctx, tx, wfID, st)
+	if err != nil {
+		return err
+	}
+	proof.Findings = facts.Findings
+	if !st.Policy.Test && !st.RetestDue {
+		proof.NoTest, err = noTestRunTx(ctx, tx, st)
+		if err != nil {
+			return err
+		}
+	}
+	st.GateAt = &GateAt{Heads: nonNilMap(st.Heads), Draft: draft, Carry: proof}
 	raw, err := json.Marshal(st.GateAt)
 	if err != nil {
 		return err

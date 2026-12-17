@@ -280,6 +280,8 @@ type State struct {
 	// The step read an answer authorizing the gate: its transition records
 	// it (recheck). Never persisted.
 	authorizeGate bool
+	// A measured disjoint merge, proposed for the transition to recheck.
+	carryGate bool
 	// The step carried out accept on conductor_unavailable: its transition
 	// takes the decision by Deliver's defaults, said as accepted, unless
 	// the row says the conductor decides by then (acceptAtCommitTx). Never
@@ -1860,6 +1862,11 @@ func (w *steps) awaitTest(ctx context.Context, sc workflow.StepContext) (workflo
 // requests with nothing new to open: nothing to decide.
 func (w *steps) beforePR(ctx context.Context, sc workflow.StepContext, st *State, line string) (workflow.Result, error) {
 	if st.Integration != nil {
+		// Past the merge's test (passed, or none due): dude's own clean
+		// merge keeps the person's Open when it touched no task file.
+		if err := w.carryGateOverCleanMerge(ctx, sc, st); err != nil {
+			return workflow.Result{}, err
+		}
 		return workflow.Result{Next: "openPullRequest", State: st}, nil
 	}
 	if st.adoptedPR() || st.ActingOnPR {
