@@ -52,10 +52,10 @@ var tools = []tool{
 	define("settings", readSettings).before(prepareSettings),
 	define("run_chat", runChat).withholdingResult(),
 	define("start_phase", startPhase),
-	define("start_agent", startAgent),
-	define("start_agents", startAgents),
+	define("start_agent", startAgent).before(prereadStartAgentBases),
+	define("start_agents", startAgents).before(prereadCohortBases),
 	define("read_run", readRun).withholdingResult(),
-	define("verify", verify).limit(verifiesPerRun),
+	define("verify", verify).before(prereadVerifyBases).limit(verifiesPerRun),
 	define("steer", steer),
 	define("restart_run", restartRun),
 	define("stop_run", stopRun),
@@ -123,6 +123,7 @@ func startAgent(ctx context.Context, tx pgx.Tx, c Caller, in startAgentIn) (star
 		Parent: delivery.ChildParent{Kind: parentKind, Run: c.run()}, Profile: in.Profile,
 		Prompt: in.Prompt, Note: in.Note, Tier: in.Tier, Key: key,
 		Capabilities: delivery.ChildCapabilities{PublishCode: delivery.Publishes[phase]},
+		BaseEvidence: childBaseEvidence(c),
 	})
 	if err != nil {
 		if delivery.IsRefusal(err) {
@@ -162,20 +163,42 @@ func verify(ctx context.Context, tx pgx.Tx, c Caller, in verifyIn) (verifyOut, e
 	if key == "" {
 		key = "verify:" + c.CallID
 	}
-	start, err := conducted(delivery.VerifyStart(ctx, tx, c.run(), delivery.VerifyAsk{Repo: in.Repo, Commit: in.Commit,
-		Commands: in.Commands, Paths: in.Paths, Note: in.Note}, key))
-	if err != nil {
-		return verifyOut{}, err
-	}
-	id, err := delivery.StartChildTx(ctx, tx, start)
+	id, t, err := delivery.StartVerifyTx(ctx, tx, c.run(), delivery.VerifyAsk{Repo: in.Repo, Commit: in.Commit,
+		Commands: in.Commands, Paths: in.Paths, Note: in.Note}, key, childBaseEvidence(c))
 	if err != nil {
 		if delivery.IsRefusal(err) {
 			return verifyOut{}, refuse("%s", err.Error())
 		}
 		return verifyOut{}, err
 	}
-	t := start.Capabilities.Verify
 	return verifyOut{RunID: id, Repo: t.Repo, Commit: t.Commit, Next: verifyNext}, nil
+}
+
+func childBaseEvidence(c Caller) delivery.ChildBaseEvidence {
+	evidence, _ := c.env.prepared.(delivery.ChildBaseEvidence)
+	return evidence
+}
+
+func prereadStartAgentBases(ctx context.Context, c Caller, args json.RawMessage) any {
+	var in startAgentIn
+	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil {
+		return nil
+	}
+	if in.Key == "" {
+		in.Key = "tool:" + c.CallID
+	}
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), in.Key, false)
+}
+
+func prereadVerifyBases(ctx context.Context, c Caller, args json.RawMessage) any {
+	var in verifyIn
+	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil || strings.TrimSpace(in.Commit) != "" {
+		return nil
+	}
+	if in.Key == "" {
+		in.Key = "verify:" + c.CallID
+	}
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), in.Key, false)
 }
 
 var verifyNext = delivery.MustText("results/verify").Render(nil)
