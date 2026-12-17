@@ -340,6 +340,30 @@ func TestUpdateBranchGitHubFailingTwiceIsGitHubUnavailable(t *testing.T) {
 	}
 }
 
+// GitHub may update the branch and still fail (500); the retry then finds
+// the head moved and GitHub refuses it (422). That is not GitHub refusing
+// the update: 502 github_unavailable, telling the person to look.
+func TestUpdateBranchRetryFindingTheBranchMovedIsNotARefusal(t *testing.T) {
+	quickRetry(t)
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures, s.UpdateFailuresApply = 1, true })
+	head := w.prHead()
+	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
+	want := "Updating the branch: GitHub failed (500) and the branch has changed since; reload to see whether it updated"
+	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
+		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
+	}
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
+	}
+	if now := w.gh.SHA("topic"); now == head {
+		t.Errorf("the failing ask did not update the branch (head still %s)", head)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update dude could not confirm", n)
+	}
+}
+
 // A refusal is GitHub's answer, not its failure: still 409 github_refused
 // in GitHub's words, and not asked again.
 func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {

@@ -128,6 +128,9 @@ type Server struct {
 	// The next this many update-branch requests answer 500, as GitHub
 	// does when it fails one, then they go through.
 	UpdateFailures int
+	// Those failing update-branch requests update the branch first, as
+	// GitHub does when it acts and then fails to answer.
+	UpdateFailuresApply bool
 	// The check-runs listing refuses, as for a fine-grained token.
 	CheckRunsForbidden bool
 	// When set, the check-runs listing answers 403 with this message and
@@ -955,6 +958,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mu.Lock()
 		conflicting, down, failing := s.Conflicting[p.Number], s.UpdateDown, s.UpdateFailures > 0
+		applies := failing && s.UpdateFailuresApply
 		if failing {
 			s.UpdateFailures--
 		}
@@ -965,7 +969,7 @@ func (s *Server) Handler() http.Handler {
 			fail(w, 502, "Server Error")
 			return
 		}
-		if failing {
+		if failing && !applies {
 			fail(w, 500, "Server Error")
 			return
 		}
@@ -994,6 +998,10 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.moved(p.Head, sha)
+		if applies {
+			fail(w, 500, "Server Error")
+			return
+		}
 		write(w, 202, map[string]string{"message": "Updating pull request branch."})
 	})
 	mux.HandleFunc("PUT "+prefix+"/pulls/{n}/merge", func(w http.ResponseWriter, r *http.Request) {

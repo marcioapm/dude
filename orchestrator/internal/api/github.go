@@ -515,8 +515,8 @@ const updateBranchBudget = 12 * time.Second
 // updateBranch asks GitHub to update the branch, and once more after a
 // short wait if GitHub failed (5xx) rather than refused: GitHub fails it
 // now and then, and the same call goes through moments later. The same
-// expected head both times, so a branch that moved meanwhile is refused,
-// not merged into. One retry, never a loop.
+// expected head both times, so a branch that moved meanwhile is not
+// merged into. One retry, never a loop.
 func updateBranch(ctx context.Context, gh *forge.GitHub, slug string, number int, head string) error {
 	start := time.Now()
 	err := gh.UpdateBranch(ctx, slug, number, head)
@@ -531,7 +531,17 @@ func updateBranch(ctx context.Context, gh *forge.GitHub, slug string, number int
 	}
 	retry, cancel := context.WithTimeout(ctx, left)
 	defer cancel()
-	return gh.UpdateBranch(retry, slug, number, head)
+	again := gh.UpdateBranch(retry, slug, number, head)
+	// GitHub may have updated the branch before failing to say so; then the
+	// retry's expected head no longer matches and GitHub refuses it (422).
+	// That is not a refusal of the update. forge offers no way to tell a
+	// head mismatch from GitHub's other 422s, so any 422 here is said so.
+	var e *forge.Error
+	if errors.As(again, &e) && e.Status == http.StatusUnprocessableEntity {
+		return fail(http.StatusBadGateway, "github_unavailable",
+			"Updating the branch: GitHub failed (%d) and the branch has changed since; reload to see whether it updated", githubFailed(err))
+	}
+	return again
 }
 
 // githubFailed is the status of a GitHub failure (5xx), else 0.
