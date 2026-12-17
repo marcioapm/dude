@@ -211,7 +211,7 @@ func TestACleanMergeTestedAgainCarriesTheGateOnlyWhenItTouchedNoTaskFile(t *test
 }
 
 func TestMergeGateRequiresValidationAtEveryHead(t *testing.T) {
-	for _, c := range []string{"missing skip", "other repo moved", "prior test despite no-test policy", "legacy gate", "known finding"} {
+	for _, c := range []string{"missing skip", "other repo moved", "prior test despite no-test policy", "legacy gate", "known finding", "unknown finding"} {
 		t.Run(c, func(t *testing.T) {
 			f, st, sc := mergeFixture(t, map[string]string{"lib/other.go": "package lib"})
 			if c == "other repo moved" {
@@ -223,7 +223,7 @@ func TestMergeGateRequiresValidationAtEveryHead(t *testing.T) {
 			f.merged(st, sc, "repo")
 			st.TestRunID = "run_c"
 			switch c {
-			case "other repo moved", "legacy gate", "known finding":
+			case "other repo moved", "legacy gate", "known finding", "unknown finding":
 				f.exec(`UPDATE runs SET base_refs = $2 WHERE id = 'run_c' AND organization_id = $1`, st.Heads)
 			}
 			switch c {
@@ -234,10 +234,16 @@ func TestMergeGateRequiresValidationAtEveryHead(t *testing.T) {
 				st.GateAt.Carry.NoTest = true // valid at authorization, but a test now exists
 			case "legacy gate":
 				st.GateAt.Carry = nil
-			case "known finding":
-				f.exec(`INSERT INTO review_findings (id, organization_id, task_id, category, severity, title, description)
-					VALUES ('fnd_known', $1, 'wi_c', 'correctness', 'high', 'Already known', 'In the accepted baseline')`)
-				st.GateAt.Carry.Findings = []string{"fnd_known"}
+			case "known finding", "unknown finding":
+				// A reviewer's open finding of attempt 1: in the findings baseline
+				// only when the authorization knew it.
+				f.exec(`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, status, phase, role, kind, ended_at)
+					VALUES ('run_review', $1, 'prj_c', 'wi_c', 1, 'completed', 'review', 'reviewer', 'agent', now())`)
+				f.exec(`INSERT INTO review_findings (id, organization_id, task_id, run_id, category, severity, title, description)
+					VALUES ('fnd_known', $1, 'wi_c', 'run_review', 'correctness', 'high', 'Already known', 'In the accepted baseline')`)
+				if c == "known finding" {
+					st.GateAt.Carry.Findings = []string{"fnd_known"}
+				}
 			}
 			want := pre
 			if c == "known finding" {

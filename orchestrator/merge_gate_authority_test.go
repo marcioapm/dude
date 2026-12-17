@@ -1,22 +1,22 @@
 package orchestrator_test
 
 import (
+	"context"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakeagent"
 )
 
-// mergedAfterOpen is a conducted task at the decision before the pull
-// request whose owner answered Open: the gate's own question (cite false),
-// or the conductor's earlier question that opens it (cite true). main then
-// gains a commit (same: of a file the task changed), the tester is turned
-// on with no round yet, so dude's clean merge of main is tested again, and
-// the conductor decides open_pull_request. It returns the head the answer
-// was given at, the merged head, and the authority's question ("" for the
-// gate's).
+// mergedAfterOpen takes a conducted task to Open at the decision before the
+// pull request (cite: by the conductor's earlier question), moves main (same:
+// in a file the task changed; test: with the tester on), and decides
+// open_pull_request so dude merges main. It returns the heads before and
+// after the merge and the cited question.
 func mergedAfterOpen(t *testing.T, w *world, task, choice string, cite, same, test bool) (pre, merged, q string) {
 	t.Helper()
 	if cite {
@@ -195,7 +195,7 @@ func (w *world) mergeGateHead(task string) string {
 // BeforeCommit runs after the passing verdict and forge measurement, but
 // before the transition's transaction. Changes made here must be seen.
 func TestMergeGateRechecksAfterMeasurement(t *testing.T) {
-	for _, change := range []string{"open question", "newer answer", "owner instruction", "new finding", "missing verdict", "new Draft", "stop"} {
+	for _, change := range []string{"open question", "newer answer", "owner instruction", "new finding", "missing verdict", "new Draft", "stop", "pull request choice", "voided authority"} {
 		t.Run(change, func(t *testing.T) {
 			w := conducting(t)
 			task := w.task()
@@ -229,9 +229,20 @@ func TestMergeGateRechecksAfterMeasurement(t *testing.T) {
 					if code, out := w.postAsPerson("/internal/tasks/"+task+"/stop", owner, map[string]any{"note": "Stop before publication"}); code != 200 {
 						t.Errorf("stop: %d %v", code, out)
 					}
+				case "pull request choice":
+					if err := w.app.InOrg(context.Background(), w.org, func(tx pgx.Tx) error {
+						_, err := delivery.SetPullRequestChoiceTx(context.Background(), tx, w.org, task, delivery.PullRequestDraft,
+							delivery.Actor{ActorType: "human", ActorID: owner, Person: owner})
+						return err
+					}); err != nil {
+						t.Errorf("choice: %v", err)
+					}
+				case "voided authority":
+					mustExec(t, w.owner, `UPDATE workflow_runs SET state = jsonb_set(state, '{openAuthority,voided}',
+						jsonb_build_object('why', 'Voided before the carry', 'at', now())) WHERE task_id = $1`, task)
 				}
 			})
-			pre, _, _ = mergedAfterOpen(t, w, task, "Open", false, false, true)
+			pre, _, _ = mergedAfterOpen(t, w, task, "Open", change == "voided authority", false, true)
 			owner = w.ownerPerson("Ana")
 			w.taskOwners(task, owner)
 			armed.Store(true)
