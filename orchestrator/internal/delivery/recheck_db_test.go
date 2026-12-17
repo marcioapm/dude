@@ -494,6 +494,27 @@ func TestALinkedWaitIsRefusedWithoutAHeldEscalationOrARunningChild(t *testing.T)
 	})
 }
 
+// B-1: a re-check waits for all its Runs. wake any would end it as held
+// with a named Run still running, and the hold would then hand over: the
+// combination is refused before anything is written.
+func TestALinkedWaitWithWakeAnyIsRefused(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	w.child("run_qa2", "run_cond1")
+	err := w.app.InOrg(w.ctx, w.org, func(tx pgx.Tx) error {
+		_, err := OpenConductorWaitTx(w.ctx, tx, w.ref, WaitAsk{Deadline: "4h", CallKey: "tool:any", Escalation: true, Wake: "any",
+			Conditions: []WaitCondition{{RunsEnded: []string{"run_qa"}}, {RunsEnded: []string{"run_qa2"}}}})
+		return err
+	})
+	var r Refusal
+	if !errors.As(err, &r) || r.Msg != rWaitEscalationWakeAny {
+		t.Fatalf("refusal %v, want %q", err, rWaitEscalationWakeAny)
+	}
+	var n int
+	if err := w.owner.QueryRow(w.ctx, `SELECT count(*) FROM conductor_waits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d waits opened %v", n, err)
+	}
+}
+
 // B1, defence in depth: a linked wait whose named Runs are not (or no
 // longer) its conductor's holds by none of them, whatever opened it.
 func TestOnlyTheConductorsOwnRunsHoldALinkedWait(t *testing.T) {

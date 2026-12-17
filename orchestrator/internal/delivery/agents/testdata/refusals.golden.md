@@ -2018,3 +2018,7 @@ escalation needs runsEnded to name only Runs you started on this task (your re-c
 
 escalation is for a wait that re-checks the escalation you hold now: this task's delivery has no open escalation held by you. Leave escalation out
 
+## refusals/delivery/waits/escalation-wake-any
+
+a re-check wait (escalation: true) waits for all its Runs: leave wake as all
+

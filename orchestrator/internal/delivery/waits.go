@@ -303,6 +303,11 @@ func OpenConductorWaitTx(ctx context.Context, tx pgx.Tx, ref RunRef, ask WaitAsk
 	default:
 		return out, refusef(rWaitWakeAllOrAny, ask.Wake)
 	}
+	// A re-check holds while every Run it names runs (recheckHoldTx): a
+	// wake any wait would end as held with one still running.
+	if ask.Escalation && !all {
+		return out, refuseText(rWaitEscalationWakeAny)
+	}
 	now := time.Now()
 	deadline, err := parseWaitDeadline(ask.Deadline, now)
 	if err != nil {

@@ -129,7 +129,7 @@ Say what you are waiting on, then end your turn: dude checks it in its own cycle
     },
     "escalation": {
       "type": "boolean",
-      "description": "true: this wait is your re-check of the escalation you hold now; runsEnded must name only Runs you started on this task, at least one still running"
+      "description": "true: this wait is your re-check of the escalation you hold now; runsEnded must name only Runs you started on this task, at least one still running; wake stays all"
     }
   },
   "required": [
