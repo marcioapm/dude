@@ -8,7 +8,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LiveDiff, splitRows, type LiveDiffFile } from "../src/components/LiveDiff.tsx";
-import { galleryOrder, type GalleryFile } from "../src/components/FileGallery.tsx";
+import { galleryOrder, type FileGroup, type GalleryFile } from "../src/components/FileGallery.tsx";
 import { artifactKind } from "../src/components/ArtifactRow.tsx";
 import { cssModuleAsWritten } from "./cssModule.ts";
 
@@ -208,6 +208,52 @@ describe("FileGallery", () => {
       await act(async () => root.unmount());
       host.remove();
     }
+  });
+
+  test("grouped by Run: newest first, a superseded group folded under what replaced it, one click opens it", async () => {
+    const group = (key: string, role: "qa_browser" | "reviewer", names: string[], extra: Partial<FileGroup> = {}): FileGroup =>
+      ({ key, label: role === "qa_browser" ? "Test" : "Review", role, at: 0, files: named(...names), ...extra });
+    const groups = [
+      group("t2", "qa_browser", ["a.webm", "b.webm"], { head: "d09685b" }),
+      group("r1", "reviewer", ["REVIEW.md"]),
+      group("t1", "qa_browser", ["a.png"], { head: "84a7be0", supersededBy: "Test · 2026-12-16 16:44" }),
+    ];
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<FileGallery controls={false} files={groups.flatMap((g) => g.files)} groups={groups} onOpen={() => {}} onDownload={() => {}} />));
+      const sections = [...host.querySelectorAll<HTMLElement>("[data-testid='file-group']")];
+      expect(sections.map((s) => s.dataset["run"])).toEqual(["t2", "r1", "t1"]);
+      expect(sections.map((s) => s.dataset["superseded"] ?? null)).toEqual([null, null, "true"]);
+      expect(sections[0]!.querySelector("[data-testid='file-group-head']")?.textContent).toBe("d09685b");
+      expect(sections[0]!.querySelectorAll("[data-testid='file-card']").length).toBe(2);
+      expect(sections[1]!.querySelectorAll("[data-testid='file-row']").length).toBe(1);
+      // The older tester's: folded, saying what replaced it, its files out of sight.
+      const old = sections[2]!;
+      expect(old.querySelector("[data-testid='file-group-superseded']")?.textContent).toBe("Superseded by Test · 2026-12-16 16:44");
+      expect(old.querySelectorAll("[data-testid='file-card']").length).toBe(0);
+      const toggle = old.querySelector<HTMLButtonElement>("[data-testid='file-group-toggle']")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(old.querySelectorAll("[data-testid='file-card']").length).toBe(1);
+      // Only a superseded group folds.
+      expect(sections[0]!.querySelector("[data-testid='file-group-toggle']")).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  test("one group is its label alone: no time, commit, count or fold", () => {
+    const only: FileGroup = { key: "t1", label: "Test", role: "qa_browser", at: 0, head: "84a7be0", files: named("a.webm") };
+    const doc = new DOMParser().parseFromString(renderToStaticMarkup(<FileGallery controls={false} files={only.files} groups={[only]} onOpen={() => {}} onDownload={() => {}} />), "text/html");
+    const section = doc.querySelector("[data-testid='file-group']")!;
+    expect(section.querySelector("h3")?.textContent).toBe("Test");
+    expect(section.querySelector("[data-testid='file-group-head']")).toBeNull();
+    expect(section.querySelector("[data-testid='file-group-toggle']")).toBeNull();
+    expect(section.querySelectorAll("[data-testid='file-card']").length).toBe(1);
   });
 });
 

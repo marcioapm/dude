@@ -15,7 +15,9 @@ import { dudeName } from "../src/DudeMark.tsx";
 import { ResetMachineConfirm } from "../src/screens/actions.tsx";
 import { ApiError } from "../src/api/client.ts";
 import { TaskScreen, activityLines, filterActivity, filterFindings } from "../src/screens/TaskScreen.tsx";
-import { filesOf, filterFiles, displayedFilesZip } from "../src/screens/FilesSection.tsx";
+import { filesOf, filterGroups, shownFiles, facetCounts, sourcesOf, displayedFilesZip, groupsOf, headOf } from "../src/screens/FilesSection.tsx";
+import { formatBytes } from "@dude/design-system";
+import { groupTime } from "@dude/design-system/components";
 import type { Artifact, EscalationAction, Finding } from "../src/api/client.ts";
 import { RunScreen, type RunScreenProps } from "../src/screens/RunScreen.tsx";
 import { emit } from "../src/fixtures/client.ts";
@@ -38,13 +40,16 @@ describe("task rail filtering", () => {
     expect(filterFindings(findings, [], []).length).toBe(4);
   });
 
-  test("publisher and kind use latest versions, ZIP reads exactly the displayed IDs and keeps paths", async () => {
-    const artifact = (id: string, name: string, phase: string, contentType: string) => ({ id, name, phase, role: "implementer", contentType, sizeBytes: 3, version: 1, createdAt: "2026-10-01", description: "" }) as Artifact;
-    const files = filesOf([artifact("new", "notes/report.md", "fix", "text/markdown"), artifact("old", "notes/report.md", "implement", "text/markdown"), artifact("image", "shot.png", "implement", "image/png")]);
-    const displayed = filterFiles(files, ["documents"], ["Fix"]);
+  test("publisher and kind narrow each Run's own files; ZIP reads exactly the latest shown IDs and keeps paths", async () => {
+    const artifact = (id: string, runId: string, name: string, phase: string, contentType: string, version: number) => ({ id, runId, name, phase, role: "implementer", contentType, sizeBytes: 3, version, createdAt: `2026-10-0${version}`, description: "" }) as Artifact;
+    const artifacts = [artifact("new", "fix", "notes/report.md", "fix", "text/markdown", 2), artifact("old", "impl", "notes/report.md", "implement", "text/markdown", 1), artifact("image", "impl", "shot.png", "implement", "image/png", 1)];
+    const files = filesOf(artifacts);
+    const groups = groupsOf(artifacts, []);
+    const displayed = shownFiles(files, filterGroups(groups, ["documents"], ["Fix"]));
     expect(displayed.map((f) => f.name)).toEqual(["notes/report.md"]);
-    expect(displayed[0]!.versions.map((v) => v.id)).toEqual(["new", "old"]);
-    expect(filterFiles(files, ["media"], ["Fix"])).toEqual([]);
+    expect(displayed[0]!.versions.map((v) => v.id)).toEqual(["new"]);
+    expect(shownFiles(files, filterGroups(groups, ["media"], ["Fix"]))).toEqual([]);
+    expect(shownFiles(files, filterGroups(groups, [], [])).map((f) => [f.name, f.versions.map((v) => v.id)])).toEqual([["notes/report.md", ["new", "old"]], ["shot.png", ["image"]]]);
     const reads: string[] = [];
     const zip = await displayedFilesZip({ artifactContent: async (id) => { reads.push(id); return new Blob([id]); } }, displayed);
     expect(reads).toEqual(["new"]);
@@ -52,6 +57,148 @@ describe("task rail filtering", () => {
     expect(Object.keys(entries)).toEqual(["notes/report.md"]);
     expect(new TextDecoder().decode(entries["notes/report.md"])).toBe("new");
     expect(files.length).toBe(2);
+  });
+
+  describe("a name an older Run's publisher wrote, then a newer Run again", () => {
+    const artifact = (id: string, runId: string, phase: string, version: number, sizeBytes: number) =>
+      ({ id, runId, name: "notes.md", phase, role: "implementer", contentType: "text/markdown", sizeBytes, version, createdAt: `2026-10-0${version}T00:00:00Z`, description: "" }) as Artifact;
+    // Implement writes notes.md; a fix writes it again.
+    const artifacts = [artifact("fix-notes", "fix", "fix", 2, 200), artifact("impl-notes", "impl", "implement", 1, 100)];
+
+    test("filtered to the older publisher, its card stays openable, and the zip and total include it", async () => {
+      const files = filesOf(artifacts);
+      const groups = groupsOf(artifacts, []);
+      const shown = filterGroups(groups, [], ["Implement"]);
+      expect(shown.map((g) => g.key)).toEqual(["impl"]);
+      const displayed = shownFiles(files, shown);
+      // The viewer has the shown card's version: the card opens on it.
+      expect(displayed.map((f) => [f.name, f.versions.map((v) => v.id)])).toEqual([["notes.md", ["impl-notes"]]]);
+      expect(displayed.reduce((n, f) => n + f.versions[0]!.sizeBytes, 0)).toBe(100);
+      const reads: string[] = [];
+      await displayedFilesZip({ artifactContent: async (id) => { reads.push(id); return new Blob([id]); } }, displayed);
+      expect(reads).toEqual(["impl-notes"]);
+      // Counts follow the same rule: each publisher counts the name it wrote.
+      const counts = facetCounts(sourcesOf(groups).map((s) => ({ value: s, label: s })), groups, (f) => f.versions[0]!.session);
+      expect(counts.map((c) => [c.value, c.count])).toEqual([["Fix", 1], ["Implement", 1]]);
+      // Unfiltered: every version, the zip's the latest.
+      expect(shownFiles(files, groups)[0]!.versions.map((v) => v.id)).toEqual(["fix-notes", "impl-notes"]);
+    });
+
+    test("mounted: the Implement facet's card opens the viewer on Implement's version, and Download all counts it", async () => {
+      const client = new FixtureClient("a");
+      client.listArtifacts = async () => ({ artifacts });
+      const reads: string[] = [];
+      client.artifactContent = async (id) => { reads.push(id); return new Blob([id]); };
+      const page = await taskPage(client, { tab: "files" });
+      const source = await until(() => page.querySelector<HTMLElement>('[role="group"][aria-label="File source"]'), "publisher facets");
+      await click(facetCheckbox(source, "Implement"));
+      await settle();
+      expect([...page.querySelectorAll<HTMLElement>('[data-testid="file-group"]')].map((s) => s.dataset["run"])).toEqual(["impl"]);
+      expect(page.querySelector('[data-testid="download-all"]')!.textContent).toContain(formatBytes(100));
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = () => {};
+      try {
+        reads.length = 0;
+        await click(page.querySelector('[data-testid="download-all"]')!);
+        await until(() => reads.length ? true : null, "zip reads");
+        await settle();
+        expect(reads).toEqual(["impl-notes"]);
+      } finally {
+        HTMLAnchorElement.prototype.click = anchorClick;
+      }
+      await click(page.querySelector<HTMLElement>('[data-testid="file-row"][data-name="notes.md"] button')!);
+      const viewer = await until(() => document.querySelector<HTMLElement>("[data-testid=file-viewer]"), "the viewer");
+      await until(() => viewer.querySelector("[data-testid=file-content]")?.textContent?.includes("impl-notes") || null, "Implement's version");
+    });
+  });
+
+  describe("files grouped by the Run that saved them", () => {
+    const run = (id: string, role: Run["role"], phase: Run["phase"], startedAt: string, baseRefs: Record<string, string> = {}) =>
+      ({ id, role, phase, category: null, kind: "agent", startedAt, createdAt: startedAt, baseRefs }) as unknown as Run;
+    const saved = (id: string, runId: string, name: string, role: string, phase: string, createdAt: string, contentType = "video/webm") =>
+      ({ id, runId, name, role, phase, contentType, sizeBytes: 3, version: 1, createdAt, description: "" }) as Artifact;
+    // ABS-49: tester 1 at 84a7be0 (4 mp4s), a reviewer's note, tester 2 at d09685b (other names, webm).
+    const runs = [
+      run("t1", "qa_browser", "test", "2026-12-16T13:08:00Z", { web: "84a7be0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+      run("r1", "reviewer", "review", "2026-12-16T14:00:00Z", { web: "84a7be0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+      run("t2", "qa_browser", "test", "2026-12-16T16:44:00Z", { web: "d09685bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }),
+    ];
+    const artifacts = [
+      ...[1, 2, 3, 4, 5, 6, 7].map((n) => saved(`t2-${n}`, "t2", `0${n}-flow.webm`, "qa_browser", "test", "2026-12-16T16:50:00Z")),
+      saved("note", "r1", "REVIEW.md", "reviewer", "review", "2026-12-16T14:10:00Z", "text/markdown"),
+      ...[1, 2, 3, 4].map((n) => saved(`t1-${n}`, "t1", `0${n}-scenario.mp4`, "qa_browser", "test", "2026-12-16T13:20:00Z", "video/mp4")),
+    ];
+
+    test("newest Run first; the earlier tester superseded by the later, the reviewer's note never", () => {
+      const groups = groupsOf(artifacts, runs);
+      expect(groups.map((g) => [g.key, g.label, g.head, g.files.length])).toEqual([
+        ["t2", "Test", "d09685b", 7], ["r1", "Review", "84a7be0", 1], ["t1", "Test", "84a7be0", 4],
+      ]);
+      expect(groups[0]!.supersededBy).toBeUndefined();
+      expect(groups[1]!.supersededBy).toBeUndefined();
+      expect(groups[2]!.supersededBy).toBe(`Test · ${groupTime("2026-12-16T16:44:00Z")}`);
+    });
+
+    test("a reviewer's later note supersedes nothing, and is not superseded by a later reviewer", () => {
+      const more = [...runs, run("r2", "reviewer", "review", "2026-12-16T17:00:00Z")];
+      const groups = groupsOf([...artifacts, saved("note2", "r2", "REVIEW.md", "reviewer", "review", "2026-12-16T17:05:00Z", "text/markdown")], more);
+      expect(groups.map((g) => [g.key, g.supersededBy ?? null])).toEqual([
+        ["r2", null], ["t2", null], ["r1", null], ["t1", `Test · ${groupTime("2026-12-16T16:44:00Z")}`],
+      ]);
+    });
+
+    test("one tester Run is one group, never superseded; a Run the page does not know is labelled from its files", () => {
+      const one = groupsOf(artifacts.filter((a) => a.runId === "t1"), []);
+      expect(one.map((g) => [g.key, g.label, g.head ?? null, g.supersededBy ?? null, g.at])).toEqual([["t1", "Test", null, null, "2026-12-16T13:20:00Z"]]);
+    });
+
+    test("headOf names each repository when a Run worked from several", () => {
+      expect(headOf(run("x", null, null, "", { web: "aaaaaaaaaa", api: "bbbbbbbbbb" }))).toBe("api bbbbbbb · web aaaaaaa");
+      expect(headOf(undefined)).toBeUndefined();
+    });
+
+    test("facets narrow each group, and a group left with nothing goes", () => {
+      const groups = filterGroups(groupsOf(artifacts, runs), ["documents"], []);
+      expect(groups.map((g) => g.key)).toEqual(["r1"]);
+    });
+
+    test("mounted: the older tester's group folds, marked, and opens with one click", async () => {
+      const client = new FixtureClient("a");
+      // Both testers wrote SUMMARY.md: t2's is v2, the latest; t1's v1.
+      const shared = [
+        { ...saved("t2-summary", "t2", "SUMMARY.md", "qa_browser", "test", "2026-12-16T16:51:00Z", "text/markdown"), version: 2 },
+        saved("t1-summary", "t1", "SUMMARY.md", "qa_browser", "test", "2026-12-16T13:21:00Z", "text/markdown"),
+      ];
+      client.listArtifacts = async () => ({ artifacts: [shared[0]!, ...artifacts.slice(0, 8), shared[1]!, ...artifacts.slice(8)] });
+      client.artifactContent = async (id) => new Blob([id]);
+      const page = await taskPage(client, { tab: "files" });
+      const sections = await until(() => {
+        const found = [...page.querySelectorAll<HTMLElement>('[data-testid="file-group"]')];
+        return found.length > 0 ? found : null;
+      }, "file groups");
+      // The fixture task does not know these Runs: each is its own group, labelled from its files.
+      expect(sections.map((s) => s.dataset["run"])).toEqual(["t2", "r1", "t1"]);
+      const old = sections[2]!;
+      expect(old.dataset["superseded"]).toBe("true");
+      expect(old.querySelectorAll('[data-testid="file-card"]').length).toBe(0);
+      await click(old.querySelector<HTMLElement>('[data-testid="file-group-toggle"]')!);
+      expect(old.querySelectorAll('[data-testid="file-card"]').length).toBe(4);
+      expect(sections[1]!.dataset["superseded"]).toBeUndefined();
+      // t1's SUMMARY.md opens on t1's version, not the latest.
+      const opened = async (section: HTMLElement, id: string) => {
+        await click(section.querySelector<HTMLElement>('[data-testid="file-row"][data-name="SUMMARY.md"] button')!);
+        const viewer = await until(() => document.querySelector<HTMLElement>("[data-testid=file-viewer]"), "the viewer");
+        await until(() => viewer.querySelector("[data-testid=file-content]")?.textContent?.includes(id) || null, `version ${id}`);
+        const current = [...viewer.querySelectorAll<HTMLElement>('[data-testid="viewer-version"]')].filter((b) => b.getAttribute("aria-current") === "true");
+        expect(current.length).toBe(1);
+        expect(current[0]!.textContent).toContain(id === "t1-summary" ? "v1" : "v2 · latest");
+        await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+        await until(() => document.querySelector("[data-testid=file-viewer]") ? null : true, "the viewer closed");
+      };
+      await opened(old, "t1-summary");
+      // A card in the newest group opens the latest.
+      await opened(sections[0]!, "t2-summary");
+    });
   });
 
   test("finding controls compose in the mounted tab and their base counts stay unchanged", async () => {

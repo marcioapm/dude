@@ -2,9 +2,10 @@ import { useEffect, useMemo, useState, type HTMLAttributes, type ReactNode } fro
 import * as RadixDialog from "@radix-ui/react-dialog";
 import type { AgentRole } from "@dude/domain";
 import { cx } from "../util/cx.ts";
-import { formatBytes } from "../util/format.ts";
+import { formatBytes, formatTimestamp, plural } from "../util/format.ts";
 import { toMs, useNow } from "../util/useNow.ts";
 import { Icon } from "../icons/index.tsx";
+import { Badge } from "../primitives/Badge.tsx";
 import { Button, IconButton } from "../primitives/Button.tsx";
 import { AgentAvatar, ROLE_LABEL } from "./AgentAvatar.tsx";
 import { ARTIFACT_KIND_SPECS, artifactKind, type ArtifactKind } from "./ArtifactRow.tsx";
@@ -52,9 +53,40 @@ export function galleryOrder(files: ReadonlyArray<GalleryFile>): GalleryFile[] {
 
 type Filter = "all" | "documents" | "media";
 
+/**
+ * The files one Run saved, as the grouped gallery shows them: who (its
+ * label), when it started, the commit it worked from, and — for a later
+ * Run of the same evidence-recording role — what replaced it.
+ */
+export interface FileGroup {
+  /** The Run's id. */
+  readonly key: string;
+  /** Its label ("Test", "Review · correctness"). */
+  readonly label: string;
+  readonly role: AgentRole;
+  /** When it started; absent when unknown. */
+  readonly at?: string | number | Date | undefined;
+  /** The commit it worked from, short ("84a7be0", or "web 84a7be0 · api 1f2e3d4"). */
+  readonly head?: string | undefined;
+  /** A newer Run's label and time, when this one's evidence is out of date: shown folded. */
+  readonly supersededBy?: string | undefined;
+  /** Its files by name, their versions this Run's own, newest first. */
+  readonly files: ReadonlyArray<GalleryFile>;
+}
+
+/** "2026-12-16 13:08", in the viewer's time zone. */
+export const groupTime = (at: string | number | Date) => `${formatTimestamp(at, "date")} ${formatTimestamp(at, "time-short")}`;
+
 export interface FileGalleryProps extends Omit<HTMLAttributes<HTMLDivElement>, "children"> {
   readonly controls?: boolean | undefined;
+  /** Every file shown; the bar counts and totals these. */
   readonly files: ReadonlyArray<GalleryFile>;
+  /**
+   * Grouped mode: one section per Run, newest first, instead of one flat
+   * list. A superseded group is folded until opened. One group is shown
+   * under its label alone.
+   */
+  readonly groups?: ReadonlyArray<FileGroup> | undefined;
   /** A card's picture, an image's or a video's: the app makes the URL (it holds the key). */
   readonly thumbnail?: ((v: FileVersion) => string | undefined) | undefined;
   readonly onOpen: (file: GalleryFile) => void;
@@ -71,18 +103,20 @@ export interface FileGalleryProps extends Omit<HTMLAttributes<HTMLDivElement>, "
  * one file with versions ("v3"), not three. Filters by kind; the total and
  * Download all on the right.
  */
-export function FileGallery({ files, controls = true, thumbnail, onOpen, onDownload, onDownloadAll, note, className, ...rest }: FileGalleryProps) {
+export function FileGallery({ files, groups, controls = true, thumbnail, onOpen, onDownload, onDownloadAll, note, className, ...rest }: FileGalleryProps) {
   const [filter, setFilter] = useState<Filter>("all");
-  const kinds = useMemo(() => new Map(files.map((f) => [f.name, artifactKind(f.versions[0]!.contentType, f.name)])), [files]);
-  const ordered = useMemo(() => galleryOrder(files), [files]);
-  const media = ordered.filter((f) => isMedia(kinds.get(f.name)!));
-  const documents = ordered.filter((f) => !isMedia(kinds.get(f.name)!));
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const documentCount = files.filter((f) => !isMedia(artifactKind(f.versions[0]!.contentType, f.name))).length;
   const total = files.reduce((n, f) => n + f.versions[0]!.sizeBytes, 0);
   const segments: Array<[Filter, string, number]> = [
     ["all", "All", files.length],
-    ["documents", "Documents", documents.length],
-    ["media", "Images & video", media.length],
+    ["documents", "Documents", documentCount],
+    ["media", "Images & video", files.length - documentCount],
   ];
+  const body = (shown: ReadonlyArray<GalleryFile>) => (
+    <GalleryBody files={shown} showMedia={!controls || filter !== "documents"} showDocuments={!controls || filter !== "media"}
+      thumbnail={thumbnail} onOpen={onOpen} onDownload={onDownload} />
+  );
   return (
     <div className={cx(styles["root"], className)} {...rest}>
       {controls ? <div className={styles["bar"]}>
@@ -105,7 +139,69 @@ export function FileGallery({ files, controls = true, thumbnail, onOpen, onDownl
           </Button>
         ) : null}
       </div> : null}
-      {(!controls || filter !== "documents") && media.length > 0 ? (
+      {!groups ? body(files) : groups.length === 1 ? (
+        // One Run: its label, nothing to tell apart or supersede.
+        <section className={styles["group"]} data-testid="file-group" data-run={groups[0]!.key}>
+          <h3 className={styles["groupLabel"]}><AgentAvatar role={groups[0]!.role} size="xs" aria-hidden />{groups[0]!.label}</h3>
+          {body(groups[0]!.files)}
+        </section>
+      ) : groups.map((g) => {
+        const open = !g.supersededBy || unfolded.has(g.key);
+        const toggle = () => setUnfolded((s) => {
+          const next = new Set(s);
+          if (!next.delete(g.key)) next.add(g.key);
+          return next;
+        });
+        return (
+          <section key={g.key} className={cx(styles["group"], g.supersededBy && styles["superseded"])} data-testid="file-group" data-run={g.key}
+            data-superseded={g.supersededBy ? "true" : undefined} data-open={open ? "true" : "false"}>
+            {g.supersededBy ? (
+              <button type="button" className={styles["groupHead"]} aria-expanded={open} onClick={toggle} data-testid="file-group-toggle">
+                <Icon name={open ? "chevron-down" : "chevron-right"} size={12} />
+                <GroupHead group={g} />
+              </button>
+            ) : (
+              <div className={styles["groupHead"]}><GroupHead group={g} /></div>
+            )}
+            {open ? body(g.files) : null}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A Run's header: who, when, at which commit, how many files, and what replaced it. */
+function GroupHead({ group: g }: { group: FileGroup }) {
+  return (
+    <>
+      <span className={styles["groupLabel"]}><AgentAvatar role={g.role} size="xs" aria-hidden />{g.label}</span>
+      <span className={styles["groupFacts"]}>
+        {g.at !== undefined ? <span>{groupTime(g.at)}</span> : null}
+        {g.head ? <span>at <code data-testid="file-group-head">{g.head}</code></span> : null}
+        <span>{plural(g.files.length, "file")}</span>
+      </span>
+      {g.supersededBy ? <Badge size="sm" emphasis="subtle" data-testid="file-group-superseded">Superseded by {g.supersededBy}</Badge> : null}
+    </>
+  );
+}
+
+/** The pictures, then the documents, of a set of files. */
+function GalleryBody({ files, showMedia, showDocuments, thumbnail, onOpen, onDownload }: {
+  files: ReadonlyArray<GalleryFile>;
+  showMedia: boolean;
+  showDocuments: boolean;
+  thumbnail: ((v: FileVersion) => string | undefined) | undefined;
+  onOpen: (file: GalleryFile) => void;
+  onDownload: (v: FileVersion) => void;
+}) {
+  const kinds = useMemo(() => new Map(files.map((f) => [f.name, artifactKind(f.versions[0]!.contentType, f.name)])), [files]);
+  const ordered = useMemo(() => galleryOrder(files), [files]);
+  const media = ordered.filter((f) => isMedia(kinds.get(f.name)!));
+  const documents = ordered.filter((f) => !isMedia(kinds.get(f.name)!));
+  return (
+    <>
+      {showMedia && media.length > 0 ? (
         <section>
           <h3 className={styles["label"]}>Images &amp; video</h3>
           <div className={styles["grid"]}>
@@ -139,7 +235,7 @@ export function FileGallery({ files, controls = true, thumbnail, onOpen, onDownl
           </div>
         </section>
       ) : null}
-      {(!controls || filter !== "media") && documents.length > 0 ? (
+      {showDocuments && documents.length > 0 ? (
         <section>
           <h3 className={styles["label"]}>Documents</h3>
           <ul className={styles["list"]}>
@@ -149,7 +245,7 @@ export function FileGallery({ files, controls = true, thumbnail, onOpen, onDownl
           </ul>
         </section>
       ) : null}
-    </div>
+    </>
   );
 }
 

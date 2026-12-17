@@ -265,6 +265,7 @@ const NAV: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, strin
     [
       ["l-diff", "LiveDiff"],
       ["l-files", "FileGallery / FileViewer"],
+      ["l-files-grouped", "FileGallery, grouped by Run"],
       ["l-cost", "Cost, both halves"],
     ],
   ],
