@@ -2771,6 +2771,11 @@ MarkdownCheatsheet.
 - **FileGallery / FileViewer** — a task's files and their versions. A
   `FileVersion`'s optional `description` (what its agent said the file is
   for) is a secondary line under the name, in a card and a row alike.
+  `groups` (`FileGroup[]`, newest first) groups the gallery by Run: each
+  section headed by its label, start time, the commit it worked from and its
+  file count; a group with `supersededBy` (an earlier Run of an
+  evidence-recording role) is folded under a "Superseded by …" line, one
+  click to open; a single group shows its label alone (gallery `#l-files-grouped`).
 - **Cost** — a total, with the tokens / machine split as a hairline, and
   optionally where each part came from and whether lux has settled it.
 

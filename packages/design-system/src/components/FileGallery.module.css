@@ -220,6 +220,60 @@
   font-size: var(--ds-text-xs);
 }
 
+/* Grouped mode: one section per Run, its header a quiet line over its files. */
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-12);
+}
+.group + .group {
+  padding-top: var(--ds-space-12);
+}
+.groupHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-8) var(--ds-space-12);
+  padding: var(--ds-space-4) 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.groupHead {
+  color: var(--ds-color-text-secondary);
+}
+button.groupHead:hover {
+  background: var(--ds-color-hover-wash);
+}
+button.groupHead:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 var(--ds-focus-ring-width) var(--ds-color-focus-ring);
+}
+.groupLabel {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-6);
+  font-size: var(--ds-text-sm);
+  font-weight: var(--ds-weight-semibold);
+  color: var(--ds-color-text-strong);
+}
+.superseded .groupLabel {
+  color: var(--ds-color-text-secondary);
+}
+.groupFacts {
+  display: inline-flex;
+  gap: var(--ds-space-8);
+  font-size: var(--ds-text-xs);
+  color: var(--ds-color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.groupFacts code {
+  font-family: var(--ds-font-mono);
+}
+
 /* The viewer */
 .scrim {
   position: fixed;

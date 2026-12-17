@@ -7,7 +7,7 @@ import { Segmented } from "../../components/ScreenHeader.tsx";
 import { Icon } from "../../icons/index.tsx";
 import { Cost } from "../../components/Cost.tsx";
 import { LiveDiff, type LiveDiffFile } from "../../components/LiveDiff.tsx";
-import { FileGallery, FileViewer, type GalleryFile } from "../../components/FileGallery.tsx";
+import { FileGallery, FileViewer, groupTime, type FileGroup, type GalleryFile } from "../../components/FileGallery.tsx";
 import { SearchSelector } from "../../components/SearchSelector.tsx";
 import { SessionHeader } from "../../components/ChatTranscript.tsx";
 import { SessionItemContent } from "../../components/SessionList.tsx";
@@ -89,6 +89,21 @@ const GALLERY: GalleryFile[] = [
 // A video's thumbnail, as the app would make it from the thumbnail's bytes.
 const POSTER = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#f4f5f7"/><rect x="12" y="12" width="136" height="10" fill="#d0d4da"/><rect x="12" y="32" width="90" height="8" fill="#9aa3ae"/><rect x="12" y="62" width="40" height="14" rx="3" fill="#3b6fd8"/></svg>')}`;
 
+// ABS-49's case: two testers on one task, the code changed between them, and a reviewer's notes.
+const recording = (run: string, name: string, at: number, ext: "mp4" | "webm"): GalleryFile => ({ name, versions: [{
+  id: `${run}-${name}`, name, contentType: `video/${ext}`, sizeBytes: 3_400_000, createdAt: at, role: "qa_browser", session: "Test", version: 1, thumbnailId: "poster",
+}] });
+const T2 = T - 3_600_000;
+const T1 = T2 - 3 * 3_600_000 - 36 * 60_000;
+const GROUPS: FileGroup[] = [
+  { key: "run_t2", label: "Test", role: "qa_browser", at: T2, head: "d09685b",
+    files: ["01-sign-in", "02-draft-saved", "03-draft-restored", "04-publish", "05-publish-error", "06-retry", "07-signed-out"].map((n) => recording("t2", `${n}.webm`, T2, "webm")) },
+  { key: "run_r1", label: "Review · correctness", role: "reviewer", at: T1 + 3_600_000, head: "84a7be0",
+    files: [{ name: "REVIEW.md", versions: [{ id: "review", name: "REVIEW.md", contentType: "text/markdown", sizeBytes: 2_100, createdAt: T1 + 3_600_000, role: "reviewer", session: "Review · correctness", version: 1, description: "Two findings, both fixed" }] }] },
+  { key: "run_t1", label: "Test", role: "qa_browser", at: T1, head: "84a7be0", supersededBy: `Test · ${groupTime(T2)}`,
+    files: ["01-sign-in", "02-draft-saved", "03-publish", "04-signed-out"].map((n) => recording("t1", `${n}.mp4`, T1, "mp4")) },
+];
+
 function FilesDemo() {
   const [open, setOpen] = useState<string | null>(null);
   const [version, setVersion] = useState<string | undefined>(undefined);
@@ -167,6 +182,14 @@ export function LiveSection({ mode }: { readonly mode: PaneMode }) {
         <Panes mode={mode}>
           <Col>
             <FilesDemo />
+          </Col>
+        </Panes>
+      </Block>
+      <Block id="l-files-grouped" title="FileGallery, grouped by Run" note="The same gallery, one section per Run, newest first: its label, when it started and the commit it tested. An earlier tester's recordings are superseded by the later tester's — folded under one line that says by which, one click to open. A reviewer's notes are grouped the same way and never superseded.">
+        <Panes mode={mode}>
+          <Col>
+            <FileGallery data-testid="files-grouped-demo" controls={false} files={GROUPS.flatMap((g) => g.files)} groups={GROUPS}
+              thumbnail={(v) => v.thumbnailId ? POSTER : undefined} onOpen={() => {}} onDownload={() => {}} />
           </Col>
         </Panes>
       </Block>
