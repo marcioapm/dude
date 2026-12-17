@@ -142,7 +142,7 @@ export function FileGallery({ files, groups, controls = true, thumbnail, onOpen,
       {!groups ? body(files) : groups.length === 1 ? (
         // One Run: its label, nothing to tell apart or supersede.
         <section className={styles["group"]} data-testid="file-group" data-run={groups[0]!.key}>
-          <h3 className={styles["groupLabel"]}><AgentAvatar role={groups[0]!.role} size="xs" />{groups[0]!.label}</h3>
+          <h3 className={styles["groupLabel"]}><AgentAvatar role={groups[0]!.role} size="xs" aria-hidden />{groups[0]!.label}</h3>
           {body(groups[0]!.files)}
         </section>
       ) : groups.map((g) => {
@@ -175,7 +175,7 @@ export function FileGallery({ files, groups, controls = true, thumbnail, onOpen,
 function GroupHead({ group: g }: { group: FileGroup }) {
   return (
     <>
-      <span className={styles["groupLabel"]}><AgentAvatar role={g.role} size="xs" />{g.label}</span>
+      <span className={styles["groupLabel"]}><AgentAvatar role={g.role} size="xs" aria-hidden />{g.label}</span>
       <span className={styles["groupFacts"]}>
         {g.at !== undefined ? <span>{groupTime(g.at)}</span> : null}
         {g.head ? <span>at <code data-testid="file-group-head">{g.head}</code></span> : null}
