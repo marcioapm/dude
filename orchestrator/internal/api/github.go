@@ -512,6 +512,10 @@ var updateBranchRetryWait = 2 * time.Second
 // finish in it is not made, and one that runs over it is cut off.
 const updateBranchBudget = 12 * time.Second
 
+// updateBranchMinRetry is the least of updateBranchBudget a retry must
+// have left after the wait to be made at all: less, and it is not asked.
+const updateBranchMinRetry = 3 * time.Second
+
 // updateBranch asks GitHub to update the branch, and once more after a
 // short wait if GitHub failed (5xx) rather than refused: GitHub fails it
 // now and then, and the same call goes through moments later. The same
@@ -521,7 +525,7 @@ func updateBranch(ctx context.Context, gh *forge.GitHub, slug string, number int
 	start := time.Now()
 	err := gh.UpdateBranch(ctx, slug, number, head)
 	left := updateBranchBudget - time.Since(start) - updateBranchRetryWait
-	if githubFailed(err) == 0 || left < 3*time.Second {
+	if githubFailed(err) == 0 || left < updateBranchMinRetry {
 		return err
 	}
 	select {
