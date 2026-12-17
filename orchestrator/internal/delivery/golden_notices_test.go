@@ -36,6 +36,21 @@ func TestGoldenToolResults(t *testing.T) {
 // The reasons dude wakes the conductor with, one line each, and the note
 // they are delivered in.
 func TestGoldenWakeLines(t *testing.T) {
+	// m3: the re-check sentence only when the conductor holds it; the
+	// same discharge escalation held by the person has none.
+	discharge := func(holder string) *Escalation {
+		return &Escalation{Reason: ReasonChecksUnverified, Holder: holder, Detail: map[string]any{"runId": "run_impl",
+			"rounds": 0, "discharge": true, "commands": []string{"gh workflow run bench.yml"}, "message": "Deferred checks not kept:\n- gh workflow run bench.yml: deferred, then the conductor did not answer the ask to keep it by its deadline",
+			"unverified": []map[string]any{{"command": "gh workflow run bench.yml", "reason": "the conductor did not answer the ask to keep it by its deadline"}},
+			"asks":       []map[string]any{{"runId": "run_impl", "turn": 42, "key": "checks:run_impl:42:d1:0a1b2c3d4e5f"}}}}
+	}
+	heldDischarge, personDischarge := discharge(HolderConductor), discharge(HolderPerson)
+	if held, person := escalatedLine(heldDischarge), escalatedLine(personDischarge); !strings.Contains(held, "escalation: true") ||
+		strings.Contains(person, "escalation: true") || strings.Contains(escalatedLine(&Escalation{Reason: "stuck"}), "escalation: true") {
+		t.Fatalf("the re-check sentence: held %q, person %q", held, person)
+	} else if n := len([]rune(held)); n > escalationLineChars {
+		t.Fatalf("the held discharge wake is %d chars, clipped at %d", n, escalationLineChars)
+	}
 	lines := [][2]string{
 		{"decision-waiting-start", decisionWaitingNote(PointStart, "")},
 		{"decision-waiting-implemented", decisionWaitingNote(PointImplemented, "Run run_impl finished: 2 files changed.")},
@@ -83,6 +98,9 @@ func TestGoldenWakeLines(t *testing.T) {
 			"rounds": 0, "discharge": true, "commands": []string{"gh workflow run bench.yml"}, "message": "Deferred checks not kept:\n- gh workflow run bench.yml: deferred, then the conductor did not answer the ask to keep it by its deadline",
 			"unverified": []map[string]any{{"command": "gh workflow run bench.yml", "reason": "the conductor did not answer the ask to keep it by its deadline"}},
 			"asks":       []map[string]any{{"runId": "run_impl", "turn": 42, "key": "checks:run_impl:42:d1:0a1b2c3d4e5f"}}}})},
+		{"escalated-checks-discharge-held", escalatedLine(heldDischarge)},
+		{"escalated-checks-discharge-person", escalatedLine(personDischarge)},
+		{"escalated-stuck-held", escalatedLine(&Escalation{Reason: "stuck", Step: "fix", Holder: HolderConductor})},
 		{"escalation-answered", escalationAnsweredLine("qst_1", "retry")},
 		{"escalation-on-banner", escalationOnBannerLine("accept", "qst_2", false, "")},
 		{"escalation-on-banner-said", escalationOnBannerLine("retry", "qst_2", false, "The task's owner, Ola Nordmann, said:\n\nSync to main.")},

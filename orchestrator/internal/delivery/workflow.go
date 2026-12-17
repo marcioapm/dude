@@ -4174,9 +4174,12 @@ func escalatedLine(e *Escalation) string {
 		CriteriaLeft, UnverifiedLeft  int
 		Asks                          []string
 		Integration                   *integrationFailedFacts
+		// The conductor holds it: it may hold it longer for a re-check.
+		Held bool
 	}{strings.ReplaceAll(reason, "_", " "), e.Actions(), e.findingIDs(),
 		reason == ReasonTestFailedCriteria || reason == ReasonTestBlocked,
-		reason == "stuck", reason == ReasonNotConverging, criteria, unverified, criteriaLeft, unverifiedLeft, asks, integration})
+		reason == "stuck", reason == ReasonNotConverging, criteria, unverified, criteriaLeft, unverifiedLeft, asks, integration,
+		e.HeldBy() == HolderConductor})
 }
 
 // integrationFailedFacts are what an integration_failed wake names: the
