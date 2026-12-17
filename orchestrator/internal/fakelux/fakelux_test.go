@@ -311,17 +311,21 @@ func TestCloseCancelsDelayedStop(t *testing.T) {
 // closes: no worker outlives it.
 func TestClosingTheFakeReleasesGatedInput(t *testing.T) {
 	fake := New("", "k", func(map[string]any) Behaviour { return Behaviour{Reply: "Done."} })
+	t.Cleanup(fake.Close)
 	fake.InputGate = make(chan struct{})
 	c, run := submitRun(t, fake)
 	awaitRun(t, fake, run.ID, "the first turn never ended", func(r *Run) bool { return r.turnsEnded == 1 })
 	if err := c.Input(context.Background(), run.ID, lux.InputRequest{Text: "more", RequestID: "req_1"}); err != nil {
 		t.Fatal(err)
 	}
-	if n := inputWorkers(); n != 1 {
-		t.Fatalf("%d gated workers, want 1", n)
+	// The fake can answer the POST before its gated worker runs, so poll.
+	for deadline := time.Now().Add(2 * time.Second); inputWorkers() != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d gated workers, want 1", inputWorkers())
+		}
 	}
 	fake.Close()
-	for deadline := time.Now().Add(2 * time.Second); inputWorkers() > 0; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); inputWorkers() != 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d gated workers after Close", inputWorkers())
 		}
@@ -340,6 +344,7 @@ func TestInputUnreadWhenTheContainerStopsIsGoneAndItsRequestIDIsNew(t *testing.T
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := New("", "k", func(map[string]any) Behaviour { return Behaviour{Reply: "Done."} })
+			t.Cleanup(fake.Close)
 			gate := make(chan struct{})
 			fake.InputGate = gate
 			c, run := submitRun(t, fake)
@@ -425,6 +430,7 @@ func TestACrashFailsAcceptedUnreadInputAsTheAgentExited(t *testing.T) {
 				}
 				return Behaviour{Hang: true}
 			})
+			t.Cleanup(fake.Close)
 			srv := httptest.NewServer(fake.Handler())
 			t.Cleanup(srv.Close)
 			c := lux.New(srv.URL, "k")
