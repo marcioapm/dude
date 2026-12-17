@@ -517,15 +517,15 @@ const updateBranchBudget = 12 * time.Second
 const updateBranchMinRetry = 3 * time.Second
 
 // updateBranch asks GitHub to update the branch, and once more after a
-// short wait if GitHub failed (5xx) rather than refused: GitHub fails it
-// now and then, and the same call goes through moments later. The same
-// expected head both times, so a branch that moved meanwhile is not
-// merged into. One retry, never a loop.
+// short wait if GitHub failed (5xx) rather than refused. Both asks carry
+// the same expected head, so a branch that moved meanwhile is not merged
+// into. One retry, never a loop.
 func updateBranch(ctx context.Context, gh *forge.GitHub, slug string, number int, head string) error {
 	start := time.Now()
 	err := gh.UpdateBranch(ctx, slug, number, head)
 	left := updateBranchBudget - time.Since(start) - updateBranchRetryWait
-	if githubFailed(err) == 0 || left < updateBranchMinRetry {
+	status, failed := githubFailed(err)
+	if !failed || left < updateBranchMinRetry {
 		return err
 	}
 	select {
@@ -536,37 +536,37 @@ func updateBranch(ctx context.Context, gh *forge.GitHub, slug string, number int
 	retry, cancel := context.WithTimeout(ctx, left)
 	defer cancel()
 	again := gh.UpdateBranch(retry, slug, number, head)
-	// GitHub may have updated the branch before failing to say so; then the
-	// retry's expected head no longer matches and GitHub refuses it (422).
-	// That is not a refusal of the update. forge offers no way to tell a
-	// head mismatch from GitHub's other 422s, so any 422 here is said so.
+	// GitHub may have updated the branch before failing to say so; the
+	// retry's expected head then no longer matches and GitHub answers 422.
+	// forge cannot tell that from GitHub's other 422s, so any 422 here is
+	// said as the failure it most likely follows, not as a refusal.
 	var e *forge.Error
 	if errors.As(again, &e) && e.Status == http.StatusUnprocessableEntity {
 		return fail(http.StatusBadGateway, "github_unavailable",
-			"Updating the branch: GitHub failed (%d) and the branch has changed since; reload to see whether it updated", githubFailed(err))
+			"Updating the branch: GitHub failed (%d) and the branch has changed since; reload to see whether it updated", status)
 	}
 	return again
 }
 
-// githubFailed is the status of a GitHub failure (5xx), else 0.
-func githubFailed(err error) int {
+// githubFailed reports whether err is GitHub failing (5xx), and its status.
+func githubFailed(err error) (status int, failed bool) {
 	var e *forge.Error
 	if errors.As(err, &e) && e.Status >= 500 && e.Refusal == "" {
-		return e.Status
+		return e.Status, true
 	}
-	return 0
+	return 0, false
 }
 
 // forgeFailure says, as 502 github_unavailable, that GitHub failed (5xx)
-// or did not answer: GitHub's failure, not dude's, and worth asking again;
-// nil for any other error. Only Update branch uses it: its expected head
-// makes asking again safe, where a merge or a re-run GitHub failed to
-// answer may have happened anyway.
+// or did not answer; nil for any other error. Only Update branch uses it:
+// its expected head makes asking again safe, where a merge or a re-run
+// GitHub failed to answer may have happened anyway.
 func forgeFailure(err error, what string) error {
-	if status := githubFailed(err); status != 0 {
+	if status, failed := githubFailed(err); failed {
 		return fail(http.StatusBadGateway, "github_unavailable", "%s: GitHub failed (%d); try again in a minute", what, status)
 	}
-	if unreachable := (*forge.Unreachable)(nil); errors.As(err, &unreachable) {
+	var unreachable *forge.Unreachable
+	if errors.As(err, &unreachable) {
 		return fail(http.StatusBadGateway, "github_unavailable", "%s: GitHub did not answer; try again in a minute", what)
 	}
 	return nil
