@@ -20,7 +20,7 @@ import { Button, EmptyState, useToast } from "@dude/design-system/primitives";
 import { DEFAULT_RUN_ROLE, runLabel, type AgentRole, type Run } from "@dude/domain";
 import type { ApiClient, Artifact } from "../api/client.ts";
 import { errorText } from "../hooks/useSave.tsx";
-import { inFacet, withCounts } from "./facets.ts";
+import { inFacet } from "./facets.ts";
 
 /** Past this, a text file is downloaded rather than shown: the tab would not survive it. */
 const PREVIEW_LIMIT = 2 * 1024 * 1024;
@@ -40,7 +40,9 @@ export function filesOf(artifacts: readonly Artifact[]): GalleryFile[] {
       role: a.role ?? DEFAULT_RUN_ROLE, session: runLabel(a), version: a.version, description: a.description,
       ...(a.thumbnailId ? { thumbnailId: a.thumbnailId } : {}),
     };
-    byName.set(a.name, [...(byName.get(a.name) ?? []), v]);
+    const versions = byName.get(a.name);
+    if (versions) versions.push(v);
+    else byName.set(a.name, [v]);
   }
   return [...byName.entries()].map(([name, versions]) => ({ name, versions }));
 }
@@ -70,7 +72,9 @@ export function groupsOf(artifacts: readonly Artifact[], runs: readonly Run[]): 
   const byRun = new Map<string, Artifact[]>();
   for (const a of artifacts) {
     const key = a.runId ?? "";
-    byRun.set(key, [...(byRun.get(key) ?? []), a]);
+    const mine = byRun.get(key);
+    if (mine) mine.push(a);
+    else byRun.set(key, [a]);
   }
   const known = new Map(runs.map((r) => [r.id, r]));
   const groups = [...byRun.entries()].map(([key, mine]) => {
@@ -118,13 +122,13 @@ export function shownFiles(files: readonly GalleryFile[], groups: readonly FileG
  * a group's file of that value has, so choosing an option alone shows as
  * many names as its count (a name two publishers wrote counts under each).
  */
-export function facetCounts<O extends { readonly value: string }>(options: readonly O[], groups: readonly FileGroup[], valueOf: (f: GalleryFile) => string) {
-  const pairs = new Map<string, { value: string }>();
+export function facetCounts<O extends { readonly value: string }>(options: readonly O[], groups: readonly FileGroup[], valueOf: (f: GalleryFile) => string): (O & { count: number })[] {
+  const names = new Map<string, Set<string>>();
   for (const g of groups) for (const f of g.files) {
     const value = valueOf(f);
-    pairs.set(JSON.stringify([f.name, value]), { value });
+    names.set(value, (names.get(value) ?? new Set()).add(f.name));
   }
-  return withCounts(options, [...pairs.values()], (p) => p.value);
+  return options.map((option) => ({ ...option, count: names.get(option.value)?.size ?? 0 }));
 }
 
 /** The publishers a facet offers: every Run label that saved a file. */
@@ -174,6 +178,7 @@ export function FilesSection({ client, taskId, taskKey, artifacts, runs = [], on
   const shownGroups = useMemo(() => filterGroups(groups, kinds, sources), [groups, kinds, sources]);
   const displayed = useMemo(() => shownFiles(files, shownGroups), [files, shownGroups]);
   const total = displayed.reduce((n, f) => n + f.versions[0]!.sizeBytes, 0);
+  // Every group's files: an earlier Run's card pictures its own version, and a facet change re-reads nothing.
   const thumbnails = useThumbnails(client, groups.flatMap((g) => g.files));
   return (
     <PageWithRail data-testid="files" rail={<PageRail aria-label="File filters and downloads">
