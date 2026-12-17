@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/marciomartins/dude/orchestrator/internal/agenttools"
 	"github.com/marciomartins/dude/orchestrator/internal/forge"
+	"github.com/marciomartins/dude/orchestrator/internal/lux"
+	"github.com/marciomartins/dude/orchestrator/internal/redact"
 )
 
 // childBases is the base_refs a conductor's child Run was created with.
@@ -269,29 +273,155 @@ func TestChildBaseAncestryAfterRealSync(t *testing.T) {
 	}
 }
 
+// assertChildCheckoutEvent checks the observed fake-Lux checkout, not just
+// the Git ref submitted in the spec.
+func (w *world) assertChildCheckoutEvent(child, sha string) {
+	w.t.Helper()
+	w.until("child's Lux checkout in the ledger", func() bool {
+		return w.count(`SELECT count(*) FROM events WHERE run_id=$1 AND event_type='git.checkout'
+			AND payload->>'repo'='target' AND payload->>'ref'=$2 AND payload->>'base'=$2`, child, sha) == 1
+	})
+}
+
+func TestChildBasePrereadTimeoutFallsBackWhileToolContextIsLive(t *testing.T) {
+	w, task, pr, branch := watchingPR(t)
+	w.onModel("investigator", "fake/scripted")
+	base := w.headOf(task, "target")
+	advanced := w.gh.CommitOnTop(branch, "push before a slow compare")
+	w.syncPR(task, "target")
+	w.assertRecordedPR(task, pr, advanced)
+
+	done := make(chan struct{}, 1)
+	fake := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/acme/target/compare/"+base+"..."+advanced {
+			t.Error("unexpected request to stalled forge")
+			http.NotFound(rw, r)
+			return
+		}
+		<-r.Context().Done()
+		done <- struct{}{}
+	}))
+	t.Cleanup(fake.Close)
+	tools := (&agenttools.Server{DB: w.app, Log: w.log, Forges: ghForges{
+		gh: forge.NewGitHub(forge.Credential{APIBaseURL: fake.URL}),
+	}}).Handler()
+	var spec lux.Spec
+	if err := json.Unmarshal([]byte(w.conductorSpecOf(task)), &spec); err != nil {
+		t.Fatal(err)
+	}
+	// Shorter than the forge client's HTTP timeout, but longer than the
+	// preread's budget. Without the budget, the stall consumes this deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/tools/start_agent",
+		strings.NewReader(`{"profile":"investigator","key":"slow-compare"}`))
+	req.Header.Set("Authorization", toolsAuth(spec))
+	res := httptest.NewRecorder()
+	tools.ServeHTTP(res, req)
+	if res.Code != http.StatusOK || ctx.Err() != nil {
+		t.Fatalf("tool status %d, parent context %v, response %s", res.Code, ctx.Err(), res.Body)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("compare was not canceled within the preread")
+	}
+	var out struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil || out.RunID == "" {
+		t.Fatalf("missing child Run ID: %v: %s", err, res.Body)
+	}
+	w.assertChildPin(out.RunID, task, base, base)
+	w.assertChildCheckoutEvent(out.RunID, base)
+}
+
+func TestChildBasePrereadUsesRedactedReplayKey(t *testing.T) {
+	w, task, pr, branch := watchingPR(t)
+	w.onModel("investigator", "fake/scripted")
+	base := w.headOf(task, "target")
+	parent, _, _ := w.conductor(task)
+	const name = "TEST_ROTATED_KEY"
+	const key = "synthetic-child-key-rotation-fixture"
+	w.secret(name, "synthetic-previous-value-fixture")
+	// The conductor does not receive project secrets. Record a name as a
+	// fixture so the real redactor reads its current value on rotation.
+	mustExec(t, w.owner, `UPDATE runs SET project_secret_names=ARRAY[$2::text] WHERE id=$1`, parent, name)
+	args := fmt.Sprintf(`{"profile":"investigator","key":%q}`, key)
+	first := w.callBaseTool(task, "start_agent", args)["runId"].(string)
+	w.assertChildPin(first, task, base, base)
+
+	advanced := w.gh.CommitOnTop(branch, "push before key rotation")
+	w.syncPR(task, "target")
+	w.assertRecordedPR(task, pr, advanced)
+	w.secret(name, key)
+	storedKey := func(k string) string {
+		encoded, _ := json.Marshal([]string{"task_conductor", parent, k})
+		return "child:" + string(encoded)
+	}
+	marker := redact.Marker(name)
+	if w.count(`SELECT count(*) FROM runs WHERE id=$1 AND creation_key=$2`, first, storedKey(key)) != 1 ||
+		w.count(`SELECT count(*) FROM runs WHERE task_id=$1 AND creation_key=$2`, task, storedKey(marker)) != 0 {
+		t.Fatal("want a raw replay hit and a redacted key miss before the call")
+	}
+	fresh := w.callBaseTool(task, "start_agent", args, base+"..."+advanced)["runId"].(string)
+	if fresh == first || w.count(`SELECT count(*) FROM runs WHERE id=$1 AND creation_key=$2`, fresh, storedKey(marker)) != 1 {
+		t.Fatal("admission did not create a fresh child under the redacted key")
+	}
+	w.assertChildPin(fresh, task, advanced, base)
+	if replay := w.callBaseTool(task, "start_agent", args)["runId"]; replay != fresh {
+		t.Fatalf("redacted replay returned %v, want %s", replay, fresh)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE run_id=$1 AND event_type='agent.tool.dude'
+		AND payload->>'tool'='start_agent' AND payload->'arguments'->>'key'=$2 AND payload->'result'->>'runId'=$3`, parent, marker, fresh); n != 2 {
+		t.Fatalf("want two redacted receipts for the fresh child, got %d", n)
+	}
+	for _, req := range w.gh.Requests() {
+		if strings.Contains(req, key) {
+			t.Fatal("synthetic fixture value reached the forge")
+		}
+	}
+	// When the value is no longer redacted, the original key still replays
+	// the original child, not the fresh child or the advanced PR pin.
+	w.secret(name, "synthetic-previous-value-fixture")
+	if replay := w.callBaseTool(task, "start_agent", args)["runId"]; replay != first {
+		t.Fatalf("original replay returned %v, want %s", replay, first)
+	}
+	w.assertChildPin(first, task, base, base)
+}
+
 func TestVerifyKeyReplayDescribesOriginalRunAfterSync(t *testing.T) {
 	w, task, pr, branch := watchingPR(t)
 	w.onModel("investigator", "fake/scripted")
 	w.verifierHangingAfterAPass()
 	base := w.headOf(task, "target")
+	original := w.gh.CommitOnTop(branch, "push before the first verification")
+	w.syncPR(task, "target")
+	w.assertRecordedPR(task, pr, original)
+	if original == base {
+		t.Fatal("original verify target must differ from the workflow pin")
+	}
 	const args = `{"key":"original","commands":["true"]}`
-	first := w.must(task, "verify", args)
+	first := w.callBaseTool(task, "verify", args, base+"..."+original)
 	child := first["runId"].(string)
-	w.assertVerifyPin(child, base)
-	w.assertChildPin(child, task, base, base)
+	w.assertVerifyPin(child, original)
+	w.assertChildPin(child, task, original, base)
+	w.assertChildCheckoutEvent(child, original)
 	advanced := w.gh.CommitOnTop(branch, "advance before replay")
 	w.syncPR(task, "target")
 	w.assertRecordedPR(task, pr, advanced)
 	replay := w.callBaseTool(task, "verify", args)
-	if !reflect.DeepEqual(replay, first) || replay["repo"] != "target" || replay["commit"] != base {
-		t.Fatalf("first %v, replay %v, want the original target %s", first, replay, base)
+	if !reflect.DeepEqual(replay, first) || replay["repo"] != "target" || replay["commit"] != original {
+		t.Fatalf("first %v, replay %v, want the original target %s", first, replay, original)
 	}
 	if n := w.count(`SELECT count(*) FROM events WHERE task_id=$1 AND event_type='agent.tool.dude'
 		AND payload->>'tool'='verify' AND payload->'result'->>'runId'=$2 AND payload->'result'->>'repo'='target'
-		AND payload->'result'->>'commit'=$3`, task, child, base); n != 2 {
+		AND payload->'result'->>'commit'=$3`, task, child, original); n != 2 {
 		t.Fatalf("want two accurate verify receipts, got %d", n)
 	}
-	w.assertVerifyPin(child, base)
+	w.assertVerifyPin(child, original)
+	w.assertChildPin(child, task, original, base)
+	w.assertChildCheckoutEvent(child, original)
 	w.must(task, "start_agent", `{"key":"not-verifier","profile":"investigator"}`)
 	w.refused(task, "verify", `{"key":"not-verifier"}`, "not a verifier")
 	status, out := w.restartChild(child)
@@ -299,8 +429,8 @@ func TestVerifyKeyReplayDescribesOriginalRunAfterSync(t *testing.T) {
 		t.Fatalf("restart: %d %v", status, out)
 	}
 	replacement := out["runId"].(string)
-	w.assertVerifyPin(replacement, base)
-	w.assertChildPin(replacement, task, base, base)
+	w.assertVerifyPin(replacement, original)
+	w.assertChildPin(replacement, task, original, base)
 }
 
 // With no pull request yet, a child starts from the delivery's heads.

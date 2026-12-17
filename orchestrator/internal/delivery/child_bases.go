@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"maps"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -57,6 +58,10 @@ func PrereadChildBases(ctx context.Context, database *db.DB, forges Forges, ref 
 	if database == nil || forges == nil || ref.TaskID == "" {
 		return nil
 	}
+	// Use one budget for the snapshot, credential resolution and all comparisons.
+	// The caller still has its original context for admission with partial evidence.
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	var candidates []childBaseCandidate
 	err := pgx.BeginTxFunc(ctx, database.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.organization_id', $1, true)`, ref.Org); err != nil {
@@ -90,7 +95,7 @@ func PrereadChildBases(ctx context.Context, database *db.DB, forges Forges, ref 
 		candidates, err = childBaseCandidates(ctx, tx, ref, d, attempt)
 		return err
 	})
-	if err != nil || len(candidates) == 0 {
+	if err != nil || len(candidates) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	gh, err := forges.For(ctx, ref.Org)
@@ -99,6 +104,9 @@ func PrereadChildBases(ctx context.Context, database *db.DB, forges Forges, ref 
 	}
 	evidence := ChildBaseEvidence{}
 	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		cmp, err := gh.CompareLineage(ctx, c.Slug, c.Base, c.Head)
 		if err == nil && cmp.AheadBy > 0 && cmp.BehindBy == 0 && cmp.MergeBase.SHA == c.Base {
 			evidence[c] = struct{}{}
