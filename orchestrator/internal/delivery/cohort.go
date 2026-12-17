@@ -48,11 +48,12 @@ func StartCohortTx(ctx context.Context, tx pgx.Tx, parent ChildParent, key strin
 	}
 	cohort = "cohort_" + ids.New(ids.Run)
 	members := make([]string, 0, len(runs))
+	var defaults map[string]string
 	for i, in := range runs {
 		in.Parent = parent
 		encoded, _ := json.Marshal([]any{key, i})
 		in.Key = "cohort:" + string(encoded)
-		id, err := StartChildTx(ctx, tx, in)
+		id, err := startChildWithDefaultsTx(ctx, tx, in, nil, &defaults)
 		if err != nil {
 			return "", nil, err
 		}

@@ -77,9 +77,27 @@ var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 var verifyBriefTmpl = mustTemplate("contracts/verify-brief")
 
-// VerifyStart is the start_agent input for a verification: checked, its
-// brief written, its commit the child's checkout of repo.
-func VerifyStart(ctx context.Context, tx pgx.Tx, ref RunRef, in VerifyAsk, key string) (StartChildInput, error) {
+// StartVerifyTx runs normal child admission before resolving any checkout
+// defaults, and describes the persisted Run on both creation and replay.
+func StartVerifyTx(ctx context.Context, tx pgx.Tx, ref RunRef, in VerifyAsk, key string, evidence ChildBaseEvidence) (string, *VerifyTarget, error) {
+	id, err := StartChildTx(ctx, tx, StartChildInput{
+		Parent: ChildParent{Kind: ChildParentTaskConductor, Run: ref}, Profile: PromptRoleForPhase[PhaseInvestigate],
+		Note: in.Note, Key: key, BaseEvidence: evidence, verifyAsk: &in,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	var caps ChildCapabilities
+	if err := tx.QueryRow(ctx, `SELECT child_capabilities FROM runs WHERE id=$1`, id).Scan(&caps); err != nil {
+		return "", nil, err
+	}
+	if caps.Verify == nil {
+		return "", nil, refuseText("this key already names a child that is not a verifier; use a different key")
+	}
+	return id, caps.Verify, nil
+}
+
+func verifyChildInput(ctx context.Context, tx pgx.Tx, ref RunRef, in VerifyAsk, key string, bases map[string]string) (StartChildInput, error) {
 	commands := slices.DeleteFunc(slices.Clone(in.Commands), func(c string) bool { return strings.TrimSpace(c) == "" })
 	paths := slices.DeleteFunc(slices.Clone(in.Paths), func(p string) bool { return strings.TrimSpace(p) == "" })
 	switch {
@@ -114,13 +132,7 @@ func VerifyStart(ctx context.Context, tx pgx.Tx, ref RunRef, in VerifyAsk, key s
 		return StartChildInput{}, refusef(rVerifyCommitNotSHA, in.Commit)
 	}
 	if commit == "" {
-		d, err := ReadDelivery(ctx, tx, ref.TaskID)
-		if err != nil {
-			return StartChildInput{}, err
-		}
-		if d != nil {
-			commit = d.State.Heads[repo]
-		}
+		commit = bases[repo]
 		if commit == "" {
 			return StartChildInput{}, refusef(rVerifyNoCommit, repo)
 		}

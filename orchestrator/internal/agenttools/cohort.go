@@ -1,6 +1,7 @@
 package agenttools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 
@@ -15,6 +16,14 @@ type startAgentsIn struct {
 type startAgentsOut struct {
 	CohortID string          `json:"cohortId"`
 	Runs     []startAgentOut `json:"runs"`
+}
+
+func prereadCohortBases(ctx context.Context, c Caller, args json.RawMessage) any {
+	var in startAgentsIn
+	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil || len(in.Runs) < 1 || len(in.Runs) > delivery.CohortMaxMembers {
+		return nil
+	}
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), cmp.Or(in.Key, "tool:"+c.CallID), true)
 }
 
 func startAgents(ctx context.Context, tx pgx.Tx, c Caller, in startAgentsIn) (startAgentsOut, error) {
@@ -36,7 +45,7 @@ func startAgents(ctx context.Context, tx pgx.Tx, c Caller, in startAgentsIn) (st
 		if phase == "" || r.Profile == "conductor" || r.Profile == "brainstorm" {
 			return out, refuseText(rChildProfileRequired)
 		}
-		runs[i] = delivery.StartChildInput{Profile: r.Profile, Prompt: r.Prompt, Note: r.Note, Tier: r.Tier, Capabilities: delivery.ChildCapabilities{PublishCode: delivery.Publishes[phase]}}
+		runs[i] = delivery.StartChildInput{Profile: r.Profile, Prompt: r.Prompt, Note: r.Note, Tier: r.Tier, Capabilities: delivery.ChildCapabilities{PublishCode: delivery.Publishes[phase]}, BaseEvidence: childBaseEvidence(c)}
 	}
 	if total > 60000 {
 		return out, refuseText(rCohortBriefs)

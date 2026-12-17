@@ -47,6 +47,9 @@ type StartChildInput struct {
 	Capabilities                     ChildCapabilities
 	// Commits to check out in place of the task's heads, by repository.
 	BaseRefs map[string]string
+	// BaseEvidence is prepared in-process by the conductor's tool, never supplied by an agent.
+	BaseEvidence ChildBaseEvidence
+	verifyAsk    *VerifyAsk
 }
 
 // SessionChildProfile is the only profile a session's agent may start.
@@ -86,6 +89,21 @@ func StartChildTx(ctx context.Context, tx pgx.Tx, in StartChildInput) (string, e
 }
 
 func startChildTx(ctx context.Context, tx pgx.Tx, in StartChildInput, betweenLocks func()) (string, error) {
+	return startChildWithDefaultsTx(ctx, tx, in, betweenLocks, new(map[string]string))
+}
+
+const liveTaskChildParent = LiveConductor + ` AND r.phase IS NULL
+	AND r.source_kind IS NULL AND r.replaced_by IS NULL AND r.control <> 'abort'
+	AND NOT COALESCE(` + Ending + `, false)`
+
+func childCreationKey(parent ChildParent, key string) string {
+	keyBytes, _ := json.Marshal([]string{string(parent.Kind), parent.Run.RunID, key})
+	return "child:" + string(keyBytes)
+}
+
+// defaults is shared by the fresh members of a cohort, but each member still
+// takes the normal admission path, including the writer and creation-key checks.
+func startChildWithDefaultsTx(ctx context.Context, tx pgx.Tx, in StartChildInput, betweenLocks func(), defaults *map[string]string) (string, error) {
 	// A session names its one profile in the refusal, whatever it asked for.
 	if in.Parent.Kind == ChildParentSession && in.Profile != SessionChildProfile {
 		return "", refuseText(rChildSessionProfile)
@@ -121,9 +139,7 @@ func startChildTx(ctx context.Context, tx pgx.Tx, in StartChildInput, betweenLoc
 	// as every other holder of both does (LockEscalationTx). The task NO
 	// KEY UPDATE: it serialises with the task's status writers, not with
 	// rows referencing the task (their foreign keys' KEY SHARE).
-	err = tx.QueryRow(ctx, `SELECT `+LiveConductor+` AND r.phase IS NULL
-			AND r.source_kind IS NULL AND r.replaced_by IS NULL AND r.control <> 'abort'
-			AND NOT COALESCE(`+Ending+`, false), r.attempt
+	err = tx.QueryRow(ctx, `SELECT `+liveTaskChildParent+`, r.attempt
 			FROM runs r WHERE r.id = $1 AND r.task_id = $2 AND r.project_id = $3
 			AND r.organization_id = $4 FOR UPDATE`, ref.RunID, ref.TaskID, ref.ProjectID, ref.Org).Scan(&live, &parentAttempt)
 	if db.IsNotFound(err) {
@@ -149,8 +165,7 @@ func startChildTx(ctx context.Context, tx pgx.Tx, in StartChildInput, betweenLoc
 	if Ended(status) {
 		return "", refuseText(rChildTaskEnded)
 	}
-	keyBytes, _ := json.Marshal([]string{string(in.Parent.Kind), ref.RunID, in.Key})
-	key := "child:" + string(keyBytes)
+	key := childCreationKey(in.Parent, in.Key)
 	id, err = runByKey(ctx, tx, ref.TaskID, key)
 	if err != nil || id != "" {
 		return id, err
@@ -177,10 +192,19 @@ func startChildTx(ctx context.Context, tx pgx.Tx, in StartChildInput, betweenLoc
 			return "", err
 		}
 	}
-	bases := maps.Clone(d.State.Heads)
-	if len(in.BaseRefs) > 0 && bases == nil {
-		bases = map[string]string{}
+	if *defaults == nil {
+		*defaults, err = admittedChildBases(ctx, tx, ref, d, attempt, in.BaseEvidence)
+		if err != nil {
+			return "", err
+		}
 	}
+	if in.verifyAsk != nil {
+		in, err = verifyChildInput(ctx, tx, ref, *in.verifyAsk, in.Key, *defaults)
+		if err != nil {
+			return "", err
+		}
+	}
+	bases := maps.Clone(*defaults)
 	maps.Copy(bases, in.BaseRefs)
 	id, err = createPhaseRunTx(ctx, tx, ref.Org, PhaseRun{
 		TaskID: ref.TaskID, Phase: phase, WorkflowID: d.WorkflowID, BaseRefs: bases, Attempt: attempt,
