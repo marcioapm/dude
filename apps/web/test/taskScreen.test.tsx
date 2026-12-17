@@ -87,13 +87,25 @@ describe("task rail filtering", () => {
     test("mounted: the Implement facet's card opens the viewer on Implement's version, and Download all counts it", async () => {
       const client = new FixtureClient("a");
       client.listArtifacts = async () => ({ artifacts });
-      client.artifactContent = async (id) => new Blob([id]);
+      const reads: string[] = [];
+      client.artifactContent = async (id) => { reads.push(id); return new Blob([id]); };
       const page = await taskPage(client, { tab: "files" });
       const source = await until(() => page.querySelector<HTMLElement>('[role="group"][aria-label="File source"]'), "publisher facets");
       await click(facetCheckbox(source, "Implement"));
       await settle();
       expect([...page.querySelectorAll<HTMLElement>('[data-testid="file-group"]')].map((s) => s.dataset["run"])).toEqual(["impl"]);
       expect(page.querySelector('[data-testid="download-all"]')!.textContent).toContain(formatBytes(100));
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = () => {};
+      try {
+        reads.length = 0;
+        await click(page.querySelector('[data-testid="download-all"]')!);
+        await until(() => reads.length ? true : null, "zip reads");
+        await settle();
+        expect(reads).toEqual(["impl-notes"]);
+      } finally {
+        HTMLAnchorElement.prototype.click = anchorClick;
+      }
       await click(page.querySelector<HTMLElement>('[data-testid="file-row"][data-name="notes.md"] button')!);
       const viewer = await until(() => document.querySelector<HTMLElement>("[data-testid=file-viewer]"), "the viewer");
       await until(() => viewer.querySelector("[data-testid=file-content]")?.textContent?.includes("impl-notes") || null, "Implement's version");
