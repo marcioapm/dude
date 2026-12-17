@@ -306,6 +306,42 @@ func TestTheOpenLinkedWaitIsNotShadowedByAnOlderOne(t *testing.T) {
 	w.mustHold("the open linked wait, created before the one it replaced")
 }
 
+// 5d. F1: the 15 minutes are the conductor's to keep. Once the linked wait
+// ended as held, an unlinked wait (a timer, CI) opened inside the window
+// leaves it standing: no handover before end+15m, one after.
+func TestAnUnlinkedWaitAfterTheReCheckEndedKeepsTheWindow(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	id := w.mustWait("tool:c1", true, "4h", "run_qa")
+	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '5 minutes' WHERE id = 'run_qa'`)
+	if !w.sweep(id) {
+		t.Fatal("the wait did not hold on the re-check's end")
+	}
+	w.mustWait("tool:c2", false, "30m")
+	var open, endedBy string
+	if err := w.owner.QueryRow(w.ctx, `SELECT (SELECT id FROM conductor_waits WHERE task_id = 'wi_g' AND ended_at IS NULL),
+		(SELECT ended_by FROM conductor_waits WHERE id = $1)`, id).Scan(&open, &endedBy); err != nil || open == id || endedBy != WaitHeld {
+		t.Fatalf("an unlinked wait open, the linked one held: open %s, linked ended %q %v", open, endedBy, err)
+	}
+	w.mustHold("an unlinked wait inside the window")
+	w.exec(t, `UPDATE runs SET ended_at = now() - interval '14 minutes 50 seconds' WHERE id = 'run_qa'`)
+	w.mustHold("just inside the window")
+	w.exec(t, `UPDATE runs SET ended_at = now() - interval '15 minutes 1 second' WHERE id = 'run_qa'`)
+	w.mustHandOver("past the window, the unlinked wait still open")
+}
+
+// 5e. A newer linked wait supersedes an older one that ended as held: the
+// new one's Runs decide, not the old window.
+func TestANewerLinkedWaitSupersedesAnOlderHeldOne(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	id := w.mustWait("tool:c1", true, "4h", "run_qa")
+	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '5 minutes' WHERE id = 'run_qa'`)
+	w.sweep(id)
+	w.child("run_qa2", "run_cond1")
+	w.mustWait("tool:c2", true, "4h", "run_qa2")
+	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '16 minutes' WHERE id = 'run_qa2'`)
+	w.mustHandOver("the newer linked wait's re-check ended 16 minutes ago")
+}
+
 // 6. A link is to one escalation: re-raised (another raisedAt), the old
 // wait holds nothing.
 func TestALinkHoldsNoOtherEscalation(t *testing.T) {

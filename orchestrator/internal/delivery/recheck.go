@@ -90,10 +90,12 @@ func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond)
 
 // recheckHoldTx is how long a re-check the conductor linked to e (wait_for
 // with escalation) keeps e from the person; ok false when none does. Only
-// the task's latest wait counts (the open one first, whenever it was
-// created), and only while it is its live
-// conductor's: one replaced, ended by its deadline or by its conductor, or
-// linked to another escalation holds nothing. Only Runs of the wait's
+// the live conductor's latest linked wait counts (the open one first,
+// whenever it was created; a newer linked wait supersedes it), and only
+// while it is open or ended as held: an unlinked wait opened after it ended
+// as held leaves its window standing, while one replaced, ended by its
+// deadline or by its conductor, or linked to another escalation holds
+// nothing. Only Runs of the wait's
 // conductor count. While the wait is open and a Run it names has not ended
 // (read from runs, following restarts), it holds until the wait's
 // deadline; once all of them ended (the wait open, or ended as held), the
@@ -109,8 +111,9 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 	var deadline time.Time
 	err = tx.QueryRow(ctx, `SELECT w.conditions, w.ended_at IS NULL, COALESCE(w.ended_by, ''), w.deadline_at, w.conductor_run_id
 		FROM conductor_waits w JOIN runs r ON r.id = w.conductor_run_id
-		WHERE w.id = (SELECT id FROM conductor_waits WHERE task_id = $1 ORDER BY (ended_at IS NULL) DESC, created_at DESC, id DESC LIMIT 1)
-		  AND `+LiveConductor, taskID).Scan(&raw, &open, &endedBy, &deadline, &conductor)
+		WHERE w.task_id = $1 AND `+LiveConductor+`
+		  AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.conditions) c WHERE c ? 'escalation')
+		ORDER BY (w.ended_at IS NULL) DESC, w.created_at DESC, w.id DESC LIMIT 1`, taskID).Scan(&raw, &open, &endedBy, &deadline, &conductor)
 	if db.IsNotFound(err) {
 		return until, false, nil
 	}
