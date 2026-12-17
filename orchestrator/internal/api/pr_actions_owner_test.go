@@ -286,19 +286,30 @@ func (w *prActionWorld) prHead() string {
 	return head
 }
 
-// quickRetry makes Update branch's wait before asking again short.
-func quickRetry(t *testing.T) {
+// updateBranchWorld is a prActionWorld with the fake GitHub set by fake and
+// Update branch's wait before asking again made short.
+func updateBranchWorld(t *testing.T, fake func(*fakegithub.Server)) *prActionWorld {
 	was := updateBranchRetryWait
 	updateBranchRetryWait = 10 * time.Millisecond
 	t.Cleanup(func() { updateBranchRetryWait = was })
+	w := newPRActionWorld(t)
+	w.gh.Set(fake)
+	return w
+}
+
+// wantUpdateBranch asks Update branch as the owner and wants it answered
+// code, errCode and msg.
+func (w *prActionWorld) wantUpdateBranch(code int, errCode, msg string) {
+	w.t.Helper()
+	if gotCode, gotErrCode, gotMsg := w.act("per_owner", "update-branch", `{}`); gotCode != code || gotErrCode != errCode || gotMsg != msg {
+		w.t.Errorf("%d %s %q, want %d %s %q", gotCode, gotErrCode, gotMsg, code, errCode, msg)
+	}
 }
 
 // GitHub failing an Update branch once (500) is asked again, once, and the
 // person sees it done (2026-12-17, absmartly/abs#6039).
 func TestUpdateBranchAsksAgainOnceWhenGitHubFails(t *testing.T) {
-	quickRetry(t)
-	w := newPRActionWorld(t)
-	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures = 1 })
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures = 1 })
 	head := w.prHead()
 	if code, errCode, msg := w.act("per_owner", "update-branch", `{}`); code != http.StatusOK {
 		t.Fatalf("%d %s %q, want 200", code, errCode, msg)
@@ -321,14 +332,9 @@ func TestUpdateBranchAsksAgainOnceWhenGitHubFails(t *testing.T) {
 // GitHub failing it twice is GitHub's failure, said so: 502
 // github_unavailable, not an internal error, and nothing more is asked.
 func TestUpdateBranchGitHubFailingTwiceIsGitHubUnavailable(t *testing.T) {
-	quickRetry(t)
-	w := newPRActionWorld(t)
-	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures = 5 })
-	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
-	want := "Updating the branch: GitHub failed (500); try again in a minute"
-	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
-		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
-	}
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures = 5 })
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub failed (500); try again in a minute")
 	if n := w.githubActed("update-branch"); n != 2 {
 		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
 	}
@@ -344,15 +350,10 @@ func TestUpdateBranchGitHubFailingTwiceIsGitHubUnavailable(t *testing.T) {
 // the head moved and GitHub refuses it (422). That is not GitHub refusing
 // the update: 502 github_unavailable, telling the person to look.
 func TestUpdateBranchRetryFindingTheBranchMovedIsNotARefusal(t *testing.T) {
-	quickRetry(t)
-	w := newPRActionWorld(t)
-	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures, s.UpdateFailuresApply = 1, true })
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures, s.UpdateFailuresApply = 1, true })
 	head := w.prHead()
-	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
-	want := "Updating the branch: GitHub failed (500) and the branch has changed since; reload to see whether it updated"
-	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
-		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
-	}
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub failed (500) and the branch has changed since; reload to see whether it updated")
 	if n := w.githubActed("update-branch"); n != 2 {
 		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
 	}
@@ -368,14 +369,9 @@ func TestUpdateBranchRetryFindingTheBranchMovedIsNotARefusal(t *testing.T) {
 // not answering, 502 github_unavailable, and not asked again: dude cannot
 // know whether GitHub acted.
 func TestUpdateBranchGitHubNotAnsweringIsGitHubUnavailable(t *testing.T) {
-	quickRetry(t)
-	w := newPRActionWorld(t)
-	w.gh.Set(func(s *fakegithub.Server) { s.UpdateDisconnect = true })
-	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
-	want := "Updating the branch: GitHub did not answer; try again in a minute"
-	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
-		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
-	}
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateDisconnect = true })
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub did not answer; try again in a minute")
 	if n := w.githubActed("update-branch"); n != 1 {
 		t.Errorf("GitHub asked %d times, want 1 (no retry)", n)
 	}
@@ -387,14 +383,9 @@ func TestUpdateBranchGitHubNotAnsweringIsGitHubUnavailable(t *testing.T) {
 // A refusal is GitHub's answer, not its failure: still 409 github_refused
 // in GitHub's words, and not asked again.
 func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {
-	quickRetry(t)
-	w := newPRActionWorld(t)
-	w.gh.Set(func(s *fakegithub.Server) { s.Conflicting = map[int]bool{1: true} })
-	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
-	want := "GitHub would not update the branch: merge conflict between base and head"
-	if code != http.StatusConflict || errCode != "github_refused" || msg != want {
-		t.Errorf("%d %s %q, want 409 github_refused %q", code, errCode, msg, want)
-	}
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.Conflicting = map[int]bool{1: true} })
+	w.wantUpdateBranch(http.StatusConflict, "github_refused",
+		"GitHub would not update the branch: merge conflict between base and head")
 	if n := w.githubActed("update-branch"); n != 1 {
 		t.Errorf("GitHub asked %d times, want 1", n)
 	}
