@@ -136,26 +136,153 @@ func TestACleanMergeSkipMovesOnlyAGateGivenAtThePreMergeHeads(t *testing.T) {
 				given = map[string]string{"repo": "0000000000000000000000000000000000000000"}
 			}
 			f.setGate(given, c.draft)
-			st.GateAt = &GateAt{Heads: given, Draft: c.draft}
+			st.GateAt = f.gate()
 			if skip, err := f.steps.carryForward(f.ctx, sc, st, nil, false); err != nil || !skip {
 				t.Fatalf("skip %v (%v)", skip, err)
 			}
-			want := &GateAt{Heads: given, Draft: c.draft}
+			want := *st.GateAt
 			if c.pre {
-				want.Heads = map[string]string{"repo": f.gh.SHA("feature")}
+				want.Heads = maps.Clone(st.Heads)
 			}
-			if got := f.gate(); !reflect.DeepEqual(got, want) || !reflect.DeepEqual(st.GateAt, want) {
-				t.Fatalf("gate in the row %+v, in the state %+v; want %+v", got, st.GateAt, want)
+			f.commitMergeGate(st, sc)
+			if got := f.gate(); !reflect.DeepEqual(got, &want) {
+				t.Fatalf("gate in the row %+v; want %+v", got, &want)
 			}
 		})
+	}
+}
+
+// A merge tested again (no skip) that passed: the person's Open given at
+// the heads before it moves to the merged heads only for dude's own clean
+// merge, measured, of files the task did not change, while the head is
+// still the merge; anything else leaves it where it was given.
+func TestACleanMergeTestedAgainCarriesTheGateOnlyWhenItTouchedNoTaskFile(t *testing.T) {
+	other := map[string]string{"lib/other.go": "package lib"}
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		set   func(f *verdictFixture, st *State)
+		carry bool
+	}{
+		{"other files", other, nil, true},
+		{"the task's file", map[string]string{"app/greet.go": "package app"}, nil, false},
+		{"a lockfile", map[string]string{"lib/other.go": "package lib", "web/bun.lock": "{}"}, nil, false},
+		{"unmeasured: GitHub refuses the compare", other, func(f *verdictFixture, _ *State) {
+			f.gh.Set(func(s *fakegithub.Server) {
+				s.Intercept = func(r *http.Request) int {
+					if strings.Contains(r.URL.Path, "/compare/") {
+						return http.StatusUnprocessableEntity
+					}
+					return 0
+				}
+			})
+		}, false},
+		{"a merge not answered by MergeCommit", other, func(_ *verdictFixture, st *State) { st.Integration.ServerMerge = false }, false},
+		{"an agent's integration", other, func(_ *verdictFixture, st *State) { st.Integration.RunID = "run_integration" }, false},
+		{"the head moved since the merge", other, func(f *verdictFixture, st *State) {
+			st.Heads["repo"] = f.gh.CommitFiles("feature", "A fix", map[string]string{"app/greet.go": "package app // fixed"})
+		}, false},
+		{"the Open given at other heads", other, func(f *verdictFixture, st *State) {
+			f.setGate(map[string]string{"repo": strings.Repeat("0", 40)}, false)
+			st.GateAt = f.gate()
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, st, sc := mergeFixture(t, c.files)
+			given := maps.Clone(st.Heads)
+			f.setGate(given, false)
+			st.GateAt = f.gate()
+			f.merged(st, sc, "repo")
+			f.exec(`UPDATE runs SET base_refs = $2 WHERE id = 'run_c' AND organization_id = $1`, st.Heads)
+			st.TestRunID = "run_c"
+			if c.set != nil {
+				c.set(f, st)
+			}
+			want := *f.gate()
+			if c.carry {
+				want.Heads = st.Heads
+			}
+			f.commitMergeGate(st, sc)
+			if got := f.gate(); !reflect.DeepEqual(got, &want) {
+				t.Fatalf("gate in the row %+v; want %+v", got, &want)
+			}
+		})
+	}
+}
+
+func TestMergeGateRequiresValidationAtEveryHead(t *testing.T) {
+	for _, c := range []string{"missing skip", "other repo moved", "prior test despite no-test policy", "legacy gate", "known finding", "unknown finding"} {
+		t.Run(c, func(t *testing.T) {
+			f, st, sc := mergeFixture(t, map[string]string{"lib/other.go": "package lib"})
+			if c == "other repo moved" {
+				st.Heads["other"] = "second-repo-head"
+			}
+			pre := maps.Clone(st.Heads)
+			f.setGate(pre, false)
+			st.GateAt = f.gate()
+			f.merged(st, sc, "repo")
+			st.TestRunID = "run_c"
+			switch c {
+			case "other repo moved", "legacy gate", "known finding", "unknown finding":
+				f.exec(`UPDATE runs SET base_refs = $2 WHERE id = 'run_c' AND organization_id = $1`, st.Heads)
+			}
+			switch c {
+			case "other repo moved":
+				f.exec(`UPDATE runs SET base_refs = base_refs || '{"other":"wrong"}' WHERE id = 'run_c' AND organization_id = $1`)
+			case "prior test despite no-test policy":
+				st.TestRunID, st.Policy.Test = "", false
+				st.GateAt.Carry.NoTest = true // valid at authorization, but a test now exists
+			case "legacy gate":
+				st.GateAt.Carry = nil
+			case "known finding", "unknown finding":
+				// A reviewer's open finding of attempt 1: in the findings baseline
+				// only when the authorization knew it.
+				f.exec(`INSERT INTO runs (id, organization_id, project_id, task_id, attempt, status, phase, role, kind, ended_at)
+					VALUES ('run_review', $1, 'prj_c', 'wi_c', 1, 'completed', 'review', 'reviewer', 'agent', now())`)
+				f.exec(`INSERT INTO review_findings (id, organization_id, task_id, run_id, category, severity, title, description)
+					VALUES ('fnd_known', $1, 'wi_c', 'run_review', 'correctness', 'high', 'Already known', 'In the accepted baseline')`)
+				if c == "known finding" {
+					st.GateAt.Carry.Findings = []string{"fnd_known"}
+				}
+			}
+			want := pre
+			if c == "known finding" {
+				want = st.Heads
+			}
+			f.commitMergeGate(st, sc)
+			if got := f.gate(); !maps.Equal(got.Heads, want) {
+				t.Fatalf("gate at %v, want %v", got.Heads, want)
+			}
+		})
+	}
+}
+
+func (f *verdictFixture) commitMergeGate(st *State, sc workflow.StepContext) {
+	f.t.Helper()
+	sc.Step, sc.State = "testVerdict", mustJSON(f.t, st)
+	f.exec(`UPDATE workflow_runs SET step = 'testVerdict', state = $2::jsonb || jsonb_build_object('gateOpened', true) WHERE id = 'wf_c' AND organization_id = $1`, sc.State)
+	st.GateOpened = true
+	before := f.gate()
+	res, err := f.steps.beforePR(f.ctx, sc, st, "")
+	if err != nil || res.Next != "openPullRequest" {
+		f.t.Fatalf("beforePR: %+v %v", res, err)
+	}
+	if !reflect.DeepEqual(f.gate(), before) {
+		f.t.Fatal("gate changed before the guarded transition")
+	}
+	if err := f.steps.s.DB.InOrg(f.ctx, sc.OrganizationID, func(tx pgx.Tx) error {
+		_, _, err := f.steps.awaitEnded(f.ctx, tx, sc, res)
+		return err
+	}); err != nil {
+		f.t.Fatal(err)
 	}
 }
 
 // setGate records the person's Open or Draft at heads in the delivery's row.
 func (f *verdictFixture) setGate(heads map[string]string, draft bool) {
 	f.t.Helper()
-	raw, _ := json.Marshal(GateAt{Heads: heads, Draft: draft})
-	if _, err := f.owner.Exec(f.ctx, `UPDATE workflow_runs SET state = jsonb_set(state, '{gateAt}', $1::jsonb) WHERE id = 'wf_c'`, raw); err != nil {
+	raw, _ := json.Marshal(GateAt{Heads: heads, Draft: draft, Carry: &gateCarryProof{Attempt: 1, Cursor: 1, Findings: []string{}}})
+	if _, err := f.owner.Exec(f.ctx, `UPDATE workflow_runs SET state = state || jsonb_build_object('gateAt', $1::jsonb, 'gateOpened', true) WHERE id = 'wf_c'`, raw); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -317,6 +444,7 @@ func TestACleanMergeInEachOfTwoRepositories(t *testing.T) {
 			f, st, sc := mergeFixture(t, c.files)
 			f.withSecondRepo(st, map[string]string{"b/main.go": "package b"})
 			f.setGate(maps.Clone(st.Heads), true)
+			st.GateAt = f.gate()
 			f.merged(st, sc, "other")
 			first := maps.Clone(st.Heads)
 			if c.name == "a skip at other heads" {
@@ -326,6 +454,10 @@ func TestACleanMergeInEachOfTwoRepositories(t *testing.T) {
 					'{"fromRunId": "run_c", "heads": {"other": "0000000000000000000000000000000000000000", "repo": "x"}}')`)
 			} else if skip, err := f.steps.carryForward(f.ctx, sc, st, nil, false); err != nil || !skip {
 				t.Fatalf("other's merge, where the task changed nothing: skip %v (%v)", skip, err)
+			}
+			if c.name != "a skip at other heads" {
+				f.commitMergeGate(st, sc)
+				st.GateAt = f.gate()
 			}
 			f.merged(st, sc, "repo")
 			skip, err := f.steps.carryForward(f.ctx, sc, st, nil, false)
@@ -340,6 +472,7 @@ func TestACleanMergeInEachOfTwoRepositories(t *testing.T) {
 				AND payload->'heads' = $2::jsonb`, EvTestSkipped, mustJSON(t, st.Heads)).Scan(&from); err != nil || !maps.Equal(from, first) {
 				t.Fatalf("the second skip stands on %v (%v), want the first's heads %v", from, err, first)
 			}
+			f.commitMergeGate(st, sc)
 			if at := f.gate(); at == nil || !maps.Equal(at.Heads, st.Heads) || !at.Draft {
 				t.Fatalf("gate %+v, want the Draft at the final heads %v", at, st.Heads)
 			}

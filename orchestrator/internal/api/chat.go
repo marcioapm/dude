@@ -391,7 +391,7 @@ func (s *Server) handBack(w http.ResponseWriter, r *http.Request, org string) er
 			// only on the person's Open or Draft, or their confirmation,
 			// written as the opening's authorization at the heads now (the
 			// step keeps it).
-			draft, err := delivery.GateAnswer(r.Context(), tx, &d.State)
+			draft, source, err := delivery.GateAnswer(r.Context(), tx, &d.State)
 			var refused delivery.Refusal
 			isRefusal := errors.As(err, &refused)
 			switch {
@@ -410,7 +410,7 @@ func (s *Server) handBack(w http.ResponseWriter, r *http.Request, org string) er
 				d.WorkflowID, latch); err != nil {
 				return err
 			}
-			if err := delivery.AuthorizeGateTx(r.Context(), tx, d.WorkflowID, &d.State, draft); err != nil {
+			if err := delivery.AuthorizeGateTx(r.Context(), tx, d.WorkflowID, &d.State, draft, source); err != nil {
 				return err
 			}
 		}
