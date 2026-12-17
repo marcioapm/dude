@@ -3,12 +3,14 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/marciomartins/dude/orchestrator/internal/db"
+	"github.com/marciomartins/dude/orchestrator/internal/ledger"
 	"github.com/marciomartins/dude/orchestrator/internal/workflow"
 )
 
@@ -173,6 +175,68 @@ func StopAllTx(ctx context.Context, tx pgx.Tx, org, taskID, reason string, keep 
 		out.Conductor = conductor
 	}
 	return out, nil
+}
+
+// NotInProgressError is a Stop of a task that is not in progress (InProgress).
+type NotInProgressError struct{ TaskID, Status string }
+
+func (e NotInProgressError) Error() string {
+	return fmt.Sprintf("task %s is %s: only a task in progress can be stopped", e.TaskID, e.Status)
+}
+
+// InProgress says a task is between its start and its end, with a delivery
+// going on: what Stop stops. With queued, a queued task with a live
+// delivery (parked on a blocker added after its start) is too: a
+// supersede stops it, a person's Stop does not.
+func InProgress(status string, d *Delivery, queued bool) bool {
+	if d == nil || !d.Live() || Ended(status) {
+		return false
+	}
+	return !NotStarted(status) || queued && status == "queued"
+}
+
+// WireDecider is who decides a delivery, as /stop and /recover say it:
+// conductor for a chatty conductor, policy for a quiet one or Deliver's.
+func WireDecider(st *State) string {
+	if st.Decider == DeciderConductor && st.Voice != VoiceQuiet {
+		return DeciderConductor
+	}
+	return DeciderPolicy
+}
+
+// StopTaskTx is a person's Stop of a task in progress: every live Run
+// stopped and kept to resume, the delivery halted where it stands, the
+// task aborted for why, each Run's end recorded (run.aborted) as by, by
+// the actor. Refused with NotInProgressError before anything stops. Its
+// Stop (the API's and a chat card's), and a supersede of a task by another
+// on the same branch (queued: a queued task with a live delivery is
+// stopped too). Returns what it stopped and the delivery's decider.
+func StopTaskTx(ctx context.Context, tx pgx.Tx, org, taskID, note, why, by, actorType, actorID string, queued bool) (Stopped, string, error) {
+	stopped, err := StopAllTx(ctx, tx, org, taskID, note, true, func(locked Stopped) error {
+		if !InProgress(locked.TaskStatus, locked.Delivery, queued) {
+			return NotInProgressError{TaskID: taskID, Status: locked.TaskStatus}
+		}
+		return StopEscalationTx(ctx, tx, org, locked.Delivery, actorType, actorID)
+	})
+	if err != nil {
+		return stopped, "", err
+	}
+	d := stopped.Delivery
+	decider := WireDecider(&d.State)
+	if _, err := SetTaskStatusTx(ctx, tx, org, stopped.ProjectID, taskID, "", "aborted", why); err != nil {
+		return stopped, "", err
+	}
+	if err := HaltDeliveryTx(ctx, tx, org, d, stopped.Conductor, why, actorType, actorID); err != nil {
+		return stopped, "", err
+	}
+	for _, id := range stopped.All() {
+		if _, err := ledger.Append(ctx, tx, ledger.Event{Type: "run.aborted", OrganizationID: org, ProjectID: stopped.ProjectID, TaskID: taskID,
+			RunID: id, ActorType: actorType, ActorID: actorID, Source: ledger.SourceOrchestrator, CorrelationID: taskID,
+			Payload: map[string]any{"reason": db.Nullable(note), "by": by}}); err != nil {
+			return stopped, "", err
+		}
+	}
+	return stopped, decider, nil
 }
 
 // HaltDeliveryTx stops the task's live delivery for a person's Stop, so a

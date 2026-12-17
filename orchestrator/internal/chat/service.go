@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/marciomartins/dude/orchestrator/internal/db"
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/ids"
 	"github.com/marciomartins/dude/orchestrator/internal/judge"
 )
@@ -38,6 +39,8 @@ type Service struct {
 	Kick func()
 	// Wakes the loops that start runs, once a commit started or resumed one.
 	RunStarted func()
+	// Starts a task's delivery for a card's Start (workflow.Runtime).
+	Starter delivery.Starter
 	// The clock, for tests of the 15-minute states.
 	Now func() time.Time
 	// Deliveries routed at once; DefaultWorkers when 0.

@@ -150,15 +150,22 @@ func (s *Service) makeOnce(ctx context.Context, org string, p Provider, inst Ins
 				return err
 			}
 			r.ResultKind, r.ResultID = "task", id
-			reply = Reply{Text: fmt.Sprintf("Filed %s %s in Backlog", key, d.Title), LinkURL: s.link(who.Slug, "task/"+url.PathEscape(id))}
+			facts, err := loadTaskFacts(ctx, tx, id)
+			if err != nil {
+				return fmt.Errorf("reading %s for its card: %w", key, err)
+			}
+			reply = s.taskCard(facts, r.ID, who.Slug, r.Confidence)
 		case RouteEpic:
-			id, n, err := createEpic(ctx, tx, org, d, f, origin)
+			id, _, err := createEpic(ctx, tx, org, d, f, origin)
 			if err != nil {
 				return err
 			}
 			r.ResultKind, r.ResultID = "epic", id
-			reply = Reply{Text: fmt.Sprintf("Opened epic %s › %s with %d tasks in Backlog", d.Project.Key, d.NewEpic.Title, n),
-				LinkURL: s.link(who.Slug, "epic/"+url.PathEscape(id))}
+			facts, err := loadEpicFacts(ctx, tx, id)
+			if err != nil {
+				return fmt.Errorf("reading the epic %s for its card: %w", d.NewEpic.Title, err)
+			}
+			reply = s.epicCard(facts, r.ID, who.Slug)
 		default:
 			return fmt.Errorf("nothing makes route %q", d.Route)
 		}

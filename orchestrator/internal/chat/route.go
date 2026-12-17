@@ -51,6 +51,9 @@ func (s *Service) process(ctx context.Context, d claimed) error {
 		if strings.HasPrefix(in.Value, linkValuePrefix) {
 			return s.linkProject(ctx, d, p, in)
 		}
+		if strings.HasPrefix(in.Value, cardValuePrefix) {
+			return s.cardClick(ctx, d, p, in)
+		}
 		return s.answer(ctx, d, p, in)
 	}
 	var ev storedEvent

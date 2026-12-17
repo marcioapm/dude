@@ -27,17 +27,6 @@ type stopBody struct {
 	Note       string `json:"note"`
 }
 
-// inProgress says a task is between its start and its end, with a delivery
-// going on: what Stop stops. With queued, a queued task with a live
-// delivery (parked on a blocker added after its start) is too: a
-// supersede stops it, a person's Stop does not.
-func inProgress(status string, d *delivery.Delivery, queued bool) bool {
-	if d == nil || !d.Live() || delivery.Ended(status) {
-		return false
-	}
-	return !delivery.NotStarted(status) || queued && status == "queued"
-}
-
 func (s *Server) stopTask(w http.ResponseWriter, r *http.Request, org string) error {
 	taskID := r.PathValue("id")
 	var body stopBody
@@ -122,35 +111,15 @@ func (s *Server) stopTask(w http.ResponseWriter, r *http.Request, org string) er
 	return nil
 }
 
-// stopTaskTx is a person's Stop of a task in progress: every live Run
-// stopped and kept to resume, the delivery halted where it stands,
-// the task aborted for why, each Run's end recorded as by. Its Stop, and a
-// supersede of a task by another on the same branch (queued: a queued
-// task with a live delivery is stopped too). Returns what it stopped and
-// the delivery's decider.
+// stopTaskTx is a person's Stop of a task in progress (delivery.StopTaskTx),
+// its refusal answered as a 409. Its Stop, and a supersede of a task by
+// another on the same branch (queued: a queued task with a live delivery is
+// stopped too). Returns what it stopped and the delivery's decider.
 func stopTaskTx(ctx context.Context, tx pgx.Tx, org, taskID, note, why, by string, p principal, queued bool) (delivery.Stopped, string, error) {
-	stopped, err := delivery.StopAllTx(ctx, tx, org, taskID, note, true, func(locked delivery.Stopped) error {
-		if !inProgress(locked.TaskStatus, locked.Delivery, queued) {
-			return fail(http.StatusConflict, "not_in_progress", "task %s is %s: only a task in progress can be stopped", taskID, locked.TaskStatus)
-		}
-		return delivery.StopEscalationTx(ctx, tx, org, locked.Delivery, p.ActorType, p.Actor)
-	})
-	if err != nil {
-		return stopped, "", err
+	stopped, decider, err := delivery.StopTaskTx(ctx, tx, org, taskID, note, why, by, p.ActorType, p.Actor, queued)
+	var not delivery.NotInProgressError
+	if errors.As(err, &not) {
+		return stopped, "", fail(http.StatusConflict, "not_in_progress", "%s", not.Error())
 	}
-	d := stopped.Delivery
-	decider := wireDecider(&d.State)
-	if _, err := delivery.SetTaskStatusTx(ctx, tx, org, stopped.ProjectID, taskID, "", "aborted", why); err != nil {
-		return stopped, "", err
-	}
-	if err := delivery.HaltDeliveryTx(ctx, tx, org, d, stopped.Conductor, why, p.ActorType, p.Actor); err != nil {
-		return stopped, "", err
-	}
-	ri := runInfo{ProjectID: stopped.ProjectID, TaskID: taskID}
-	for _, id := range stopped.All() {
-		if err := humanEvent(ctx, tx, org, id, ri, "run.aborted", p, map[string]any{"reason": db.Nullable(note), "by": by}); err != nil {
-			return stopped, "", err
-		}
-	}
-	return stopped, decider, nil
+	return stopped, decider, err
 }

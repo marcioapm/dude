@@ -22,6 +22,7 @@ type effect struct {
 	LinkURL   string       `json:"linkUrl,omitempty"`
 	LinkLabel string       `json:"linkLabel,omitempty"`
 	Row       *Row         `json:"row,omitempty"`
+	Card      *Card        `json:"card,omitempty"`
 	Choices   []Choice     `json:"choices,omitempty"`
 	Message   string       `json:"message,omitempty"`
 	ChosenBy  ExternalUser `json:"chosenBy,omitzero"`
@@ -34,7 +35,7 @@ type effect struct {
 }
 
 func replyEffect(r Reply) effect {
-	return effect{Kind: "reply", Text: r.Text, LinkURL: r.LinkURL, LinkLabel: r.LinkLabel, Row: r.Row}
+	return effect{Kind: "reply", Text: r.Text, LinkURL: r.LinkURL, LinkLabel: r.LinkLabel, Row: r.Row, Card: r.Card}
 }
 
 func ephemeralEffect(r Reply) effect {
@@ -92,7 +93,7 @@ func (s *Service) deliver(ctx context.Context, org string, p Provider, inst Inst
 		var err error
 		switch e.Kind {
 		case "reply":
-			reply := Reply{Text: e.Text, LinkURL: e.LinkURL, LinkLabel: e.LinkLabel, Row: e.Row}
+			reply := Reply{Text: e.Text, LinkURL: e.LinkURL, LinkLabel: e.LinkLabel, Row: e.Row, Card: e.Card}
 			var ts string
 			if ts, err = p.PostReply(ctx, inst, m.ConversationID, threadOf(m), reply); err != nil {
 				if transient, _ := IsTransient(err); !transient {
@@ -100,11 +101,12 @@ func (s *Service) deliver(ctx context.Context, org string, p Provider, inst Inst
 					// Not the row: a click on it could never update a message
 					// dude keeps no id of, and the link reaches the session page.
 					reply.Text += fmt.Sprintf(" (%s did not take dude's reply in the thread.)", p.Info().Name)
-					reply.Row = nil
+					reply.Row, reply.Card = nil, nil
 					s.noteFailure(ctx, org, m.Provider, p.PostEphemeral(ctx, inst, m.ConversationID, threadOf(m), m.UserID, reply))
 				}
-			} else if e.Row != nil {
-				// A reply offering links is updated as they are made.
+			} else if e.Row != nil || e.Card != nil {
+				// A reply offering links is updated as they are made, and a
+				// card as what it filed moves.
 				posted = ts
 			}
 		case "ephemeral":

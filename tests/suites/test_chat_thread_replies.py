@@ -12,9 +12,11 @@ mention's own text is then a line of its own. That turn came from Slack, so
 the reply is posted in the thread. A turn typed in dude gets no thread
 reply: the call is refused and the thread is unchanged.
 
-A mention routed to a task: dude itself posts the task's progress in the
-thread, once each and in order, as its fake delivery starts, opens a pull
-request on the fake GitHub, and is merged.
+A mention routed to a task: dude answers with the task's card, edits it
+in place once its delivery starts, and posts the rest of its progress in
+the thread, once each and in order, as it opens a pull request on the fake
+GitHub and is merged. The card's Start, pressed in Slack by the task's
+owner, starts it as the web's Start does.
 
 A mention routed to an epic of two tasks: besides its tasks' own notices,
 dude posts the epic's, once each and in order: started with its first task,
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import requests
 
@@ -147,11 +150,14 @@ def test_a_task_routed_from_slack_tells_the_thread_it_started_opened_a_pull_requ
 
     def notices():
         got = [m["Text"] for m in _thread(slack, channel, root)[1:]]
-        return got if len(got) >= 3 else None
+        return got if len(got) >= 2 else None
     got = wait_until(notices, timeout=30, message="dude's notices in the thread")
     title = "Tidy the export page"
     # The pull request's URL names the repository: the thread gets dude's task link (the button) alone.
-    assert got == [f"Started {key} {title}.", f"Opened a pull request for {key} {title}.", f"Done: {key} {title}."], got
+    assert got == [f"Opened a pull request for {key} {title}.", f"Done: {key} {title}."], got
+    # Its start edited the task's card in place rather than posting a reply.
+    card = _thread(slack, channel, root)[0]
+    assert card["Text"] == f"Started {key} {title}." and "Started by" in json.dumps(card["Blocks"]), card
     assert not [m for m in _thread(slack, channel, root) if pr["url"] in json.dumps(m)], _thread(slack, channel, root)
     rows = query(owner_dsn, "SELECT kind, attempts FROM chat_notices WHERE task_id = %s ORDER BY created_at", (task,))
     assert rows == [{"kind": "started", "attempts": 1}, {"kind": "pr_opened", "attempts": 1}, {"kind": "done", "attempts": 1}], rows
@@ -203,3 +209,49 @@ def test_an_epic_routed_from_slack_tells_the_thread_it_started_opened_a_pull_req
     rows = query(owner_dsn, "SELECT kind, attempts FROM chat_notices WHERE epic_id = %s ORDER BY created_at", (epic,))
     assert rows == [{"kind": "epic_started", "attempts": 1}, {"kind": "epic_pr_opened", "attempts": 1},
                     {"kind": "epic_finished", "attempts": 1}], rows
+
+
+def _card_button(card: dict, action: str) -> dict:
+    for block in card["Blocks"]:
+        if block["type"] == "actions":
+            for button in block["elements"]:
+                if button["action_id"] == action:
+                    return button
+    raise AssertionError(f"no {action} on the card: {card['Blocks']}")
+
+
+def test_start_on_a_task_card_in_slack_starts_the_task_and_edits_the_card(
+        client: ApiClient, env, owner_dsn: str, org: dict, forge_project: dict):
+    n = _installed(client, env, forge_project)
+    slack, channel = n["slack"], n["channel"]
+    root = slack.mention(channel, "", n["u1"], "please file a task to tidy the export page")
+    [req] = _requests(n["marcia"], 1)
+    task = req["result"]["id"]
+    card = wait_until(lambda: _thread(slack, channel, root), timeout=30, message="the task's card")[0]
+    blocks = json.dumps(card["Blocks"])
+    assert "Done when" in blocks and "It is tidy" in blocks and "routed 95% sure" in blocks, blocks
+    start = _card_button(card, "card_start")
+    assert _card_button(card, "card_discard")["confirm"]["confirm"]["text"] == "Discard"
+    assert f"task/{task}" in _card_button(card, "card_edit")["url"]
+
+    click = {"type": "block_actions", "team": {"id": n["team"]}, "user": {"id": n["u1"], "username": "marcia"},
+             "container": {"type": "message", "channel_id": channel, "message_ts": card["TS"], "thread_ts": root},
+             "message": {"ts": card["TS"], "thread_ts": root},
+             "actions": [{"action_id": "card_start", "value": start["value"], "action_ts": str(time.time())}]}
+    assert slack.interact(click).status_code == 200
+    wait_until(lambda: query(owner_dsn, "SELECT 1 FROM workflow_runs WHERE task_id = %s", (task,)), timeout=30,
+               message="the card's Start never started the task")
+
+    def edited():
+        [m] = [m for m in slack.bot_messages(channel) if m["TS"] == card["TS"]]
+        return m if "Started by M" in json.dumps(m["Blocks"]) else None
+    m = wait_until(edited, timeout=30, message="the card was never edited")
+    assert _card_button(m, "card_open") and "card_start" not in json.dumps(m["Blocks"]), m
+    # Edited, not answered: the thread holds the card alone, and nobody was told anything privately.
+    assert [x["TS"] for x in _thread(slack, channel, root)] == [card["TS"]], _thread(slack, channel, root)
+    assert slack.ephemerals(n["u1"]) == []
+    # Clicked again: nothing starts twice.
+    click["actions"][0]["action_ts"] = str(time.time())
+    assert slack.interact(click).status_code == 200
+    time.sleep(2)
+    assert query(owner_dsn, "SELECT count(*) AS n FROM workflow_runs WHERE task_id = %s", (task,)) == [{"n": 1}]

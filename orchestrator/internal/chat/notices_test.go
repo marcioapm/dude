@@ -50,6 +50,13 @@ func (w *world) prOpened(task string) {
 	}
 }
 
+// uncarded forgets the task's card, as a reply posted with none would
+// leave it: its started notice is then posted in the thread like any other.
+func (w *world) uncarded(task string) {
+	w.t.Helper()
+	w.exec(`UPDATE chat_requests SET question_message_id = NULL WHERE result_id = $1`, task)
+}
+
 func (w *world) postNotices() int {
 	w.t.Helper()
 	n, err := w.svc.PostNotices(w.ctx)
@@ -174,6 +181,7 @@ func TestChatNoticeOfAnEndedTaskSaysOnlyAKnownReason(t *testing.T) {
 func TestChatNoticeRetriesATransientFailureAndGivesUpOnAPermanentOne(t *testing.T) {
 	w := setup(t)
 	task, root := w.routedTask()
+	w.uncarded(task)
 	w.move(task, "running", "planning with the conductor")
 	// Retry-After (120 s) is told apart from the first backoff (5 s).
 	w.fake.FailRetryAfter("chat.postMessage", "ratelimited", 1, 120)
@@ -229,6 +237,7 @@ func TestChatNoticeRetriesATransientFailureAndGivesUpOnAPermanentOne(t *testing.
 func TestChatNoticeGivesUpOnTransientFailuresSixHoursAfterItWasRecorded(t *testing.T) {
 	w := setup(t)
 	task, root := w.routedTask()
+	w.uncarded(task)
 	w.move(task, "running", "planning with the conductor")
 	w.fake.FailTimes("chat.postMessage", "ratelimited", 1000)
 	for i := range 12 {
@@ -269,6 +278,7 @@ func TestChatNoticeGivesUpOnTransientFailuresSixHoursAfterItWasRecorded(t *testi
 func TestChatNoticePastItsWindowGivesUpOnItsFirstTransientFailure(t *testing.T) {
 	w := setup(t)
 	task, root := w.routedTask()
+	w.uncarded(task)
 	w.move(task, "running", "planning with the conductor")
 	w.exec(`UPDATE chat_notices SET created_at = now() - interval '6 hours 1 minute' WHERE task_id = $1`, task)
 	w.fake.FailTimes("chat.postMessage", "ratelimited", 1)
@@ -299,6 +309,7 @@ func (p cancelAfterPost) PostReply(ctx context.Context, inst chat.Installation, 
 func TestChatNoticeIsRecordedWhenCancelledAfterThePost(t *testing.T) {
 	w := setup(t)
 	task, root := w.routedTask()
+	w.uncarded(task)
 	w.move(task, "running", "planning with the conductor")
 	ctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
@@ -340,6 +351,7 @@ func TestChatNoticesNothingForAWebFiledTask(t *testing.T) {
 func TestChatNoticesOfATaskWhoseProjectWasHiddenSinceStillPost(t *testing.T) {
 	w := setup(t)
 	task, root := w.routedTask()
+	w.uncarded(task)
 	w.exec(`INSERT INTO chat_hidden_projects (organization_id, provider, project_id) VALUES ($1, 'slack', $2)`, w.org, w.project)
 	w.move(task, "running", "planning with the conductor")
 	w.postNotices()
@@ -354,6 +366,7 @@ func TestChatNoticesOfATaskWhoseProjectWasHiddenSinceStillPost(t *testing.T) {
 func TestChatNoticePostsWithNoTransactionOpen(t *testing.T) {
 	w := setup(t)
 	task, _ := w.routedTask()
+	w.uncarded(task)
 	w.move(task, "running", "planning with the conductor")
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once

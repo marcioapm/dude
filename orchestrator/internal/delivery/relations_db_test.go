@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -78,6 +79,75 @@ func blockerKeys(t *testing.T, in func(func(pgx.Tx) error) error, task string) [
 		t.Fatal(err)
 	}
 	return keys
+}
+
+func TestSetAutoStartRefusesWithoutWrites(t *testing.T) {
+	for _, code := range []string{"started", "not_blocked", "never_merges"} {
+		t.Run(code, func(t *testing.T) {
+			w, in := newRelWorld(t, 2)
+			switch code {
+			case "started":
+				w.blocks(1, 2)
+				w.status(2, "running")
+			case "never_merges":
+				w.blocks(1, 2)
+				w.status(1, "done")
+			}
+			ctx := context.Background()
+			person := "per_" + w.org
+			if err := in(func(tx pgx.Tx) error {
+				err := SetAutoStartTx(ctx, tx, w.org, w.id(2), HowDeliver, Writer{ActorType: "person", ActorID: person, Person: person})
+				var refusal AutoStartRefusal
+				if !errors.As(err, &refusal) || refusal.Code != code {
+					t.Fatalf("expected %s refusal, got %v", code, err)
+				}
+				return nil // Commit: a rollback here would hide erroneous writes.
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var writes int
+			if err := w.owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM task_auto_starts WHERE task_id = $1) +
+				(SELECT count(*) FROM events WHERE task_id = $1 AND (event_type = $2 OR payload->>'about' = 'auto_start_set'))`,
+				w.id(2), EvAutoStartSet).Scan(&writes); err != nil || writes != 0 {
+				t.Fatalf("refusal wrote %d rows: %v", writes, err)
+			}
+		})
+	}
+}
+
+func TestSetAutoStartWritesScheduleAuditAndNotification(t *testing.T) {
+	w, in := newRelWorld(t, 2)
+	w.blocks(1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := w.owner.Exec(ctx, `LISTEN dude_events`); err != nil {
+		t.Fatal(err)
+	}
+	person := "per_" + w.org
+	if err := in(func(tx pgx.Tx) error {
+		return SetAutoStartTx(ctx, tx, w.org, w.id(2), HowDeliver, Writer{ActorType: "person", ActorID: person, Person: person, Name: "Ana Example"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf(`{"organizationId":%q,"relationsChanged":{"taskIds":[%q]}}`, w.org, w.id(2))
+	for {
+		n, err := w.owner.WaitForNotification(ctx)
+		if err != nil {
+			t.Fatalf("waiting for relation notification: %v", err)
+		}
+		if n.Payload == want {
+			break
+		}
+	}
+	var schedules, setEvents, auditEvents int
+	if err := w.owner.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM task_auto_starts WHERE task_id = $1 AND how = 'deliver' AND set_by_person = $2 AND due_at IS NULL AND fire_attempts = 0),
+		(SELECT count(*) FROM events WHERE task_id = $1 AND actor_id = $2 AND event_type = $3 AND payload->>'how' = 'deliver'),
+		(SELECT count(*) FROM events WHERE task_id = $1 AND actor_id = $2 AND event_type = $4 AND payload->>'about' = 'auto_start_set'
+		 AND payload->>'text' = 'Ana set this to start when it''s unblocked, with Deliver. Nothing starts before CP-1 merges.')`,
+		w.id(2), person, EvAutoStartSet, EvChatNotice).Scan(&schedules, &setEvents, &auditEvents); err != nil || schedules != 1 || setEvents != 1 || auditEvents != 1 {
+		t.Fatalf("schedule/event/audit = %d/%d/%d: %v", schedules, setEvents, auditEvents, err)
+	}
 }
 
 // rowsRead counts the rows this transaction has read from each user table
