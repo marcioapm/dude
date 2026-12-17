@@ -295,6 +295,17 @@ func TestALinkedWaitsDeadlineEndsTheHold(t *testing.T) {
 	w.mustHandOver("the linked wait's deadline passed")
 }
 
+// 5c. m1: the open linked wait is the one read, even when a wait it
+// replaced was created after it (clocks across transactions overlap).
+func TestTheOpenLinkedWaitIsNotShadowedByAnOlderOne(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	old := w.mustWait("tool:c1", true, "4h", "run_qa")
+	open := w.mustWait("tool:c2", true, "4h", "run_qa")
+	w.exec(t, `UPDATE conductor_waits SET created_at = (SELECT created_at FROM conductor_waits WHERE id = $2) - interval '1 second'
+		WHERE id = $3 AND organization_id = $1`, old, open)
+	w.mustHold("the open linked wait, created before the one it replaced")
+}
+
 // 6. A link is to one escalation: re-raised (another raisedAt), the old
 // wait holds nothing.
 func TestALinkHoldsNoOtherEscalation(t *testing.T) {
