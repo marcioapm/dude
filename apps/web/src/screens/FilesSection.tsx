@@ -93,9 +93,43 @@ export function groupsOf(artifacts: readonly Artifact[], runs: readonly Run[]): 
   });
 }
 
-/** The groups with only the files the facets leave, and no group left empty. */
+/**
+ * The groups with only the files the facets leave, and no group left empty.
+ * A group's file is judged by that Run's own version: its files are that
+ * Run's publisher's, which is what grouping by Run means.
+ */
 export function filterGroups(groups: readonly FileGroup[], kinds: readonly string[], sources: readonly string[]): FileGroup[] {
-  return groups.map((g) => ({ ...g, files: filterFiles(g.files, kinds, sources) })).filter((g) => g.files.length > 0);
+  return groups.map((g) => ({ ...g, files: g.files.filter((f) => inFacet(kinds, fileKindFacet(f)) && inFacet(sources, sourceOf(f))) }))
+    .filter((g) => g.files.length > 0);
+}
+
+/**
+ * Every name the groups show, with every version they show of it, in the
+ * by-name list's order (newest first): what the viewer opens (a card opens
+ * its own group's version), and whose latest the zip and the total take.
+ */
+export function shownFiles(files: readonly GalleryFile[], groups: readonly FileGroup[]): GalleryFile[] {
+  const ids = new Set(groups.flatMap((g) => g.files.flatMap((f) => f.versions.map((v) => v.id))));
+  return files.map((f) => ({ ...f, versions: f.versions.filter((v) => ids.has(v.id)) })).filter((f) => f.versions.length > 0);
+}
+
+/**
+ * A facet's options counted by the same rule as what is shown: one per name
+ * a group's file of that value has, so choosing an option alone shows as
+ * many names as its count (a name two publishers wrote counts under each).
+ */
+export function facetCounts<O extends { readonly value: string }>(options: readonly O[], groups: readonly FileGroup[], valueOf: (f: GalleryFile) => string) {
+  const pairs = new Map<string, { value: string }>();
+  for (const g of groups) for (const f of g.files) {
+    const value = valueOf(f);
+    pairs.set(JSON.stringify([f.name, value]), { value });
+  }
+  return withCounts(options, [...pairs.values()], (p) => p.value);
+}
+
+/** The publishers a facet offers: every Run label that saved a file. */
+export function sourcesOf(groups: readonly FileGroup[]): string[] {
+  return [...new Set(groups.flatMap((g) => g.files.map(sourceOf)))];
 }
 
 /** Save a blob as a file, from a URL the page made. */
@@ -110,10 +144,6 @@ export function save(blob: Blob, name: string) {
 
 export const fileKindFacet = (f: GalleryFile) => ["image", "video"].includes(artifactKind(f.versions[0]!.contentType, f.name)) ? "media" : "documents";
 const sourceOf = (f: GalleryFile) => f.versions[0]!.session;
-
-export function filterFiles(files: readonly GalleryFile[], kinds: readonly string[], sources: readonly string[]) {
-  return files.filter((f) => inFacet(kinds, fileKindFacet(f)) && inFacet(sources, sourceOf(f)));
-}
 
 export async function displayedFilesZip(client: Pick<ApiClient, "artifactContent">, files: readonly GalleryFile[]): Promise<Blob> {
   const entries = await Promise.all(files.map(async (f) => [f.name, new Uint8Array(await (await client.artifactContent(f.versions[0]!.id)).arrayBuffer())] as const));
@@ -141,16 +171,16 @@ export function FilesSection({ client, taskId, taskKey, artifacts, runs = [], on
   const [kinds, setKinds] = useState<string[]>([]);
   const [sources, setSources] = useState<string[]>([]);
   const [zipping, setZipping] = useState(false);
-  const displayed = filterFiles(files, kinds, sources);
-  const shownGroups = filterGroups(groups, kinds, sources);
+  const shownGroups = useMemo(() => filterGroups(groups, kinds, sources), [groups, kinds, sources]);
+  const displayed = useMemo(() => shownFiles(files, shownGroups), [files, shownGroups]);
   const total = displayed.reduce((n, f) => n + f.versions[0]!.sizeBytes, 0);
   const thumbnails = useThumbnails(client, groups.flatMap((g) => g.files));
   return (
     <PageWithRail data-testid="files" rail={<PageRail aria-label="File filters and downloads">
       <PageRailBlock label="Kind"><FacetList label="File kind" value={kinds} onValueChange={setKinds}
-        options={withCounts([{ value: "documents", label: "Documents" }, { value: "media", label: "Images & video" }], files, fileKindFacet)} /></PageRailBlock>
+        options={facetCounts([{ value: "documents", label: "Documents" }, { value: "media", label: "Images & video" }], groups, fileKindFacet)} /></PageRailBlock>
       <PageRailBlock label="Published by"><FacetList label="File source" value={sources} onValueChange={setSources}
-        options={withCounts([...new Set(files.map(sourceOf))].map((s) => ({ value: s, label: s })), files, sourceOf)} /></PageRailBlock>
+        options={facetCounts(sourcesOf(groups).map((s) => ({ value: s, label: s })), groups, sourceOf)} /></PageRailBlock>
       <PageRailBlock label="Scope"><span className="muted">Files and counts belong to the attempt selected in the task header. No selections means all files in that attempt.</span></PageRailBlock>
       <PageRailBlock label="Download"><Button size="sm" variant="secondary" data-testid="download-all" disabled={zipping || !displayed.length}
         onClick={() => { setZipping(true); void displayedFilesZip(client, displayed).then((b) => save(b, `${taskKey ?? taskId}-files.zip`), fail).finally(() => setZipping(false)); }}>

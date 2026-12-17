@@ -15,7 +15,8 @@ import { dudeName } from "../src/DudeMark.tsx";
 import { ResetMachineConfirm } from "../src/screens/actions.tsx";
 import { ApiError } from "../src/api/client.ts";
 import { TaskScreen, activityLines, filterActivity, filterFindings } from "../src/screens/TaskScreen.tsx";
-import { filesOf, filterFiles, filterGroups, displayedFilesZip, groupsOf, headOf } from "../src/screens/FilesSection.tsx";
+import { filesOf, filterGroups, shownFiles, facetCounts, sourcesOf, displayedFilesZip, groupsOf, headOf } from "../src/screens/FilesSection.tsx";
+import { formatBytes } from "@dude/design-system";
 import { groupTime } from "@dude/design-system/components";
 import type { Artifact, EscalationAction, Finding } from "../src/api/client.ts";
 import { RunScreen, type RunScreenProps } from "../src/screens/RunScreen.tsx";
@@ -39,13 +40,16 @@ describe("task rail filtering", () => {
     expect(filterFindings(findings, [], []).length).toBe(4);
   });
 
-  test("publisher and kind use latest versions, ZIP reads exactly the displayed IDs and keeps paths", async () => {
-    const artifact = (id: string, name: string, phase: string, contentType: string) => ({ id, name, phase, role: "implementer", contentType, sizeBytes: 3, version: 1, createdAt: "2026-10-01", description: "" }) as Artifact;
-    const files = filesOf([artifact("new", "notes/report.md", "fix", "text/markdown"), artifact("old", "notes/report.md", "implement", "text/markdown"), artifact("image", "shot.png", "implement", "image/png")]);
-    const displayed = filterFiles(files, ["documents"], ["Fix"]);
+  test("publisher and kind narrow each Run's own files; ZIP reads exactly the latest shown IDs and keeps paths", async () => {
+    const artifact = (id: string, runId: string, name: string, phase: string, contentType: string, version: number) => ({ id, runId, name, phase, role: "implementer", contentType, sizeBytes: 3, version, createdAt: `2026-10-0${version}`, description: "" }) as Artifact;
+    const artifacts = [artifact("new", "fix", "notes/report.md", "fix", "text/markdown", 2), artifact("old", "impl", "notes/report.md", "implement", "text/markdown", 1), artifact("image", "impl", "shot.png", "implement", "image/png", 1)];
+    const files = filesOf(artifacts);
+    const groups = groupsOf(artifacts, []);
+    const displayed = shownFiles(files, filterGroups(groups, ["documents"], ["Fix"]));
     expect(displayed.map((f) => f.name)).toEqual(["notes/report.md"]);
-    expect(displayed[0]!.versions.map((v) => v.id)).toEqual(["new", "old"]);
-    expect(filterFiles(files, ["media"], ["Fix"])).toEqual([]);
+    expect(displayed[0]!.versions.map((v) => v.id)).toEqual(["new"]);
+    expect(shownFiles(files, filterGroups(groups, ["media"], ["Fix"]))).toEqual([]);
+    expect(shownFiles(files, filterGroups(groups, [], [])).map((f) => [f.name, f.versions.map((v) => v.id)])).toEqual([["notes/report.md", ["new", "old"]], ["shot.png", ["image"]]]);
     const reads: string[] = [];
     const zip = await displayedFilesZip({ artifactContent: async (id) => { reads.push(id); return new Blob([id]); } }, displayed);
     expect(reads).toEqual(["new"]);
@@ -53,6 +57,47 @@ describe("task rail filtering", () => {
     expect(Object.keys(entries)).toEqual(["notes/report.md"]);
     expect(new TextDecoder().decode(entries["notes/report.md"])).toBe("new");
     expect(files.length).toBe(2);
+  });
+
+  describe("a name an older Run's publisher wrote, then a newer Run again", () => {
+    const artifact = (id: string, runId: string, phase: string, version: number, sizeBytes: number) =>
+      ({ id, runId, name: "notes.md", phase, role: "implementer", contentType: "text/markdown", sizeBytes, version, createdAt: `2026-10-0${version}T00:00:00Z`, description: "" }) as Artifact;
+    // Implement writes notes.md; a fix writes it again.
+    const artifacts = [artifact("fix-notes", "fix", "fix", 2, 200), artifact("impl-notes", "impl", "implement", 1, 100)];
+
+    test("filtered to the older publisher, its card stays openable, and the zip and total include it", async () => {
+      const files = filesOf(artifacts);
+      const groups = groupsOf(artifacts, []);
+      const shown = filterGroups(groups, [], ["Implement"]);
+      expect(shown.map((g) => g.key)).toEqual(["impl"]);
+      const displayed = shownFiles(files, shown);
+      // The viewer has the shown card's version: the card opens on it.
+      expect(displayed.map((f) => [f.name, f.versions.map((v) => v.id)])).toEqual([["notes.md", ["impl-notes"]]]);
+      expect(displayed.reduce((n, f) => n + f.versions[0]!.sizeBytes, 0)).toBe(100);
+      const reads: string[] = [];
+      await displayedFilesZip({ artifactContent: async (id) => { reads.push(id); return new Blob([id]); } }, displayed);
+      expect(reads).toEqual(["impl-notes"]);
+      // Counts follow the same rule: each publisher counts the name it wrote.
+      const counts = facetCounts(sourcesOf(groups).map((s) => ({ value: s, label: s })), groups, (f) => f.versions[0]!.session);
+      expect(counts.map((c) => [c.value, c.count])).toEqual([["Fix", 1], ["Implement", 1]]);
+      // Unfiltered: every version, the zip's the latest.
+      expect(shownFiles(files, groups)[0]!.versions.map((v) => v.id)).toEqual(["fix-notes", "impl-notes"]);
+    });
+
+    test("mounted: the Implement facet's card opens the viewer on Implement's version, and Download all counts it", async () => {
+      const client = new FixtureClient("a");
+      client.listArtifacts = async () => ({ artifacts });
+      client.artifactContent = async (id) => new Blob([id]);
+      const page = await taskPage(client, { tab: "files" });
+      const source = await until(() => page.querySelector<HTMLElement>('[role="group"][aria-label="File source"]'), "publisher facets");
+      await click(facetCheckbox(source, "Implement"));
+      await settle();
+      expect([...page.querySelectorAll<HTMLElement>('[data-testid="file-group"]')].map((s) => s.dataset["run"])).toEqual(["impl"]);
+      expect(page.querySelector('[data-testid="download-all"]')!.textContent).toContain(formatBytes(100));
+      await click(page.querySelector<HTMLElement>('[data-testid="file-row"][data-name="notes.md"] button')!);
+      const viewer = await until(() => document.querySelector<HTMLElement>("[data-testid=file-viewer]"), "the viewer");
+      await until(() => viewer.querySelector("[data-testid=file-content]")?.textContent?.includes("impl-notes") || null, "Implement's version");
+    });
   });
 
   describe("files grouped by the Run that saved them", () => {
