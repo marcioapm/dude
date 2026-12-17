@@ -3538,6 +3538,20 @@ func (w *steps) escalationWaitTx(ctx context.Context, tx pgx.Tx, st *State) (wor
 		res.SleepUntil = time.Now().UTC()
 		return res, nil
 	}
+	// The conductor's linked re-check (wait_for with escalation) holds it
+	// from the person while its Runs run, and for RecheckAnswerWait after
+	// they end. Looked at again within holdRecheck while one runs.
+	if until, held, err := recheckHoldTx(ctx, tx, st.TaskID, e); err != nil {
+		return res, err
+	} else if held && until.After(res.SleepUntil) {
+		res.SleepUntil = until
+		if next := time.Now().UTC().Add(holdRecheck); next.Before(until) {
+			res.SleepUntil = next
+		}
+		if time.Now().Before(until) {
+			return res, nil
+		}
+	}
 	if e.RaisedAt != nil && time.Now().Before(res.SleepUntil) {
 		return res, nil
 	}
@@ -4160,9 +4174,12 @@ func escalatedLine(e *Escalation) string {
 		CriteriaLeft, UnverifiedLeft  int
 		Asks                          []string
 		Integration                   *integrationFailedFacts
+		// The conductor holds it: it may hold it longer for a re-check.
+		Held bool
 	}{strings.ReplaceAll(reason, "_", " "), e.Actions(), e.findingIDs(),
 		reason == ReasonTestFailedCriteria || reason == ReasonTestBlocked,
-		reason == "stuck", reason == ReasonNotConverging, criteria, unverified, criteriaLeft, unverifiedLeft, asks, integration})
+		reason == "stuck", reason == ReasonNotConverging, criteria, unverified, criteriaLeft, unverifiedLeft, asks, integration,
+		e.HeldBy() == HolderConductor})
 }
 
 // integrationFailedFacts are what an integration_failed wake names: the

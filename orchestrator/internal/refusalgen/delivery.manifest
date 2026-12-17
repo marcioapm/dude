@@ -235,6 +235,9 @@ rWaitTooManyConditions                 refusals/delivery/waits/too-many-conditio
 rWaitOneKindPerCondition               refusals/delivery/waits/one-kind-per-condition
 rWaitRunsCount                         refusals/delivery/waits/runs-count
 rWaitNotRunOfThisTask                  refusals/delivery/waits/not-run-of-this-task
+rWaitEscalationNotHeld                 refusals/delivery/waits/escalation-not-held
+rWaitEscalationNoRunningChild          refusals/delivery/waits/escalation-no-running-child
+rWaitEscalationWakeAny                 refusals/delivery/waits/escalation-wake-any
 rWaitHeadNotFullSHA                    refusals/delivery/waits/head-not-full-sha
 rWaitNotPullRequestOfThisTask          refusals/delivery/waits/not-pull-request-of-this-task
 rYouAreNoLongerThisTaskRecover         refusals/delivery/recover/you-are-no-longer-this-task

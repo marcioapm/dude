@@ -346,6 +346,8 @@ def test_a_deferred_check_holds_ready_until_the_conductor_keeps_it(
         "or reject. If the workflow you dispatched for it on these heads is still running, answer pending with that run_workflow dispatchId right after dispatching it: dude asks again when it ends, or a person settles it 24 h after the dispatch; pending is taken once per dispatch. "
         "Missing is not asked again (give none). The ask names these heads: if they move, a new wake asks again, and an answer to this one is refused. "
         "The pull request is not ready until you answer. You have 10 min: unanswered by then, a person is asked to settle it; a later answer still counts if it is backed at these heads while the pull requests are at them. "
+        "If a reject raises an escalation you hold and you start Runs to re-check it, wait_for them with escalation: true: "
+        "it stays yours while they run (to the wait's deadline, 24h from the escalation at most), then 15m after the last ends; an unlinked wait while they run ends that. "
         "\"gh workflow run bench.yml\" deferred (Deliver's defaults: not-run): kept (backed) or reject?"], wakes
     # Weighed at least twice more (a check going pending, then green, is a
     # move each sync signals): still not ready, and never was.

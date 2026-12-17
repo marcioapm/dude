@@ -2,8 +2,10 @@ package agenttools_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -46,6 +48,12 @@ func TestWaitForOpensAWaitAndRefusesWhatItCannotWaitOn(t *testing.T) {
 	}
 	if waits() != 0 {
 		t.Fatal("a refused wait_for wrote a wait")
+	}
+	// escalation reaches delivery: with no escalation held, its refusal.
+	var refused map[string]any
+	if status := f.postAs(t, token, "wait_for", `{"deadline":"1h","escalation":true,"conditions":[{"runsEnded":["run_wf_impl"]}]}`, &refused); status != 422 ||
+		!strings.Contains(fmt.Sprint(refused), "no open escalation held by you") || waits() != 0 {
+		t.Fatalf("escalation with none held: %d %v, %d waits", status, refused, waits())
 	}
 	var out map[string]any
 	if status := f.postAs(t, token, "wait_for", `{"conditions":[{"runsEnded":["run_wf_impl"]}],"deadline":"45m","note":"then review"}`, &out); status != 200 ||

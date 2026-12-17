@@ -2010,3 +2010,15 @@ dispatch %s was sent before dude saw the pull request reach %s: dude cannot tell
 
 dispatch %s ran in %s, a repository whose pull request this ask names no head for (it asks at %s): it keeps nothing at these heads. Answer pending with a dispatch on the task branch of one of those, backed with evidence at the heads, or reject
 
+## refusals/delivery/waits/escalation-no-running-child
+
+escalation needs runsEnded to name only Runs you started on this task (your re-check), at least one still running: name only those, or leave escalation out
+
+## refusals/delivery/waits/escalation-not-held
+
+escalation is for a wait that re-checks the escalation you hold now: this task's delivery has no open escalation held by you. Leave escalation out
+
+## refusals/delivery/waits/escalation-wake-any
+
+a re-check wait (escalation: true) waits for all its Runs: leave wake as all
+
