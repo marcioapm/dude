@@ -153,6 +153,11 @@ type WaitAsk struct {
 	Note     string
 	// The tool call's id: a retried call is the same wait.
 	CallKey string
+	// This wait is the conductor's re-check of the escalation it holds now
+	// (wait_for's escalation): its runsEnded Runs, children of this
+	// conductor, hold the escalation from the person while they run
+	// (recheckHoldTx).
+	Escalation bool
 	// The reads of pull requests dude does not track that prEnded
 	// conditions name, made before the call's transaction
 	// (PrereadWaitPRs), by prReadKey.
@@ -175,6 +180,9 @@ type WaitOpened struct {
 type waitCond struct {
 	Kind string   `json:"kind"`
 	Runs []string `json:"runs,omitempty"`
+	// runs_ended of a wait_for with escalation: the escalation this wait
+	// re-checks, by its identity (reason and when it was raised).
+	Escalation *recheckOf `json:"escalation,omitempty"`
 	// pr_checks_final: the pull_requests row, how the conductor reads it
 	// (repo#number), and the head pinned at the call.
 	PR     string `json:"pr,omitempty"`
@@ -307,6 +315,11 @@ func OpenConductorWaitTx(ctx context.Context, tx pgx.Tx, ref RunRef, ask WaitAsk
 	if err != nil {
 		return out, err
 	}
+	if ask.Escalation {
+		if err := linkRecheckTx(ctx, tx, ref, conds); err != nil {
+			return out, err
+		}
+	}
 	// The reads made for it (PrereadWaitPRs) spend the task's GitHub
 	// reads, counted under the budget's lock.
 	locked := false
@@ -343,6 +356,12 @@ func OpenConductorWaitTx(ctx context.Context, tx pgx.Tx, ref RunRef, ask WaitAsk
 			return out, deliveredByWaitTx(ctx, tx, "", out.Digest, ev)
 		}
 	}
+	// The wait this one replaces: a re-check it was ends here (recheckHoldTx).
+	var replaced []string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(array_agg(id), '{}') FROM conductor_waits WHERE task_id = $1 AND ended_at IS NULL`,
+		ref.TaskID).Scan(&replaced); err != nil {
+		return out, err
+	}
 	if err := endOpenWaitsTx(ctx, tx, ref.TaskID, WaitReplaced); err != nil {
 		return out, err
 	}
@@ -366,8 +385,11 @@ func OpenConductorWaitTx(ctx context.Context, tx pgx.Tx, ref RunRef, ask WaitAsk
 		"waitId": out.WaitID, "conditions": condsForLedger(conds), "wake": wake, "deadlineAt": out.DeadlineAt})); err != nil {
 		return out, err
 	}
-	out.DecisionPoint, err = decisionWaitingTx(ctx, tx, ref.TaskID)
-	return out, err
+	if out.DecisionPoint, err = decisionWaitingTx(ctx, tx, ref.TaskID); err != nil {
+		return out, err
+	}
+	// Last, taking nothing after it: decide looks again at once.
+	return out, nudgeRecheckedTx(ctx, tx, ref.TaskID, replaced)
 }
 
 // decisionWaitingTx is the decision the task's delivery waits on from its
@@ -932,7 +954,10 @@ func EvaluateWaitTx(ctx context.Context, tx pgx.Tx, org, taskID, waitID string) 
 	if err := deliveredByWaitTx(ctx, tx, waitID, told, v.ev); err != nil {
 		return false, err
 	}
-	return true, endWaitTx(ctx, tx, org, taskID, waitID, v.conductor, v.by, v.ev, digest)
+	if err := endWaitTx(ctx, tx, org, taskID, waitID, v.conductor, v.by, v.ev, digest); err != nil {
+		return false, err
+	}
+	return true, nudgeRecheckedTx(ctx, tx, taskID, []string{waitID})
 }
 
 // waitReading is an open wait as read now: how it would end (by, "" for

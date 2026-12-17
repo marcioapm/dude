@@ -17,6 +17,7 @@ type waitForIn struct {
 	Wake       string                   `json:"wake,omitempty"`
 	Deadline   string                   `json:"deadline"`
 	Note       string                   `json:"note,omitempty"`
+	Escalation bool                     `json:"escalation,omitempty"`
 }
 
 type waitForOut struct {
@@ -47,7 +48,7 @@ func waitFor(ctx context.Context, tx pgx.Tx, c Caller, in waitForIn) (waitForOut
 	reads, _ := c.env.prepared.(map[string]delivery.PRRead)
 	opened, err := conducted(delivery.OpenConductorWaitTx(ctx, tx, c.run(), delivery.WaitAsk{
 		Conditions: in.Conditions, Wake: in.Wake, Deadline: in.Deadline, Note: in.Note, CallKey: "tool:" + c.CallID,
-		PRReads: reads}))
+		PRReads: reads, Escalation: in.Escalation}))
 	if err != nil {
 		return waitForOut{}, err
 	}
