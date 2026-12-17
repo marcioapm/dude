@@ -370,10 +370,21 @@ func TestANewerLinkedWaitSupersedesAnOlderHeldOne(t *testing.T) {
 	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
 	id := w.mustWait("tool:c1", true, "4h", "run_qa")
 	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '5 minutes' WHERE id = 'run_qa'`)
-	w.sweep(id)
+	if !w.sweep(id) {
+		t.Fatal("the older wait did not hold on its re-check's end")
+	}
 	w.child("run_qa2", "run_cond1")
-	w.mustWait("tool:c2", true, "4h", "run_qa2")
+	newer := w.mustWait("tool:c2", true, "4h", "run_qa2")
 	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '16 minutes' WHERE id = 'run_qa2'`)
+	if !w.sweep(newer) {
+		t.Fatal("the newer wait did not hold on its re-check's end")
+	}
+	// Both ended as held: only recency tells them apart. The older one's
+	// window (5 minutes in) would hold; the newer one's is over.
+	var held int
+	if err := w.owner.QueryRow(w.ctx, `SELECT count(*) FROM conductor_waits WHERE task_id = 'wi_g' AND ended_by = $1`, WaitHeld).Scan(&held); err != nil || held != 2 {
+		t.Fatalf("%d waits ended as held %v, want 2", held, err)
+	}
 	w.mustHandOver("the newer linked wait's re-check ended 16 minutes ago")
 }
 
