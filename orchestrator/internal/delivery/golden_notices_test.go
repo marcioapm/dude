@@ -36,8 +36,7 @@ func TestGoldenToolResults(t *testing.T) {
 // The reasons dude wakes the conductor with, one line each, and the note
 // they are delivered in.
 func TestGoldenWakeLines(t *testing.T) {
-	// m3: the re-check sentence only when the conductor holds it; the
-	// same discharge escalation held by the person has none.
+	// The re-check sentence only when the conductor holds the escalation.
 	discharge := func(holder string) *Escalation {
 		return &Escalation{Reason: ReasonChecksUnverified, Holder: holder, Detail: map[string]any{"runId": "run_impl",
 			"rounds": 0, "discharge": true, "commands": []string{"gh workflow run bench.yml"}, "message": "Deferred checks not kept:\n- gh workflow run bench.yml: deferred, then the conductor did not answer the ask to keep it by its deadline",
@@ -94,10 +93,7 @@ func TestGoldenWakeLines(t *testing.T) {
 				"- missing checks: the legacy Vue jest run covers the changed component (verdict: missing)\n\nRun the missing or unsuccessful checks."}})},
 		{"escalated-checks-many", escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: map[string]any{"runId": "run_impl",
 			"message": "held", "unverified": slices.Repeat([]map[string]any{{"command": "make check", "reason": "exit 1"}}, escalatedItemsMax+3)}})},
-		{"escalated-checks-discharge", escalatedLine(&Escalation{Reason: ReasonChecksUnverified, Detail: map[string]any{"runId": "run_impl",
-			"rounds": 0, "discharge": true, "commands": []string{"gh workflow run bench.yml"}, "message": "Deferred checks not kept:\n- gh workflow run bench.yml: deferred, then the conductor did not answer the ask to keep it by its deadline",
-			"unverified": []map[string]any{{"command": "gh workflow run bench.yml", "reason": "the conductor did not answer the ask to keep it by its deadline"}},
-			"asks":       []map[string]any{{"runId": "run_impl", "turn": 42, "key": "checks:run_impl:42:d1:0a1b2c3d4e5f"}}}})},
+		{"escalated-checks-discharge", escalatedLine(discharge(""))},
 		{"escalated-checks-discharge-held", escalatedLine(heldDischarge)},
 		{"escalated-checks-discharge-person", escalatedLine(personDischarge)},
 		{"escalated-stuck-held", escalatedLine(&Escalation{Reason: "stuck", Step: "fix", Holder: HolderConductor})},
