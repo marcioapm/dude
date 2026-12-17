@@ -240,7 +240,7 @@ const (
 	rWaitRunsCount                          = "runsEnded names 1 to %d Runs"
 	rWaitNotRunOfThisTask                   = "%s is not a Run of this task: only this task's Runs are waited on"
 	rWaitEscalationNotHeld                  = "escalation is for a wait that re-checks the escalation you hold now: this task's delivery has no open escalation held by you. Leave escalation out"
-	rWaitEscalationNoRunningChild           = "escalation needs runsEnded to name a Run you started on this task that is still running (your re-check): name it, or leave escalation out"
+	rWaitEscalationNoRunningChild           = "escalation needs runsEnded to name only Runs you started on this task (your re-check), at least one still running: name only those, or leave escalation out"
 	rWaitHeadNotFullSHA                     = "head %q is not a full commit SHA: give all 40 (or 64) characters, or leave it out for the pull request's head now"
 	rWaitNotPullRequestOfThisTask           = "%s is not a pull request of this task (pull_requests lists them)"
 	rYouAreNoLongerThisTaskRecover          = "you are no longer this task's conductor: another took over from you. Recover nothing"

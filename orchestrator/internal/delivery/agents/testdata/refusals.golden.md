@@ -2012,7 +2012,7 @@ dispatch %s ran in %s, a repository whose pull request this ask names no head fo
 
 ## refusals/delivery/waits/escalation-no-running-child
 
-escalation needs runsEnded to name a Run you started on this task that is still running (your re-check): name it, or leave escalation out
+escalation needs runsEnded to name only Runs you started on this task (your re-check), at least one still running: name only those, or leave escalation out
 
 ## refusals/delivery/waits/escalation-not-held
 

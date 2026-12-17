@@ -386,4 +386,50 @@ func TestALinkedWaitIsRefusedWithoutAHeldEscalationOrARunningChild(t *testing.T)
 		w.child("run_stray", nil)
 		refused(w, rWaitEscalationNoRunningChild, "run_stray")
 	})
+	// B1: every Run named must be this conductor's, not just one of them.
+	t.Run("a phase run", func(t *testing.T) {
+		w := newRecheckWorld(t, time.Minute)
+		w.exec(t, `INSERT INTO runs (id,organization_id,project_id,task_id,attempt,status,phase,role,kind)
+			VALUES ('run_phase',$1,'prj_g','wi_g',1,'running','review','reviewer','agent')`)
+		refused(w, rWaitEscalationNoRunningChild, "run_phase")
+	})
+	t.Run("the conductor itself", func(t *testing.T) {
+		refused(newRecheckWorld(t, time.Minute), rWaitEscalationNoRunningChild, "run_cond1")
+	})
+	t.Run("a child and a stray", func(t *testing.T) {
+		w := newRecheckWorld(t, time.Minute)
+		w.child("run_stray", nil)
+		refused(w, rWaitEscalationNoRunningChild, "run_qa", "run_stray")
+	})
+	t.Run("a child and the conductor itself", func(t *testing.T) {
+		refused(newRecheckWorld(t, time.Minute), rWaitEscalationNoRunningChild, "run_qa", "run_cond1")
+	})
+	t.Run("a child restarted by another conductor", func(t *testing.T) {
+		w := newRecheckWorld(t, time.Minute)
+		w.child("run_qa2", nil)
+		w.exec(t, `UPDATE runs SET status = 'aborted', ended_at = now(), replaced_by = 'run_qa2' WHERE id = 'run_qa'`)
+		refused(w, rWaitEscalationNoRunningChild, "run_qa")
+	})
+}
+
+// B1, defence in depth: a linked wait whose named Runs are not (or no
+// longer) its conductor's holds by none of them, whatever opened it.
+func TestOnlyTheConductorsOwnRunsHoldALinkedWait(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	w.child("run_stray", nil)
+	w.mustWait("tool:c1", true, "4h", "run_qa")
+	w.mustHold("its own child running")
+	// The stray, running, written into the link as if admitted; the
+	// conductor's own child ended long ago.
+	w.exec(t, `UPDATE conductor_waits SET conditions = jsonb_set(conditions, '{0,runs}', '["run_qa","run_stray","run_cond1"]') WHERE task_id = 'wi_g'`)
+	w.exec(t, `UPDATE runs SET status = 'completed', ended_at = now() - interval '16 minutes' WHERE id = 'run_qa'`)
+	w.mustHandOver("only non-children still running")
+}
+
+func TestOnlyNonChildrenNamedHoldNothing(t *testing.T) {
+	w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+	w.child("run_stray", nil)
+	w.mustWait("tool:c1", true, "4h", "run_qa")
+	w.exec(t, `UPDATE conductor_waits SET conditions = jsonb_set(conditions, '{0,runs}', '["run_stray"]') WHERE task_id = 'wi_g'`)
+	w.mustHandOver("a link naming no child of its conductor")
 }

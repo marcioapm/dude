@@ -40,8 +40,9 @@ func terminalRun(status string) bool {
 
 // linkRecheckTx is wait_for's escalation: true, in its transaction (after
 // liveConductor took the Chat lock): the task's delivery must have an open
-// escalation its conductor holds, and the wait's runsEnded must name a Run
-// of this conductor on this task that has not ended. Each runsEnded
+// escalation its conductor holds, and every Run the wait's runsEnded names
+// must be, as restarted now (replaced_by), a Run of this task this
+// conductor started, at least one of them not ended. Each runsEnded
 // condition is marked with the escalation's identity.
 func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond) error {
 	d, err := ReadDelivery(ctx, tx, ref.TaskID)
@@ -61,10 +62,19 @@ func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond)
 			runs = append(runs, c.Runs...)
 		}
 	}
-	var running bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE id = ANY($1) AND task_id = $2 AND conductor_run_id = $3
-		AND status IN ('pending', 'scheduled', 'starting', 'running', 'paused'))`, runs, ref.TaskID, ref.RunID).Scan(&running); err != nil {
-		return err
+	running := false
+	for _, id := range runs {
+		r, err := currentRunTx(ctx, tx, id)
+		if db.IsNotFound(err) {
+			return refuseText(rWaitEscalationNoRunningChild)
+		}
+		if err != nil {
+			return err
+		}
+		if r.taskID != ref.TaskID || r.conductor != ref.RunID {
+			return refuseText(rWaitEscalationNoRunningChild)
+		}
+		running = running || !terminalRun(r.status)
 	}
 	if !running {
 		return refuseText(rWaitEscalationNoRunningChild)
@@ -82,23 +92,24 @@ func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond)
 // with escalation) keeps e from the person; ok false when none does. Only
 // the task's latest wait counts, and only while it is its live
 // conductor's: one replaced, ended by its deadline or by its conductor, or
-// linked to another escalation holds nothing. While the wait is open and a
-// Run it names has not ended (read from runs, following restarts), it holds
-// until the wait's deadline; once all of them ended (the wait open, or ended
-// as held), the conductor has RecheckAnswerWait from the latest end. Both
-// are capped at WaitMaxDeadline from the raise. Reads only.
+// linked to another escalation holds nothing. Only Runs of the wait's
+// conductor count. While the wait is open and a Run it names has not ended
+// (read from runs, following restarts), it holds until the wait's
+// deadline; once all of them ended (the wait open, or ended as held), the
+// conductor has RecheckAnswerWait from the latest end. Both are capped at
+// WaitMaxDeadline from the raise. Reads only.
 func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation) (until time.Time, ok bool, err error) {
 	if e == nil || e.RaisedAt == nil {
 		return until, false, nil
 	}
 	var raw []byte
 	var open bool
-	var endedBy string
+	var endedBy, conductor string
 	var deadline time.Time
-	err = tx.QueryRow(ctx, `SELECT w.conditions, w.ended_at IS NULL, COALESCE(w.ended_by, ''), w.deadline_at
+	err = tx.QueryRow(ctx, `SELECT w.conditions, w.ended_at IS NULL, COALESCE(w.ended_by, ''), w.deadline_at, w.conductor_run_id
 		FROM conductor_waits w JOIN runs r ON r.id = w.conductor_run_id
 		WHERE w.id = (SELECT id FROM conductor_waits WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1)
-		  AND `+LiveConductor, taskID).Scan(&raw, &open, &endedBy, &deadline)
+		  AND `+LiveConductor, taskID).Scan(&raw, &open, &endedBy, &deadline, &conductor)
 	if db.IsNotFound(err) {
 		return until, false, nil
 	}
@@ -118,23 +129,29 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 			runs = append(runs, c.Runs...)
 		}
 	}
-	if len(runs) == 0 {
-		return until, false, nil
-	}
-	running := false
+	running, counted := false, false
 	var last time.Time
 	for _, id := range runs {
-		status, ended, err := latestRunEndTx(ctx, tx, id)
+		r, err := currentRunTx(ctx, tx, id)
 		if err != nil {
 			return until, false, err
 		}
-		if !terminalRun(status) {
+		if r.conductor != conductor {
+			continue
+		}
+		counted = true
+		if !terminalRun(r.status) {
 			running = true
 			continue
 		}
-		if ended.After(last) {
+		if ended, err := r.endedAt(ctx, tx); err != nil {
+			return until, false, err
+		} else if ended.After(last) {
 			last = ended
 		}
+	}
+	if !counted {
+		return until, false, nil
 	}
 	limit := e.RaisedAt.Add(WaitMaxDeadline)
 	switch {
@@ -153,32 +170,39 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 	return until.UTC(), true, nil
 }
 
-// latestRunEndTx is a Run's status and end as runs keeps them, through its
-// restarts (replaced_by), as the wait's own reading follows them.
-func latestRunEndTx(ctx context.Context, tx pgx.Tx, id string) (string, time.Time, error) {
-	var status string
-	var ended *time.Time
+// currentRun is a Run as runs keeps it now, through its restarts.
+type currentRun struct {
+	status, taskID, conductor string
+	ended                     *time.Time
+}
+
+// endedAt is when the terminal Run ended.
+func (r currentRun) endedAt(ctx context.Context, tx pgx.Tx) (time.Time, error) {
+	if r.ended != nil {
+		return *r.ended, nil
+	}
+	// Ended with no time recorded: from now, the most it can be.
+	var at time.Time
+	err := tx.QueryRow(ctx, `SELECT now()`).Scan(&at)
+	return at, err
+}
+
+// currentRunTx is the Run id is now, following its restarts (replaced_by),
+// as the wait's own reading follows them.
+func currentRunTx(ctx context.Context, tx pgx.Tx, id string) (currentRun, error) {
+	var r currentRun
 	for range maxReplacements {
 		var next *string
-		if err := tx.QueryRow(ctx, `SELECT status::text, ended_at, replaced_by FROM runs WHERE id = $1`, id).
-			Scan(&status, &ended, &next); err != nil {
-			return "", time.Time{}, err
+		if err := tx.QueryRow(ctx, `SELECT status::text, ended_at, replaced_by, COALESCE(task_id, ''), COALESCE(conductor_run_id, '')
+			FROM runs WHERE id = $1`, id).Scan(&r.status, &r.ended, &next, &r.taskID, &r.conductor); err != nil {
+			return currentRun{}, err
 		}
 		if next == nil {
 			break
 		}
 		id = *next
 	}
-	var at time.Time
-	if ended != nil {
-		at = *ended
-	} else if terminalRun(status) {
-		// Ended with no time recorded: from now, the most it can be.
-		if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&at); err != nil {
-			return "", time.Time{}, err
-		}
-	}
-	return status, at, nil
+	return r, nil
 }
 
 // nudgeRecheckedTx wakes the task's decide step at once when one of the

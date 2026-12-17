@@ -18,7 +18,7 @@
 
 {{- define "refusals/delivery/waits/escalation-not-held"}}escalation is for a wait that re-checks the escalation you hold now: this task's delivery has no open escalation held by you. Leave escalation out{{end}}
 
-{{- define "refusals/delivery/waits/escalation-no-running-child"}}escalation needs runsEnded to name a Run you started on this task that is still running (your re-check): name it, or leave escalation out{{end}}
+{{- define "refusals/delivery/waits/escalation-no-running-child"}}escalation needs runsEnded to name only Runs you started on this task (your re-check), at least one still running: name only those, or leave escalation out{{end}}
 
 {{- define "refusals/delivery/waits/head-not-full-sha"}}head %q is not a full commit SHA: give all 40 (or 64) characters, or leave it out for the pull request's head now{{end}}
 

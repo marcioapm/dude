@@ -13,7 +13,7 @@ required: a duration (45m, 2h) or a time, at most 24 hours ahead; you are woken 
 {{- end}}
 
 {{- define "tools/wait_for/escalation" -}}
-true: this wait is your re-check of the escalation you hold now; runsEnded must name a Run you started on this task that is still running
+true: this wait is your re-check of the escalation you hold now; runsEnded must name only Runs you started on this task, at least one still running
 {{- end}}
 
 {{- define "tools/wait_for/note" -}}
