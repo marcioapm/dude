@@ -94,7 +94,7 @@ describe("resolving conflicts", () => {
     await unmount();
   });
 
-  test("GitHub failing Update branch is said as GitHub's failure, as a refusal is, and it can be pressed again", async () => {
+  test("Update branch that GitHub failed shows the server's words and can be pressed again", async () => {
     const { ApiError } = await import("../src/api/client.ts");
     const { mount, click, settle } = await import("./dom.ts");
     const behind = pr({ mergeable: "behind", behindBy: 160 });
