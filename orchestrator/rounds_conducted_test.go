@@ -581,14 +581,16 @@ func (w *world) reviewBeforePR(task string) roundReview {
 }
 
 // Before the pull request, dude merges the moved base into the task
-// branch as it opens it (whenBehind update). The review the conductor
-// starts at the pull request's wait is the whole branch or starts at the
-// merge, never one carrying main's commits as its change.
+// branch as it opens it (whenBehind update). This merge touches a task
+// file, so the conductor gets another decision before opening. The review
+// it starts there is the whole branch or starts at the merge, never one
+// carrying main's commits as its change.
 func TestDudesBaseMergeBeforeThePullRequestIsNotTheNextRoundsChange(t *testing.T) {
 	w := conducting(t)
 	task := w.task()
 	w.reachGate(task)
-	w.gh.CommitFiles("main", "Another task's work", map[string]string{"OTHER.md": "theirs\n"})
+	branch := delivery.BranchFor(task, 1)
+	w.commitFileIn(w.gh.Repo, "main", "FACTORY.md", gitOut(t, w.gh.Repo, "show", branch+":FACTORY.md")+"\n", "The same file, elsewhere")
 	w.openPullRequest(task)
 	w.until("the base merged in", func() bool {
 		return w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND payload->>'action' = 'merge-base'`, task) > 0
