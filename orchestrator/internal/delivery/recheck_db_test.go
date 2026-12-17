@@ -260,13 +260,23 @@ func TestAReCheckEndedWithNoEndTimeCountsFromItsWait(t *testing.T) {
 			if swept && !w.sweep(id) {
 				t.Fatal("the wait did not hold on the re-check's end")
 			}
-			back := func(ago string) {
+			// created, ended: how long ago the wait opened and ended (ended
+			// is ignored while it is open).
+			back := func(created, ended string) {
 				w.exec(t, `UPDATE conductor_waits SET created_at = now() - $3::interval,
-					ended_at = CASE WHEN ended_at IS NULL THEN NULL ELSE now() - $3::interval END WHERE id = $2 AND organization_id = $1`, id, ago)
+					ended_at = CASE WHEN ended_at IS NULL THEN NULL ELSE now() - $4::interval END WHERE id = $2 AND organization_id = $1`, id, created, ended)
 			}
-			back("5 minutes")
-			w.mustHold("5 minutes after the wait's end")
-			back("16 minutes")
+			if swept {
+				// I2: opened 30 minutes ago, ended 5: the window counts
+				// from the end, not the opening.
+				back("30 minutes", "5 minutes")
+				w.mustHold("5 minutes after the wait's end, 30 after its opening")
+				back("30 minutes", "16 minutes")
+			} else {
+				back("5 minutes", "5 minutes")
+				w.mustHold("5 minutes after the wait opened")
+				back("16 minutes", "16 minutes")
+			}
 			w.mustHandOver("16 minutes after, its end time still NULL")
 		})
 	}
