@@ -1,15 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -31,6 +33,26 @@ type prActionWorld struct {
 	org   string
 	gh    *fakegithub.Server
 	h     http.Handler
+	// What the server logged.
+	log syncBuffer
+}
+
+// syncBuffer is a buffer the server's log may write while a test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newPRActionWorld(t *testing.T) *prActionWorld {
@@ -69,7 +91,7 @@ func newPRActionWorld(t *testing.T) *prActionWorld {
 		org, number, w.gh.SHA("topic"))
 	srv := httptest.NewServer(w.gh.Handler())
 	t.Cleanup(srv.Close)
-	s := &Server{DB: app, Token: "svc", Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	s := &Server{DB: app, Token: "svc", Log: slog.New(slog.NewTextHandler(&w.log, nil)),
 		Forges: oneForge{forge.NewGitHub(forge.Credential{APIBaseURL: srv.URL})}}
 	w.h = s.Handler()
 	return w
@@ -250,5 +272,121 @@ func TestPullRequestActionsOnAnUnownedTaskAreTheAdmins(t *testing.T) {
 	}
 	if asked := w.githubActed("reviewers"); asked != 1 {
 		t.Errorf("GitHub asked for reviews %d times, want 1", asked)
+	}
+}
+
+// prHead is the pull request's head as dude last read it: the head an
+// Update branch pins.
+func (w *prActionWorld) prHead() string {
+	w.t.Helper()
+	var head string
+	if err := w.owner.QueryRow(context.Background(), `SELECT head_sha FROM pull_requests WHERE id = 'pr_one'`).Scan(&head); err != nil {
+		w.t.Fatal(err)
+	}
+	return head
+}
+
+// updateBranchWorld is a prActionWorld with the fake GitHub set by fake and
+// Update branch's wait before asking again made short.
+func updateBranchWorld(t *testing.T, fake func(*fakegithub.Server)) *prActionWorld {
+	was := updateBranchRetryWait
+	updateBranchRetryWait = 10 * time.Millisecond
+	t.Cleanup(func() { updateBranchRetryWait = was })
+	w := newPRActionWorld(t)
+	w.gh.Set(fake)
+	return w
+}
+
+// wantUpdateBranch asks Update branch as the owner and wants it answered
+// code, errCode and msg.
+func (w *prActionWorld) wantUpdateBranch(code int, errCode, msg string) {
+	w.t.Helper()
+	if gotCode, gotErrCode, gotMsg := w.act("per_owner", "update-branch", `{}`); gotCode != code || gotErrCode != errCode || gotMsg != msg {
+		w.t.Errorf("%d %s %q, want %d %s %q", gotCode, gotErrCode, gotMsg, code, errCode, msg)
+	}
+}
+
+// GitHub failing an Update branch once (500) is asked again, once, and the
+// person sees it done (2026-12-17, absmartly/abs#6039).
+func TestUpdateBranchAsksAgainOnceWhenGitHubFails(t *testing.T) {
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures = 1 })
+	head := w.prHead()
+	if code, errCode, msg := w.act("per_owner", "update-branch", `{}`); code != http.StatusOK {
+		t.Fatalf("%d %s %q, want 200", code, errCode, msg)
+	}
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry)", n)
+	}
+	// Both asks pin the head dude read: a retry without it could merge
+	// into a branch someone moved meanwhile.
+	w.gh.Set(func(s *fakegithub.Server) {
+		if len(s.UpdateHeads) != 2 || head == "" || s.UpdateHeads[0] != head || s.UpdateHeads[1] != head {
+			t.Errorf("expected heads %q, want both %q", s.UpdateHeads, head)
+		}
+	})
+	if n := w.actions(); n != 1 {
+		t.Errorf("%d actions recorded, want 1", n)
+	}
+}
+
+// GitHub failing it twice is GitHub's failure, said so: 502
+// github_unavailable, not an internal error, and nothing more is asked.
+func TestUpdateBranchGitHubFailingTwiceIsGitHubUnavailable(t *testing.T) {
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures = 5 })
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub failed (500); try again in a minute")
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update GitHub failed", n)
+	}
+	if log := w.log.String(); strings.Contains(log, "internal request failed") {
+		t.Errorf("logged as internal: %s", log)
+	}
+}
+
+// GitHub may update the branch and still fail (500); the retry then finds
+// the head moved and GitHub refuses it (422). That is not GitHub refusing
+// the update: 502 github_unavailable, telling the person to look.
+func TestUpdateBranchRetryFindingTheBranchMovedIsNotARefusal(t *testing.T) {
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateFailures, s.UpdateFailuresApply = 1, true })
+	head := w.prHead()
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub failed (500) and the branch has changed since; reload to see whether it updated")
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
+	}
+	if now := w.gh.SHA("topic"); now == head {
+		t.Errorf("the failing ask did not update the branch (head still %s)", head)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update dude could not confirm", n)
+	}
+}
+
+// GitHub not answering at all (the connection dropped) is said as GitHub
+// not answering, 502 github_unavailable, and not asked again: dude cannot
+// know whether GitHub acted.
+func TestUpdateBranchGitHubNotAnsweringIsGitHubUnavailable(t *testing.T) {
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.UpdateDisconnect = true })
+	w.wantUpdateBranch(http.StatusBadGateway, "github_unavailable",
+		"Updating the branch: GitHub did not answer; try again in a minute")
+	if n := w.githubActed("update-branch"); n != 1 {
+		t.Errorf("GitHub asked %d times, want 1 (no retry)", n)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update GitHub did not answer", n)
+	}
+}
+
+// A refusal is GitHub's answer, not its failure: still 409 github_refused
+// in GitHub's words, and not asked again.
+func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {
+	w := updateBranchWorld(t, func(s *fakegithub.Server) { s.Conflicting = map[int]bool{1: true} })
+	w.wantUpdateBranch(http.StatusConflict, "github_refused",
+		"GitHub would not update the branch: merge conflict between base and head")
+	if n := w.githubActed("update-branch"); n != 1 {
+		t.Errorf("GitHub asked %d times, want 1", n)
 	}
 }

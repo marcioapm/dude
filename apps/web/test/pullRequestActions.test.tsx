@@ -94,6 +94,29 @@ describe("resolving conflicts", () => {
     await unmount();
   });
 
+  test("Update branch that GitHub failed shows the server's words and can be pressed again", async () => {
+    const { ApiError } = await import("../src/api/client.ts");
+    const { mount, click, settle } = await import("./dom.ts");
+    const behind = pr({ mergeable: "behind", behindBy: 160 });
+    const said = "Updating the branch: GitHub failed (500); try again in a minute";
+    const client = { updatePullRequestBranch: () => Promise.reject(new ApiError(502, "github_unavailable", said)) } as unknown as ApiClient;
+    const { container, unmount } = await mount(
+      <PullRequestActions client={client} pr={behind} defaultMethod="squash" onChanged={() => {}}>
+        {({ facts, note }) => <div>{facts.base}{note}</div>}
+      </PullRequestActions>,
+    );
+    await click(container.querySelector('[data-testid="pr-update-branch"]')!);
+    await settle();
+    const problem = container.querySelector('[data-testid="pr-problem"]');
+    expect(problem?.textContent ?? "no problem shown").toBe(said);
+    expect(problem?.getAttribute("role")).toBe("alert");
+    expect(container.textContent).not.toContain("internal error");
+    const again = container.querySelector<HTMLButtonElement>('[data-testid="pr-update-branch"]')!;
+    expect(again.disabled).toBe(false);
+    expect(again.textContent).toBe("Update branch");
+    await unmount();
+  });
+
   test("asks the workflow once, disabled while asking, and reads the pull request back", async () => {
     const { click, settle } = await import("./dom.ts");
     let release!: () => void;
