@@ -222,6 +222,11 @@ def test_a_tasks_files_open_in_a_viewer_with_their_versions(
     page.goto(f"{web_url}#/task/{task['id']}")
     page.get_by_role("tab", name="Files").click()
     files = page.get_by_test_id("files")
+    # One Run saved them all: one group, under its label alone, nothing superseded.
+    expect(files.get_by_test_id("file-group")).to_have_count(1)
+    expect(files.get_by_test_id("file-group")).to_have_attribute("data-run", run["id"])
+    expect(files.get_by_test_id("file-group").get_by_role("heading", name="Implement", exact=True)).to_be_visible()
+    expect(files.get_by_test_id("file-group-superseded")).to_have_count(0)
     expect(files.get_by_test_id("file-card")).to_have_count(1)
     expect(files.get_by_test_id("file-card")).to_contain_text("screenshot.png")
     expect(files.get_by_test_id("file-row")).to_have_count(2)

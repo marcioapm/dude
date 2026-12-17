@@ -15,7 +15,8 @@ import { dudeName } from "../src/DudeMark.tsx";
 import { ResetMachineConfirm } from "../src/screens/actions.tsx";
 import { ApiError } from "../src/api/client.ts";
 import { TaskScreen, activityLines, filterActivity, filterFindings } from "../src/screens/TaskScreen.tsx";
-import { filesOf, filterFiles, displayedFilesZip } from "../src/screens/FilesSection.tsx";
+import { filesOf, filterFiles, filterGroups, displayedFilesZip, groupsOf, headOf } from "../src/screens/FilesSection.tsx";
+import { groupTime } from "@dude/design-system/components";
 import type { Artifact, EscalationAction, Finding } from "../src/api/client.ts";
 import { RunScreen, type RunScreenProps } from "../src/screens/RunScreen.tsx";
 import { emit } from "../src/fixtures/client.ts";
@@ -52,6 +53,76 @@ describe("task rail filtering", () => {
     expect(Object.keys(entries)).toEqual(["notes/report.md"]);
     expect(new TextDecoder().decode(entries["notes/report.md"])).toBe("new");
     expect(files.length).toBe(2);
+  });
+
+  describe("files grouped by the Run that saved them", () => {
+    const run = (id: string, role: Run["role"], phase: Run["phase"], startedAt: string, baseRefs: Record<string, string> = {}) =>
+      ({ id, role, phase, category: null, kind: "agent", startedAt, createdAt: startedAt, baseRefs }) as unknown as Run;
+    const saved = (id: string, runId: string, name: string, role: string, phase: string, createdAt: string, contentType = "video/webm") =>
+      ({ id, runId, name, role, phase, contentType, sizeBytes: 3, version: 1, createdAt, description: "" }) as Artifact;
+    // ABS-49: tester 1 at 84a7be0 (4 mp4s), a reviewer's note, tester 2 at d09685b (other names, webm).
+    const runs = [
+      run("t1", "qa_browser", "test", "2026-12-16T13:08:00Z", { web: "84a7be0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+      run("r1", "reviewer", "review", "2026-12-16T14:00:00Z", { web: "84a7be0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+      run("t2", "qa_browser", "test", "2026-12-16T16:44:00Z", { web: "d09685bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }),
+    ];
+    const artifacts = [
+      ...[1, 2, 3, 4, 5, 6, 7].map((n) => saved(`t2-${n}`, "t2", `0${n}-flow.webm`, "qa_browser", "test", "2026-12-16T16:50:00Z")),
+      saved("note", "r1", "REVIEW.md", "reviewer", "review", "2026-12-16T14:10:00Z", "text/markdown"),
+      ...[1, 2, 3, 4].map((n) => saved(`t1-${n}`, "t1", `0${n}-scenario.mp4`, "qa_browser", "test", "2026-12-16T13:20:00Z", "video/mp4")),
+    ];
+
+    test("newest Run first; the earlier tester superseded by the later, the reviewer's note never", () => {
+      const groups = groupsOf(artifacts, runs);
+      expect(groups.map((g) => [g.key, g.label, g.head, g.files.length])).toEqual([
+        ["t2", "Test", "d09685b", 7], ["r1", "Review", "84a7be0", 1], ["t1", "Test", "84a7be0", 4],
+      ]);
+      expect(groups[0]!.supersededBy).toBeUndefined();
+      expect(groups[1]!.supersededBy).toBeUndefined();
+      expect(groups[2]!.supersededBy).toBe(`Test · ${groupTime("2026-12-16T16:44:00Z")}`);
+    });
+
+    test("a reviewer's later note supersedes nothing, and is not superseded by a later reviewer", () => {
+      const more = [...runs, run("r2", "reviewer", "review", "2026-12-16T17:00:00Z")];
+      const groups = groupsOf([...artifacts, saved("note2", "r2", "REVIEW.md", "reviewer", "review", "2026-12-16T17:05:00Z", "text/markdown")], more);
+      expect(groups.map((g) => [g.key, g.supersededBy ?? null])).toEqual([
+        ["r2", null], ["t2", null], ["r1", null], ["t1", `Test · ${groupTime("2026-12-16T16:44:00Z")}`],
+      ]);
+    });
+
+    test("one tester Run is one group, never superseded; a Run the page does not know is labelled from its files", () => {
+      const one = groupsOf(artifacts.filter((a) => a.runId === "t1"), []);
+      expect(one.map((g) => [g.key, g.label, g.head ?? null, g.supersededBy ?? null, g.at])).toEqual([["t1", "Test", null, null, "2026-12-16T13:20:00Z"]]);
+    });
+
+    test("headOf names each repository when a Run worked from several", () => {
+      expect(headOf(run("x", null, null, "", { web: "aaaaaaaaaa", api: "bbbbbbbbbb" }))).toBe("api bbbbbbb · web aaaaaaa");
+      expect(headOf(undefined)).toBeUndefined();
+    });
+
+    test("facets narrow each group, and a group left with nothing goes", () => {
+      const groups = filterGroups(groupsOf(artifacts, runs), ["documents"], []);
+      expect(groups.map((g) => g.key)).toEqual(["r1"]);
+    });
+
+    test("mounted: the older tester's group folds, marked, and opens with one click", async () => {
+      const client = new FixtureClient("a");
+      client.listArtifacts = async () => ({ artifacts });
+      client.artifactContent = async (id) => new Blob([id]);
+      const page = await taskPage(client, { tab: "files" });
+      const sections = await until(() => {
+        const found = [...page.querySelectorAll<HTMLElement>('[data-testid="file-group"]')];
+        return found.length > 0 ? found : null;
+      }, "file groups");
+      // The fixture task does not know these Runs: each is its own group, labelled from its files.
+      expect(sections.map((s) => s.dataset["run"])).toEqual(["t2", "r1", "t1"]);
+      const old = sections[2]!;
+      expect(old.dataset["superseded"]).toBe("true");
+      expect(old.querySelectorAll('[data-testid="file-card"]').length).toBe(0);
+      await click(old.querySelector<HTMLElement>('[data-testid="file-group-toggle"]')!);
+      expect(old.querySelectorAll('[data-testid="file-card"]').length).toBe(4);
+      expect(sections[1]!.dataset["superseded"]).toBeUndefined();
+    });
   });
 
   test("finding controls compose in the mounted tab and their base counts stay unchanged", async () => {
