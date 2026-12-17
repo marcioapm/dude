@@ -27,10 +27,6 @@ func clipCardText(text string, max int, escaped bool) string {
 	return prefix + "…"
 }
 
-// cardBlocks is a card as Block Kit: its bold header, its body (Markdown
-// as mrkdwn), its titled list with "+N more", its plain lines, its state,
-// its context line of facts, and its buttons (a link, or a choice with its
-// style and confirm dialog).
 func cardBlocks(c chat.Card) []any {
 	section := func(text string) any {
 		return map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": text}}

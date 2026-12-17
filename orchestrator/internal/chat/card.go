@@ -20,28 +20,20 @@ import (
 	"github.com/marciomartins/dude/orchestrator/internal/ledger"
 )
 
-// A task or epic dude filed from a mention is answered with a card: what
-// was filed and why, with Start, Edit in dude and Discard (Start the epic,
-// Open in dude and Discard on an epic's). A click comes back as
-// cardValuePrefix + verb + ":" + the request's id; the request names what
-// it made and the card's message (question_message_id, kept by deliver).
-// The card is edited in place as the task moves: started (from here, the
-// web or the CLI: the started notice edits it), stopped, discarded.
+// A click carries the request ID, which ties the action to the filed work
+// and the original reply's question_message_id.
 const (
 	cardValuePrefix = "card:"
 	cardStart       = "start"
 	cardDiscard     = "discard"
 	cardStop        = "stop"
 	cardStartEpic   = "start_epic"
-	// How much of a goal or description a card shows, and how many
-	// criteria: the rest is a click away in dude.
 	cardBodyMax     = 600
 	cardCriteriaMax = 5
 	cardItemMax     = 200
 	cardEpicTasks   = 10
 )
 
-// taskFacts is a task as its card says it.
 type taskFacts struct {
 	ID, Key, Title, Goal, ProjectKey, ProjectName, Epic string
 	OwnerID, OwnerName, Status, Resolution, ClosedBy    string
@@ -53,7 +45,6 @@ type taskFacts struct {
 	StartedAt time.Time
 }
 
-// cardState is where a task's card stands.
 type cardState int
 
 const (
@@ -80,7 +71,6 @@ const (
 		LEFT JOIN people cb ON cb.id = t.closed_by`
 )
 
-// loadTaskFacts reads the task as its card says it.
 func loadTaskFacts(ctx context.Context, tx pgx.Tx, taskID string) (taskFacts, error) {
 	var f taskFacts
 	var raw []byte
@@ -135,7 +125,6 @@ func goalOf(goal string) string {
 	return strings.TrimSpace(goal)
 }
 
-// startedLine is a card's state line once started: by whom and when.
 func startedLine(by string, at time.Time) string {
 	line := "▶ Started"
 	if by != "" {
@@ -160,10 +149,8 @@ func closedLine(resolution, by string) string {
 	return line
 }
 
-// endedWords are a started task's end, as its card adds it.
 var endedWords = map[string]string{"done": "done", "failed": "failed", "aborted": "stopped"}
 
-// endedWord is how a card says a task's end, false while it has not ended.
 func endedWord(status string) (string, bool) {
 	w, ok := endedWords[status]
 	return w, ok && delivery.Ended(status)
@@ -171,23 +158,17 @@ func endedWord(status string) (string, bool) {
 
 func cardValue(verb, request string) string { return cardValuePrefix + verb + ":" + request }
 
-// cardReply is a card with its plain words and its "Open in dude" link.
 func cardReply(text, page string, c *Card) Reply {
 	return Reply{Text: text, LinkURL: page, LinkLabel: "Open in dude", Card: c}
 }
 
-// closedCard is a closed task's or epic's card: its one line.
 func closedCard(line, page string) Reply { return cardReply(line, page, &Card{State: line}) }
 
-// discardButton is a card's Discard, asking first with title and text.
 func discardButton(request, title, text string) CardButton {
 	return CardButton{ID: "card_discard", Label: "Discard", Value: cardValue(cardDiscard, request), Style: "danger",
 		Confirm: &Confirm{Title: title, Text: text, Yes: "Discard", No: "Cancel"}}
 }
 
-// taskCard is the task's card as it stands: in the Backlog, its goal,
-// criteria, facts and Start, Edit in dude and Discard; started, its state
-// with Open in dude and (while in progress) Stop; closed, one line.
 // confidence is the routing's, shown on a new card.
 func (s *Service) taskCard(f taskFacts, request, slug string, confidence *float64) Reply {
 	page := s.link(slug, "task/"+url.PathEscape(f.ID))
@@ -239,7 +220,6 @@ func (s *Service) taskCard(f taskFacts, request, slug string, confidence *float6
 	return cardReply(fmt.Sprintf("Filed %s %s in Backlog", f.Key, f.Title), page, c)
 }
 
-// epicTaskFacts is one of an epic's tasks as its card says it.
 type epicTaskFacts struct {
 	ID, Key, Title, Status, Resolution, OwnerID, OwnerName, ClosedBy string
 	Live                                                             bool
@@ -252,7 +232,6 @@ func (t epicTaskFacts) facts() taskFacts {
 	return taskFacts{ID: t.ID, Status: t.Status, Resolution: t.Resolution, Live: t.Live}
 }
 
-// epicFacts is an epic as its card says it.
 type epicFacts struct {
 	ID, Title, Description, ProjectKey string
 	Tasks                              []epicTaskFacts
@@ -313,9 +292,6 @@ func (f epicFacts) state() cardState {
 	return cardBacklog
 }
 
-// epicCard is the epic's card as it stands: in the Backlog, a line per task
-// (ready to start, or after its blockers) with Start the epic, Open in dude
-// and Discard; started, its state and where each task is; discarded, one line.
 func (s *Service) epicCard(f epicFacts, request, slug string) Reply {
 	page := s.link(slug, "epic/"+url.PathEscape(f.ID))
 	state := f.state()
@@ -349,7 +325,6 @@ func (s *Service) epicCard(f epicFacts, request, slug string) Reply {
 	return cardReply(fmt.Sprintf("Opened epic %s › %s with %d tasks in Backlog", f.ProjectKey, f.Title, len(f.Tasks)), page, c)
 }
 
-// epicTaskWords is where one of an epic's tasks stands, on its card.
 func epicTaskWords(t epicTaskFacts, epic cardState) string {
 	f := t.facts()
 	switch f.state() {
@@ -386,20 +361,13 @@ func (r cardRef) matchesCardLocation(m Mention, in Interaction) bool {
 // errCardRefused rolls a click's transaction back once its refusal is known.
 var errCardRefused = errors.New("the card's action was refused")
 
-// staleCard is the reply to a click dude can't resolve: most often a card
-// whose request was let go after requestsKept. Every card with an action
-// button also has an "Edit in dude" or "Open in dude" link (taskCard,
-// epicCard), which never stops working.
+// staleCard also covers requests reaped after requestsKept; the links still work.
 var staleCard = fmt.Sprintf(`This card's buttons stop working after %d days. Use its "Edit in dude" or "Open in dude" link to open it in dude.`,
 	int(requestsKept.Hours()/24))
 
-// cardClick is a click on a card's Start, Stop, Discard or Start the epic.
-// Only the task's owner (every task's an epic click acts on) or an admin
-// may: anyone else is told privately and nothing changes. A refusal (the
-// start's own words) is said privately too, the card unchanged. A click on
-// what moved already (a double click, a start from dude) changes nothing
-// and shows the card as it stands: a retried click is deduplicated by its
-// delivery, and clicks of one thread are handled one at a time.
+// cardClick checks the request in its org, provider workspace and conversation,
+// then checks the clicker's current org role and ownership. Refusals are private.
+// A retried click is deduplicated by its delivery; one thread's clicks run one at a time.
 func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Interaction) error {
 	verb, reqID, _ := strings.Cut(strings.TrimPrefix(in.Value, cardValuePrefix), ":")
 	providerID := p.Info().ID
@@ -412,8 +380,7 @@ func (s *Service) cardClick(ctx context.Context, d claimed, p Provider, in Inter
 		started   bool
 		refused   error
 		closures  []delivery.Closed
-		// An epic's Discard: the tasks to close, each in its own
-		// transaction once this one has checked the click.
+		// Close these after the click transaction commits, one task per transaction.
 		discard []epicTaskFacts
 	)
 	private := func(text string) error {
@@ -525,8 +492,6 @@ func actionRefusal(err error) (string, bool) {
 	return "", false
 }
 
-// onlyOwner is the refusal of a click by someone who is neither the owner
-// nor an admin.
 func onlyOwner(owner, verb string) string {
 	who := "the owner"
 	if f := strings.Fields(owner); len(f) > 0 {
@@ -546,7 +511,6 @@ func (a asker) actor() delivery.Actor {
 	return delivery.Actor{ActorType: "person", ActorID: a.Person, Person: a.Person, Name: a.Name}
 }
 
-// errNoStarter is a card's start with no Starter configured.
 var errNoStarter = errors.New("chat: no starter to start a task with")
 
 // startTx starts the task as the web's Deliver does (LoadDelivery, StartTx).
@@ -558,9 +522,6 @@ func (s *Service) startTx(ctx context.Context, tx pgx.Tx, org, taskID string, wh
 	return err
 }
 
-// taskAction does a task card's click in tx: Start as the web's Start
-// does (StartTx, Deliver), Discard as its Close (Won't do), Stop as its
-// Stop. A task that moved already is left as it is.
 func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb string, who asker, admin bool) (bool, []delivery.Closed, string, error) {
 	f, err := loadTaskFacts(ctx, tx, taskID)
 	if db.IsNotFound(err) {
@@ -596,7 +557,6 @@ func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb s
 		case f.state() == cardBacklog:
 			return false, nil, f.Key + " hasn't started: there is nothing to stop.", nil
 		case f.state() == cardClosed || delivery.Ended(f.Status):
-			// Stopped or ended already: the card shows it.
 			return false, nil, "", nil
 		}
 		why := "a person stopped the task"
@@ -612,12 +572,8 @@ func (s *Service) taskAction(ctx context.Context, tx pgx.Tx, org, taskID, verb s
 	return false, nil, "", nil
 }
 
-// epicAction does an epic card's click in tx. Start the epic starts every
-// task not started with no open blocker now (StartTx, Deliver) and sets
-// every other to start when unblocked (Deliver), atomically; Discard only
-// checks here and returns the tasks to close (discardEach closes each in a
-// transaction of its own). Each task it acts on must be the person's,
-// unless they are an admin.
+// epicAction starts ready tasks and sets blocked ones to start later, atomically.
+// Discard only selects tasks here; discardEach closes them after this tx.
 func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb string, who asker, admin bool) (bool, []epicTaskFacts, string, error) {
 	f, err := loadEpicFacts(ctx, tx, epicID)
 	if db.IsNotFound(err) {
@@ -692,12 +648,8 @@ func (s *Service) epicAction(ctx context.Context, tx pgx.Tx, org, epicID, verb s
 	return false, nil, "", nil
 }
 
-// discardEach closes each of an epic's tasks as Won't do, in the order
-// given (by number, as loadEpicFacts reads them), each in a transaction
-// of its own (discardOne). One that is not closed does not stop the
-// others. It returns what was closed, why each other was not ("KEY:
-// reason"), and how many it tried (a task closed meanwhile by someone else
-// is not counted).
+// discardEach closes tasks in number order, each in its own transaction.
+// A refusal does not stop the rest; tasks closed meanwhile are not counted as tried.
 func (s *Service) discardEach(ctx context.Context, org string, tasks []epicTaskFacts, who asker) ([]delivery.Closed, []string, int) {
 	var (
 		closed []delivery.Closed
@@ -812,7 +764,6 @@ func spliced(refusal string) string {
 	return string(unicode.ToLower(first)) + refusal[size:]
 }
 
-// updateCard edits the card to say where its task or epic stands now.
 func (s *Service) updateCard(ctx context.Context, org string, p Provider, inst Installation, ref cardRef, slug string) error {
 	if ref.Message == "" {
 		return nil
