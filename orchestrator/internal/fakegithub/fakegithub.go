@@ -104,6 +104,9 @@ type Server struct {
 	Unresolved map[int]int
 	// Update-branch and merge requests received, by pull request.
 	Updates, Merges []int
+	// The expected_head_sha each update-branch request carried, in order
+	// ("" when it carried none).
+	UpdateHeads []string
 	// Check runs asked to run again: through the checks API, and Actions
 	// jobs through the Actions API (each failed job of a workflow run
 	// re-run); the workflow runs re-run.
@@ -943,12 +946,20 @@ func (s *Server) Handler() http.Handler {
 		if p == nil {
 			return
 		}
+		var in struct {
+			ExpectedHeadSHA string `json:"expected_head_sha"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
 		s.mu.Lock()
 		conflicting, down, failing := s.Conflicting[p.Number], s.UpdateDown, s.UpdateFailures > 0
 		if failing {
 			s.UpdateFailures--
 		}
 		s.Updates = append(s.Updates, p.Number)
+		s.UpdateHeads = append(s.UpdateHeads, in.ExpectedHeadSHA)
 		s.mu.Unlock()
 		if down {
 			fail(w, 502, "Server Error")
@@ -960,13 +971,6 @@ func (s *Server) Handler() http.Handler {
 		}
 		if conflicting {
 			fail(w, 422, "merge conflict between base and head")
-			return
-		}
-		var in struct {
-			ExpectedHeadSHA string `json:"expected_head_sha"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			fail(w, 400, err.Error())
 			return
 		}
 		head := s.SHA(p.Head)

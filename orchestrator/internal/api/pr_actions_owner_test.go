@@ -275,6 +275,17 @@ func TestPullRequestActionsOnAnUnownedTaskAreTheAdmins(t *testing.T) {
 	}
 }
 
+// prHead is the pull request's head as dude last read it: the head an
+// Update branch pins.
+func (w *prActionWorld) prHead() string {
+	w.t.Helper()
+	var head string
+	if err := w.owner.QueryRow(context.Background(), `SELECT head_sha FROM pull_requests WHERE id = 'pr_one'`).Scan(&head); err != nil {
+		w.t.Fatal(err)
+	}
+	return head
+}
+
 // quickRetry makes Update branch's wait before asking again short.
 func quickRetry(t *testing.T) {
 	was := updateBranchRetryWait
@@ -288,12 +299,20 @@ func TestUpdateBranchAsksAgainOnceWhenGitHubFails(t *testing.T) {
 	quickRetry(t)
 	w := newPRActionWorld(t)
 	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures = 1 })
+	head := w.prHead()
 	if code, errCode, msg := w.act("per_owner", "update-branch", `{}`); code != http.StatusOK {
 		t.Fatalf("%d %s %q, want 200", code, errCode, msg)
 	}
 	if n := w.githubActed("update-branch"); n != 2 {
 		t.Errorf("GitHub asked %d times, want 2 (one retry)", n)
 	}
+	// Both asks pin the head dude read: a retry without it could merge
+	// into a branch someone moved meanwhile.
+	w.gh.Set(func(s *fakegithub.Server) {
+		if len(s.UpdateHeads) != 2 || head == "" || s.UpdateHeads[0] != head || s.UpdateHeads[1] != head {
+			t.Errorf("expected heads %q, want both %q", s.UpdateHeads, head)
+		}
+	})
 	if n := w.actions(); n != 1 {
 		t.Errorf("%d actions recorded, want 1", n)
 	}
