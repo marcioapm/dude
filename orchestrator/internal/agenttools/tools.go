@@ -1,6 +1,7 @@
 package agenttools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -179,15 +180,13 @@ func childBaseEvidence(c Caller) delivery.ChildBaseEvidence {
 	return evidence
 }
 
+// The preread keys default as their handlers default them.
 func prereadStartAgentBases(ctx context.Context, c Caller, args json.RawMessage) any {
 	var in startAgentIn
 	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil {
 		return nil
 	}
-	if in.Key == "" {
-		in.Key = "tool:" + c.CallID
-	}
-	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), in.Key, false)
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), cmp.Or(in.Key, "tool:"+c.CallID), false)
 }
 
 func prereadVerifyBases(ctx context.Context, c Caller, args json.RawMessage) any {
@@ -195,10 +194,7 @@ func prereadVerifyBases(ctx context.Context, c Caller, args json.RawMessage) any
 	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil || strings.TrimSpace(in.Commit) != "" {
 		return nil
 	}
-	if in.Key == "" {
-		in.Key = "verify:" + c.CallID
-	}
-	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), in.Key, false)
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), cmp.Or(in.Key, "verify:"+c.CallID), false)
 }
 
 var verifyNext = delivery.MustText("results/verify").Render(nil)

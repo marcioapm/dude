@@ -1,6 +1,7 @@
 package agenttools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 
@@ -22,10 +23,7 @@ func prereadCohortBases(ctx context.Context, c Caller, args json.RawMessage) any
 	if c.Role != delivery.RoleConductor || json.Unmarshal(args, &in) != nil || len(in.Runs) < 1 || len(in.Runs) > delivery.CohortMaxMembers {
 		return nil
 	}
-	if in.Key == "" {
-		in.Key = "tool:" + c.CallID
-	}
-	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), in.Key, true)
+	return delivery.PrereadChildBases(ctx, c.env.db, c.env.forges, c.run(), cmp.Or(in.Key, "tool:"+c.CallID), true)
 }
 
 func startAgents(ctx context.Context, tx pgx.Tx, c Caller, in startAgentsIn) (startAgentsOut, error) {
