@@ -157,7 +157,7 @@ type verifyOut struct {
 
 // verify (capabilities.Verify) starts a verifier: start_agent's report-only
 // child, publishing off, with a brief to run the checks on one commit
-// (delivery.VerifyStart). Its result wakes the caller with each command's
+// (delivery.StartVerifyTx). Its result wakes the caller with each command's
 // exit code and output.
 func verify(ctx context.Context, tx pgx.Tx, c Caller, in verifyIn) (verifyOut, error) {
 	key := in.Key
