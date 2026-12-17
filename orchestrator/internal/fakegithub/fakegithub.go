@@ -122,6 +122,9 @@ type Server struct {
 	PermissionRefused bool
 	// Update-branch requests fail as GitHub does when it is down.
 	UpdateDown bool
+	// The next this many update-branch requests answer 500, as GitHub
+	// does when it fails one, then they go through.
+	UpdateFailures int
 	// The check-runs listing refuses, as for a fine-grained token.
 	CheckRunsForbidden bool
 	// When set, the check-runs listing answers 403 with this message and
@@ -941,11 +944,18 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.mu.Lock()
-		conflicting, down := s.Conflicting[p.Number], s.UpdateDown
+		conflicting, down, failing := s.Conflicting[p.Number], s.UpdateDown, s.UpdateFailures > 0
+		if failing {
+			s.UpdateFailures--
+		}
 		s.Updates = append(s.Updates, p.Number)
 		s.mu.Unlock()
 		if down {
 			fail(w, 502, "Server Error")
+			return
+		}
+		if failing {
+			fail(w, 500, "Server Error")
 			return
 		}
 		if conflicting {

@@ -1,15 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -31,6 +33,26 @@ type prActionWorld struct {
 	org   string
 	gh    *fakegithub.Server
 	h     http.Handler
+	// What the server logged.
+	log syncBuffer
+}
+
+// syncBuffer is a buffer the server's log may write while a test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newPRActionWorld(t *testing.T) *prActionWorld {
@@ -69,7 +91,7 @@ func newPRActionWorld(t *testing.T) *prActionWorld {
 		org, number, w.gh.SHA("topic"))
 	srv := httptest.NewServer(w.gh.Handler())
 	t.Cleanup(srv.Close)
-	s := &Server{DB: app, Token: "svc", Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	s := &Server{DB: app, Token: "svc", Log: slog.New(slog.NewTextHandler(&w.log, nil)),
 		Forges: oneForge{forge.NewGitHub(forge.Credential{APIBaseURL: srv.URL})}}
 	w.h = s.Handler()
 	return w
@@ -250,5 +272,67 @@ func TestPullRequestActionsOnAnUnownedTaskAreTheAdmins(t *testing.T) {
 	}
 	if asked := w.githubActed("reviewers"); asked != 1 {
 		t.Errorf("GitHub asked for reviews %d times, want 1", asked)
+	}
+}
+
+// quickRetry makes Update branch's wait before asking again short.
+func quickRetry(t *testing.T) {
+	was := updateBranchRetryWait
+	updateBranchRetryWait = 10 * time.Millisecond
+	t.Cleanup(func() { updateBranchRetryWait = was })
+}
+
+// GitHub failing an Update branch once (500) is asked again, once, and the
+// person sees it done (2026-12-17, absmartly/abs#6039).
+func TestUpdateBranchAsksAgainOnceWhenGitHubFails(t *testing.T) {
+	quickRetry(t)
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures = 1 })
+	if code, errCode, msg := w.act("per_owner", "update-branch", `{}`); code != http.StatusOK {
+		t.Fatalf("%d %s %q, want 200", code, errCode, msg)
+	}
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry)", n)
+	}
+	if n := w.actions(); n != 1 {
+		t.Errorf("%d actions recorded, want 1", n)
+	}
+}
+
+// GitHub failing it twice is GitHub's failure, said so: 502
+// github_unavailable, not an internal error, and nothing more is asked.
+func TestUpdateBranchGitHubFailingTwiceIsGitHubUnavailable(t *testing.T) {
+	quickRetry(t)
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) { s.UpdateFailures = 5 })
+	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
+	want := "Updating the branch: GitHub failed (500); try again in a minute"
+	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
+		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
+	}
+	if n := w.githubActed("update-branch"); n != 2 {
+		t.Errorf("GitHub asked %d times, want 2 (one retry, no more)", n)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update GitHub failed", n)
+	}
+	if log := w.log.String(); strings.Contains(log, "internal request failed") {
+		t.Errorf("logged as internal: %s", log)
+	}
+}
+
+// A refusal is GitHub's answer, not its failure: still 409 github_refused
+// in GitHub's words, and not asked again.
+func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {
+	quickRetry(t)
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) { s.Conflicting = map[int]bool{1: true} })
+	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
+	want := "GitHub would not update the branch: merge conflict between base and head"
+	if code != http.StatusConflict || errCode != "github_refused" || msg != want {
+		t.Errorf("%d %s %q, want 409 github_refused %q", code, errCode, msg, want)
+	}
+	if n := w.githubActed("update-branch"); n != 1 {
+		t.Errorf("GitHub asked %d times, want 1", n)
 	}
 }
