@@ -94,20 +94,24 @@ const roundEnd = `(r.base_refs || COALESCE((SELECT jsonb_object_agg(h.key, h.val
 // nil for none.
 func (s *Store) PreviousRound(ctx context.Context, org, taskID string, attempt int, phase, category string) (*Predecessor, error) {
 	var p *Predecessor
-	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
-		var found Predecessor
-		err := tx.QueryRow(ctx, `SELECT r.id, `+roundEnd+` FROM runs r
-			WHERE r.task_id = $1 AND r.attempt = COALESCE(NULLIF($2, 0), (SELECT max(attempt) FROM runs WHERE task_id = $1), 1)
-			  AND r.phase = ANY($3::run_phase[]) AND r.category IS NOT DISTINCT FROM $4 AND r.status = 'completed'
-			  AND r.replaced_by IS NULL AND r.source_kind IS NULL AND `+notIntegration+`
-			ORDER BY r.ended_at DESC, r.id DESC LIMIT 1`, taskID, attempt, goesOnFrom[phase], db.Nullable(category)).Scan(&found.ID, &found.BaseRefs)
-		if db.IsNotFound(err) {
-			return nil
-		}
-		p = &found
+	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) (err error) {
+		p, err = previousRoundTx(ctx, tx, taskID, attempt, phase, category)
 		return err
 	})
 	return p, err
+}
+
+func previousRoundTx(ctx context.Context, tx pgx.Tx, taskID string, attempt int, phase, category string) (*Predecessor, error) {
+	var found Predecessor
+	err := tx.QueryRow(ctx, `SELECT r.id, `+roundEnd+` FROM runs r
+		WHERE r.task_id = $1 AND r.attempt = COALESCE(NULLIF($2, 0), (SELECT max(attempt) FROM runs WHERE task_id = $1), 1)
+		  AND r.phase = ANY($3::run_phase[]) AND r.category IS NOT DISTINCT FROM $4 AND r.status = 'completed'
+		  AND r.replaced_by IS NULL AND r.source_kind IS NULL AND `+notIntegration+`
+		ORDER BY r.ended_at DESC, r.id DESC LIMIT 1`, taskID, attempt, goesOnFrom[phase], db.Nullable(category)).Scan(&found.ID, &found.BaseRefs)
+	if db.IsNotFound(err) {
+		return nil, nil
+	}
+	return &found, err
 }
 
 // RoundDelta is what changed from the predecessor's checkouts to heads,

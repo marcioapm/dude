@@ -300,25 +300,31 @@ type StoredVerdict struct {
 }
 
 func (s *Store) gateInput(ctx context.Context, org string, st *State, runID string) (gateInput, error) {
-	in := gateInput{RunID: runID}
-	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT criterion, text, status, COALESCE(decision, ''), observed FROM acceptance_verdicts
-			WHERE run_id = $1 ORDER BY criterion`, runID)
-		if err != nil {
-			return err
-		}
-		if in.Verdicts, err = pgx.CollectRows(rows, pgx.RowToStructByPos[StoredVerdict]); err != nil {
-			return err
-		}
-		rows, err = tx.Query(ctx, `SELECT id, severity::text, title, run_id FROM review_findings
-			WHERE task_id = $1 AND status = 'open' AND `+thisAttempt+` AND NOT `+fromReview+` ORDER BY created_at`,
-			st.TaskID, st.Attempt)
-		if err != nil {
-			return err
-		}
-		in.Findings, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestFinding])
+	var in gateInput
+	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) (err error) {
+		in, err = gateInputTx(ctx, tx, st, runID)
 		return err
 	})
+	return in, err
+}
+
+func gateInputTx(ctx context.Context, tx pgx.Tx, st *State, runID string) (gateInput, error) {
+	in := gateInput{RunID: runID}
+	rows, err := tx.Query(ctx, `SELECT criterion, text, status, COALESCE(decision, ''), observed FROM acceptance_verdicts
+		WHERE run_id = $1 ORDER BY criterion`, runID)
+	if err != nil {
+		return in, err
+	}
+	if in.Verdicts, err = pgx.CollectRows(rows, pgx.RowToStructByPos[StoredVerdict]); err != nil {
+		return in, err
+	}
+	rows, err = tx.Query(ctx, `SELECT id, severity::text, title, run_id FROM review_findings
+		WHERE task_id = $1 AND status = 'open' AND `+thisAttempt+` AND NOT `+fromReview+` ORDER BY created_at`,
+		st.TaskID, st.Attempt)
+	if err != nil {
+		return in, err
+	}
+	in.Findings, err = pgx.CollectRows(rows, pgx.RowToStructByPos[TestFinding])
 	return in, err
 }
 

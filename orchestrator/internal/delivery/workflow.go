@@ -280,6 +280,8 @@ type State struct {
 	// The step read an answer authorizing the gate: its transition records
 	// it (recheck). Never persisted.
 	authorizeGate bool
+	// A measured disjoint merge, proposed for the transition to recheck.
+	carryGate bool
 	// The step carried out accept on conductor_unavailable: its transition
 	// takes the decision by Deliver's defaults, said as accepted, unless
 	// the row says the conductor decides by then (acceptAtCommitTx). Never

@@ -600,6 +600,9 @@ func TestDudesBaseMergeBeforeThePullRequestIsNotTheNextRoundsChange(t *testing.T
 		t.Fatalf("%d merges of the base before the pull request, want 1\n%s", n, w.describeRuns())
 	}
 	merge := w.str(`SELECT payload->>'head' FROM events WHERE task_id = $1 AND payload->>'action' = 'merge-base'`, task)
+	if review.Head != merge {
+		t.Fatalf("review ran at %s, want merge %s", review.Head, merge)
+	}
 	w.notMainsChange(review, merge)
 }
 
