@@ -108,12 +108,14 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 	var raw []byte
 	var open bool
 	var endedBy, conductor string
-	var deadline time.Time
-	err = tx.QueryRow(ctx, `SELECT w.conditions, w.ended_at IS NULL, COALESCE(w.ended_by, ''), w.deadline_at, w.conductor_run_id
+	var deadline, since time.Time
+	err = tx.QueryRow(ctx, `SELECT w.conditions, w.ended_at IS NULL, COALESCE(w.ended_by, ''), w.deadline_at, w.conductor_run_id,
+		COALESCE(w.ended_at, w.created_at)
 		FROM conductor_waits w JOIN runs r ON r.id = w.conductor_run_id
 		WHERE w.task_id = $1 AND `+LiveConductor+`
 		  AND EXISTS (SELECT 1 FROM jsonb_array_elements(w.conditions) c WHERE c ? 'escalation')
-		ORDER BY (w.ended_at IS NULL) DESC, w.created_at DESC, w.id DESC LIMIT 1`, taskID).Scan(&raw, &open, &endedBy, &deadline, &conductor)
+		ORDER BY (w.ended_at IS NULL) DESC, w.created_at DESC, w.id DESC LIMIT 1`, taskID).
+		Scan(&raw, &open, &endedBy, &deadline, &conductor, &since)
 	if db.IsNotFound(err) {
 		return until, false, nil
 	}
@@ -148,9 +150,7 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 			running = true
 			continue
 		}
-		if ended, err := r.endedAt(ctx, tx); err != nil {
-			return until, false, err
-		} else if ended.After(last) {
+		if ended := r.endedOr(since); ended.After(last) {
 			last = ended
 		}
 	}
@@ -180,15 +180,15 @@ type currentRun struct {
 	ended                     *time.Time
 }
 
-// endedAt is when the terminal Run ended.
-func (r currentRun) endedAt(ctx context.Context, tx pgx.Tx) (time.Time, error) {
+// endedOr is when the terminal Run ended. One with no end recorded is
+// given fallback, its linked wait's end (or its opening while the wait is
+// open; runs keeps no update time): never now(), which would restart the
+// window on every look.
+func (r currentRun) endedOr(fallback time.Time) time.Time {
 	if r.ended != nil {
-		return *r.ended, nil
+		return *r.ended
 	}
-	// Ended with no time recorded: from now, the most it can be.
-	var at time.Time
-	err := tx.QueryRow(ctx, `SELECT now()`).Scan(&at)
-	return at, err
+	return fallback
 }
 
 // currentRunTx is the Run id is now, following its restarts (replaced_by),

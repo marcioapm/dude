@@ -248,6 +248,41 @@ func TestAReCheckEndedBeforeTheSweepStillGetsItsWindow(t *testing.T) {
 	w.mustHandOver("ended 16 minutes ago, unswept")
 }
 
+// 3b. m5: a re-check ended with no ended_at counts from its linked wait's
+// end (or opening while open), never from now: a forced NULL does not keep
+// the window open for ever.
+func TestAReCheckEndedWithNoEndTimeCountsFromItsWait(t *testing.T) {
+	for _, swept := range []bool{true, false} {
+		t.Run(map[bool]string{true: "wait held", false: "wait open"}[swept], func(t *testing.T) {
+			w := newRecheckWorld(t, ConductorAnswerWait+time.Minute)
+			id := w.mustWait("tool:c1", true, "4h", "run_qa")
+			w.exec(t, `UPDATE runs SET status = 'completed', ended_at = NULL WHERE id = 'run_qa'`)
+			if swept && !w.sweep(id) {
+				t.Fatal("the wait did not hold on the re-check's end")
+			}
+			back := func(ago string) {
+				w.exec(t, `UPDATE conductor_waits SET created_at = now() - $3::interval,
+					ended_at = CASE WHEN ended_at IS NULL THEN NULL ELSE now() - $3::interval END WHERE id = $2 AND organization_id = $1`, id, ago)
+			}
+			back("5 minutes")
+			w.mustHold("5 minutes after the wait's end")
+			back("16 minutes")
+			w.mustHandOver("16 minutes after, its end time still NULL")
+		})
+	}
+}
+
+func TestEndedOrFallsBackNeverToNow(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	fb := at.Add(-time.Hour)
+	if got := (currentRun{status: "completed", ended: &at}).endedOr(fb); !got.Equal(at) {
+		t.Fatalf("recorded end: %v", got)
+	}
+	if got := (currentRun{status: "completed"}).endedOr(fb); !got.Equal(fb) {
+		t.Fatalf("NULL end: %v, want the fallback %v", got, fb)
+	}
+}
+
 // 4. Only a linked wait holds, and only by the Runs it names.
 func TestOnlyTheLinkedWaitsOwnRunsHold(t *testing.T) {
 	t.Run("unlinked", func(t *testing.T) {
