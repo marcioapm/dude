@@ -11,15 +11,13 @@ import (
 )
 
 // RecheckAnswerWait is how long the conductor has to decide an escalation
-// it holds once every Run its linked re-check wait names has ended (wait_for
-// with escalation), counted from the latest of their ends. The owner chose
-// it apart from ConductorAnswerWait, which still bounds everything else.
+// it holds once every Run of its linked re-check has ended, counted from
+// the latest end. The owner chose it apart from ConductorAnswerWait.
 const RecheckAnswerWait = 15 * time.Minute
 
-// holdRecheck bounds how long decide sleeps while a re-check holds the
-// escalation: the wait's end nudges decide at once (nudgeRecheckedTx), but
-// that nudge skips a delivery row another transaction holds, so decide
-// also looks again this often.
+// holdRecheck is how often decide looks again while a re-check holds: the
+// wait's end nudges decide (nudgeRecheckedTx), but the nudge skips a
+// locked delivery row.
 const holdRecheck = time.Minute
 
 // recheckOf is an escalation's identity, as a linked wait records it: its
@@ -38,12 +36,11 @@ func terminalRun(status string) bool {
 	return status == "completed" || status == "failed" || status == "aborted"
 }
 
-// linkRecheckTx is wait_for's escalation: true, in its transaction (after
-// liveConductor took the Chat lock): the task's delivery must have an open
-// escalation its conductor holds, and every Run the wait's runsEnded names
-// must be, as restarted now (replaced_by), a Run of this task this
-// conductor started, at least one of them not ended. Each runsEnded
-// condition is marked with the escalation's identity.
+// linkRecheckTx is wait_for's escalation: true, run after liveConductor
+// took the Chat lock. It refuses unless the conductor holds the task's open
+// escalation and every runsEnded Run, as restarted now, is one this
+// conductor started on this task, at least one still running; then it
+// marks each runsEnded condition with the escalation's identity.
 func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond) error {
 	d, err := ReadDelivery(ctx, tx, ref.TaskID)
 	if err != nil {
@@ -56,51 +53,43 @@ func linkRecheckTx(ctx context.Context, tx pgx.Tx, ref RunRef, conds []waitCond)
 	if e == nil || e.Decided != nil || e.HeldBy() != HolderConductor || e.RaisedAt == nil {
 		return refuseText(rWaitEscalationNotHeld)
 	}
-	var runs []string
-	for _, c := range conds {
-		if c.Kind == condRunsEnded {
-			runs = append(runs, c.Runs...)
-		}
-	}
+	of := &recheckOf{Reason: e.Reason, RaisedAt: e.RaisedAt.UTC()}
 	running := false
-	for _, id := range runs {
-		r, err := currentRunTx(ctx, tx, id)
-		if db.IsNotFound(err) {
-			return refuseText(rWaitEscalationNoRunningChild)
+	for i := range conds {
+		if conds[i].Kind != condRunsEnded {
+			continue
 		}
-		if err != nil {
-			return err
+		for _, id := range conds[i].Runs {
+			r, err := currentRunTx(ctx, tx, id)
+			if db.IsNotFound(err) {
+				return refuseText(rWaitEscalationNoRunningChild)
+			}
+			if err != nil {
+				return err
+			}
+			if r.taskID != ref.TaskID || r.conductor != ref.RunID {
+				return refuseText(rWaitEscalationNoRunningChild)
+			}
+			running = running || !terminalRun(r.status)
 		}
-		if r.taskID != ref.TaskID || r.conductor != ref.RunID {
-			return refuseText(rWaitEscalationNoRunningChild)
-		}
-		running = running || !terminalRun(r.status)
+		conds[i].Escalation = of
 	}
 	if !running {
 		return refuseText(rWaitEscalationNoRunningChild)
 	}
-	of := &recheckOf{Reason: e.Reason, RaisedAt: e.RaisedAt.UTC()}
-	for i := range conds {
-		if conds[i].Kind == condRunsEnded {
-			conds[i].Escalation = of
-		}
-	}
 	return nil
 }
 
-// recheckHoldTx is how long a re-check the conductor linked to e (wait_for
-// with escalation) keeps e from the person; ok false when none does. Only
-// the live conductor's latest linked wait counts (the open one first,
-// whenever it was created; a newer linked wait supersedes it), and only
-// while it is open or ended as held: an unlinked wait opened after it ended
-// as held leaves its window standing, while one replaced, ended by its
-// deadline or by its conductor, or linked to another escalation holds
-// nothing. Only Runs of the wait's
-// conductor count. While the wait is open and a Run it names has not ended
-// (read from runs, following restarts), it holds until the wait's
-// deadline; once all of them ended (the wait open, or ended as held), the
-// conductor has RecheckAnswerWait from the latest end. Both are capped at
-// WaitMaxDeadline from the raise. Reads only.
+// recheckHoldTx is until when the conductor's re-check linked to e keeps e
+// from the person; ok false when none does. Reads only.
+//
+// Only the live conductor's latest linked wait counts, the open one first:
+// it holds while open, or after it ended as held (an unlinked wait opened
+// since leaves that window standing). Replaced, ended by deadline or by its
+// conductor, or linked to another escalation, it holds nothing. Only Runs
+// of the wait's conductor count: while one runs and the wait is open, it
+// holds to the wait's deadline; once all ended, RecheckAnswerWait from the
+// latest end. Either is capped at WaitMaxDeadline from the raise.
 func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation) (until time.Time, ok bool, err error) {
 	if e == nil || e.RaisedAt == nil {
 		return until, false, nil
@@ -162,8 +151,7 @@ func recheckHoldTx(ctx context.Context, tx pgx.Tx, taskID string, e *Escalation)
 	case running && open:
 		until = deadline
 	case running:
-		// Ended as held with a named Run still at work (wake any): the
-		// re-check is not over, and no wait holds it.
+		// Ended as held with a named Run still at work: no wait holds it.
 		return until, false, nil
 	default:
 		until = last.Add(RecheckAnswerWait)
@@ -180,10 +168,9 @@ type currentRun struct {
 	ended                     *time.Time
 }
 
-// endedOr is when the terminal Run ended. One with no end recorded is
-// given fallback, its linked wait's end (or its opening while the wait is
-// open; runs keeps no update time): never now(), which would restart the
-// window on every look.
+// endedOr is when the terminal Run ended, or fallback (its linked wait's
+// end, or opening while open) when runs recorded none: never now(), which
+// would restart the window on every look.
 func (r currentRun) endedOr(fallback time.Time) time.Time {
 	if r.ended != nil {
 		return *r.ended
@@ -191,8 +178,8 @@ func (r currentRun) endedOr(fallback time.Time) time.Time {
 	return fallback
 }
 
-// currentRunTx is the Run id is now, following its restarts (replaced_by),
-// as the wait's own reading follows them.
+// currentRunTx is Run id as it is now, following its restarts
+// (replaced_by) as the wait's own reading does.
 func currentRunTx(ctx context.Context, tx pgx.Tx, id string) (currentRun, error) {
 	var r currentRun
 	for range maxReplacements {
@@ -209,12 +196,11 @@ func currentRunTx(ctx context.Context, tx pgx.Tx, id string) (currentRun, error)
 	return r, nil
 }
 
-// nudgeRecheckedTx wakes the task's decide step at once when one of the
-// waits ended (ids) was linked to an escalation: a hold may have ended, or
-// its answer window begun. SKIP LOCKED: callers hold the Chat lock or the
-// task's row, and a person's decision takes the delivery before the task,
-// so this never waits on the delivery; a skipped nudge is caught by
-// decide's own look again (holdRecheck).
+// nudgeRecheckedTx wakes decide at once when one of the ended waits (ids)
+// was linked: a hold may have ended, or its answer window begun. SKIP
+// LOCKED: callers hold the Chat lock or the task's row, while a person's
+// decision locks the delivery before the task; holdRecheck catches a
+// skipped nudge.
 func nudgeRecheckedTx(ctx context.Context, tx pgx.Tx, taskID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
