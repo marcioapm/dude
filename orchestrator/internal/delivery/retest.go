@@ -300,11 +300,10 @@ func carryGateAtCommitTx(ctx context.Context, tx pgx.Tx, sc workflow.StepContext
 	return err
 }
 
-// The accepted answer's cursor (or the explicit confirmation's watermark)
-// orders later publication input independently of the heads it was given at.
-// Reviewer questions still go through their own gate. Ordinary conductor
-// questions and human Chat messages have no publication classification:
-// they may give or request instructions the old decision did not cover.
+// gateSupersededTx says publication input came after cursor: a gate question
+// or answer, or a pull request choice change. A conductor's question to the
+// person and a person's Chat count too: unclassified, they may change what
+// the old decision covered.
 func gateSupersededTx(ctx context.Context, tx pgx.Tx, taskID string, cursor int64) (bool, error) {
 	var newer bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -329,9 +328,9 @@ func noTestRunTx(ctx context.Context, tx pgx.Tx, st *State) (bool, error) {
 	return none, err
 }
 
-// A fresh pass must be on the latest authoritative completed test, at all
-// merged heads. A skip needs the same proof at its Run's checkout plus the
-// exact carry event; a policy omission cannot substitute for either.
+// mergeValidationTx says the merged heads are validated: a pass of the
+// latest test there, or one at pre carried by this merge's exact skip, or
+// no test due and none run, then or at the authorization.
 func mergeValidationTx(ctx context.Context, tx pgx.Tx, st *State, pre map[string]string, proof *gateCarryProof) (bool, error) {
 	if st.TestRunID == "" {
 		if !proof.NoTest || st.Policy.Test || st.RetestDue || directed(st, PhaseTest) != nil {
@@ -365,9 +364,8 @@ func mergeValidationTx(ctx context.Context, tx pgx.Tx, st *State, pre map[string
 	}
 	var criteria []string
 	var overridden bool
-	// A findings-only settlement leaves the criteria passing and removes
-	// the finding from gateInput. Use the existing settlement marker, also
-	// for a finding from an earlier round settled during this test.
+	// A findings-only settlement leaves the criteria passing: only its
+	// note shows it, on a finding of any test round settled since this one began.
 	err = tx.QueryRow(ctx, `SELECT t.acceptance_criteria,
 		EXISTS (SELECT 1 FROM review_findings f JOIN runs tr ON tr.id = f.run_id
 			WHERE f.task_id = t.id AND tr.attempt = r.attempt AND tr.phase = 'test'
