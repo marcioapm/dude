@@ -364,6 +364,26 @@ func TestUpdateBranchRetryFindingTheBranchMovedIsNotARefusal(t *testing.T) {
 	}
 }
 
+// GitHub not answering at all (the connection dropped) is said as GitHub
+// not answering, 502 github_unavailable, and not asked again: dude cannot
+// know whether GitHub acted.
+func TestUpdateBranchGitHubNotAnsweringIsGitHubUnavailable(t *testing.T) {
+	quickRetry(t)
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) { s.UpdateDisconnect = true })
+	code, errCode, msg := w.act("per_owner", "update-branch", `{}`)
+	want := "Updating the branch: GitHub did not answer; try again in a minute"
+	if code != http.StatusBadGateway || errCode != "github_unavailable" || msg != want {
+		t.Errorf("%d %s %q, want 502 github_unavailable %q", code, errCode, msg, want)
+	}
+	if n := w.githubActed("update-branch"); n != 1 {
+		t.Errorf("GitHub asked %d times, want 1 (no retry)", n)
+	}
+	if n := w.actions(); n != 0 {
+		t.Errorf("%d actions recorded for an update GitHub did not answer", n)
+	}
+}
+
 // A refusal is GitHub's answer, not its failure: still 409 github_refused
 // in GitHub's words, and not asked again.
 func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {

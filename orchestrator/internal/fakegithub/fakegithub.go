@@ -131,6 +131,8 @@ type Server struct {
 	// Those failing update-branch requests update the branch first, as
 	// GitHub does when it acts and then fails to answer.
 	UpdateFailuresApply bool
+	// Update-branch requests get no answer: the connection is dropped.
+	UpdateDisconnect bool
 	// The check-runs listing refuses, as for a fine-grained token.
 	CheckRunsForbidden bool
 	// When set, the check-runs listing answers 403 with this message and
@@ -958,13 +960,19 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mu.Lock()
 		conflicting, down, failing := s.Conflicting[p.Number], s.UpdateDown, s.UpdateFailures > 0
-		applies := failing && s.UpdateFailuresApply
+		applies, disconnect := failing && s.UpdateFailuresApply, s.UpdateDisconnect
 		if failing {
 			s.UpdateFailures--
 		}
 		s.Updates = append(s.Updates, p.Number)
 		s.UpdateHeads = append(s.UpdateHeads, in.ExpectedHeadSHA)
 		s.mu.Unlock()
+		if disconnect {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
 		if down {
 			fail(w, 502, "Server Error")
 			return
