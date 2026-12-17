@@ -152,7 +152,12 @@ describe("task rail filtering", () => {
 
     test("mounted: the older tester's group folds, marked, and opens with one click", async () => {
       const client = new FixtureClient("a");
-      client.listArtifacts = async () => ({ artifacts });
+      // Both testers wrote SUMMARY.md: t2's is v2, the latest; t1's v1.
+      const shared = [
+        { ...saved("t2-summary", "t2", "SUMMARY.md", "qa_browser", "test", "2026-12-16T16:51:00Z", "text/markdown"), version: 2 },
+        saved("t1-summary", "t1", "SUMMARY.md", "qa_browser", "test", "2026-12-16T13:21:00Z", "text/markdown"),
+      ];
+      client.listArtifacts = async () => ({ artifacts: [shared[0]!, ...artifacts.slice(0, 8), shared[1]!, ...artifacts.slice(8)] });
       client.artifactContent = async (id) => new Blob([id]);
       const page = await taskPage(client, { tab: "files" });
       const sections = await until(() => {
@@ -167,6 +172,20 @@ describe("task rail filtering", () => {
       await click(old.querySelector<HTMLElement>('[data-testid="file-group-toggle"]')!);
       expect(old.querySelectorAll('[data-testid="file-card"]').length).toBe(4);
       expect(sections[1]!.dataset["superseded"]).toBeUndefined();
+      // t1's SUMMARY.md opens on t1's version, not the latest.
+      const opened = async (section: HTMLElement, id: string) => {
+        await click(section.querySelector<HTMLElement>('[data-testid="file-row"][data-name="SUMMARY.md"] button')!);
+        const viewer = await until(() => document.querySelector<HTMLElement>("[data-testid=file-viewer]"), "the viewer");
+        await until(() => viewer.querySelector("[data-testid=file-content]")?.textContent?.includes(id) || null, `version ${id}`);
+        const current = [...viewer.querySelectorAll<HTMLElement>('[data-testid="viewer-version"]')].filter((b) => b.getAttribute("aria-current") === "true");
+        expect(current.length).toBe(1);
+        expect(current[0]!.textContent).toContain(id === "t1-summary" ? "v1" : "v2 · latest");
+        await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+        await until(() => document.querySelector("[data-testid=file-viewer]") ? null : true, "the viewer closed");
+      };
+      await opened(old, "t1-summary");
+      // A card in the newest group opens the latest.
+      await opened(sections[0]!, "t2-summary");
     });
   });
 
