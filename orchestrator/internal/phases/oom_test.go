@@ -329,6 +329,31 @@ func TestATalkersOutOfMemoryIsSaidButNotResized(t *testing.T) {
 	}
 }
 
+// A conductor whose container lux killed for memory (exited oom, then
+// failed) ends as any talker lux ended, in oom's words: never held for a
+// resize, and nothing raised.
+func TestATalkersContainerOutOfMemoryIsNotResized(t *testing.T) {
+	w := talkerWorld(t, "conductor")
+	w.s.Lux = &eventsLux{}
+	t.Cleanup(w.s.Stop)
+	mustOwner(t, w, `INSERT INTO machine_sizes (id, organization_id, name, cpus, memory_mib, disk_gib) VALUES ('msz_l'||$1, $1, 'Large', 4, 16384, 40)`, w.run.Org)
+	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'x', 'name', 'Standard', 'cpus', 2,
+		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
+	w.restart()
+	w.luxFrame(1, "exited", map[string]any{"reason": "oom"})
+	w.saveTr()
+	w.luxSays(1, "failed", "killed: out of memory")
+	var status, errText string
+	var raised, held bool
+	if err := w.owner.QueryRow(context.Background(), `SELECT r.status::text, COALESCE(r.error, ''), t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
+		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&status, &errText, &raised, &held); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || errText != "the agent ran out of memory: Standard (8 GiB) was not enough" || raised || held {
+		t.Errorf("status %s %q, raised %v, held %v; want failed in oom's words, nothing raised or held", status, errText, raised, held)
+	}
+}
+
 // lux's own exited with reason oom (the container itself killed) is
 // retried once on the next larger size too.
 func TestAContainerOutOfMemoryExitIsRetriedOnce(t *testing.T) {
