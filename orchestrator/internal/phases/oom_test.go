@@ -395,6 +395,22 @@ func TestAnOutOfMemoryKillReadAfterLuxEndedTheRunStillResizes(t *testing.T) {
 	}
 }
 
+// The kill, then the turn's end, then lux ending the Run before the sweep
+// takes it up: the hold for the resize stands, and the Run is resized.
+func TestAnOutOfMemoryHoldOutlastsLuxEndingTheRun(t *testing.T) {
+	w := oomWorld(t, true, false)
+	w.oomKill(1, 1)
+	w.feed(processExited)
+	w.luxSays(1, "failed", "exit code 137")
+	if o := w.oomOutcome(w.run.ID); o.status != "running" || o.failed != 0 {
+		t.Fatalf("lux ended the Run: %+v; want still held", o)
+	}
+	w.sweepOnce()
+	if o := w.oomOutcome(w.run.ID); o.status != "aborted" || o.newRun == "" || o.resized != 1 || o.failed != 0 {
+		t.Fatalf("%+v; want replaced on Large, not failed", o)
+	}
+}
+
 // lux's own exited with reason oom (the container itself killed) is
 // retried once on the next larger size too.
 func TestAContainerOutOfMemoryExitIsRetriedOnce(t *testing.T) {

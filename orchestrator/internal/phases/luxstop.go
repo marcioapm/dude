@@ -224,8 +224,11 @@ func (t *translator) luxStoppedTurn(ctx context.Context, tx pgx.Tx, s *Syncer, a
 		t.Broken = &brokenTurn{Error: reason, AgentError: agentErr, At: at, Epoch: t.epoch}
 	}
 	if stop == nil && strings.Contains(agentErr, "process exited") {
-		// The OOM killer took the agent's process just before.
-		stop = t.oomFor(at)
+		// The OOM killer took the agent's process just before: lux's
+		// reason from now on, as stopSeen records one.
+		if stop = t.oomFor(at); stop != nil {
+			t.LuxStop = stop
+		}
 	}
 	if stop == nil {
 		return true, nil
