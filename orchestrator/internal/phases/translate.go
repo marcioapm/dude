@@ -1119,6 +1119,9 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// A new turn: an idle held for a Claude turn's end is past.
 		t.claudeIdle = false
 		t.LastFailed = false
+		if err := t.oomSurvived(ctx, tx, s, epoch); err != nil {
+			return err
+		}
 		// Working again in a later placement: a move that broke its turn is over.
 		if t.Broken != nil && epoch > t.Broken.Epoch {
 			t.Broken = nil
@@ -1164,6 +1167,9 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	// A failed turn's idle: the turn is over, not done (turnFailed).
 	if t.LastFailed {
 		return nil
+	}
+	if err := t.oomSurvived(ctx, tx, s, t.epoch); err != nil {
+		return err
 	}
 	t.FailedTurns = 0
 	t.TurnRetries = 0

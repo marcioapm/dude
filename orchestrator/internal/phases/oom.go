@@ -30,9 +30,11 @@ type oomKill struct {
 	Count      int       `json:"count"`
 	LimitBytes int64     `json:"limitBytes,omitempty"`
 	At         time.Time `json:"at"`
+	// Not yet warned: said once the agent is seen alive (oomSurvived).
+	Unsaid bool `json:"unsaid,omitempty"`
 }
 
-// oomWords hold whether the container or only a process in it was killed.
+// oomWords say the agent ran out of memory, naming the size when known.
 func oomWords(stop luxStop) string {
 	switch {
 	case stop.Size != "" && stop.LimitBytes > 0:
@@ -73,20 +75,46 @@ func (t *translator) oomKilled(ctx context.Context, tx pgx.Tx, s *Syncer, epoch,
 		// An ended Run's failure is said already.
 		return nil
 	}
-	return s.event(ctx, tx, t.run, evAgentWarning, ledger.ActorSystem, map[string]any{
-		"message":  "a process in the agent's container was killed for running out of memory",
-		"oomKills": count, "epoch": epoch})
+	if x := t.TalkerExit; x != nil && x.Epoch == epoch && at.Sub(x.At) <= heldWait {
+		// The talker's turn that failed a moment ago was the agent killed.
+		t.TalkerExit = nil
+		stop, err := t.sized(ctx, tx, luxStop{Reason: "oom", Epoch: epoch, LimitBytes: limit})
+		if err != nil {
+			return err
+		}
+		return s.event(ctx, tx, t.run, evAgentWarning, ledger.ActorSystem, map[string]any{
+			"message": oomWords(stop) + "; that is why its turn failed", "oomKills": count, "epoch": epoch})
+	}
+	// The turn may yet break for it: warned once the agent is seen alive.
+	t.OOMKill.Unsaid = true
+	return nil
 }
 
-// oomFor: a kill of the current placement read within heldWait of at.
+// oomSurvived warns of a kill the agent of placement epoch lived through.
+func (t *translator) oomSurvived(ctx context.Context, tx pgx.Tx, s *Syncer, epoch int) error {
+	k := t.OOMKill
+	if k == nil || !k.Unsaid || k.Epoch != epoch {
+		return nil
+	}
+	k.Unsaid = false
+	return s.event(ctx, tx, t.run, evAgentWarning, ledger.ActorSystem, map[string]any{
+		"message":  "a process in the agent's container was killed for running out of memory",
+		"oomKills": k.Count, "epoch": k.Epoch})
+}
+
+// oomFor: a kill of the current placement read within heldWait of at; it
+// explains the exit, so it is not warned of.
 func (t *translator) oomFor(at time.Time) *luxStop {
 	k := t.OOMKill
 	if k == nil || k.Epoch != t.epoch || at.Sub(k.At).Abs() > heldWait {
 		return nil
 	}
+	k.Unsaid = false
 	return &luxStop{Reason: "oom", Epoch: k.Epoch, LimitBytes: k.LimitBytes}
 }
 
+// talkerOOM: the oom words for a talker's exit, "" without a kill read
+// yet, the exit then kept for one read within heldWait.
 func (t *translator) talkerOOM(ctx context.Context, tx pgx.Tx) (string, error) {
 	var at time.Time
 	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&at); err != nil {
@@ -94,6 +122,7 @@ func (t *translator) talkerOOM(ctx context.Context, tx pgx.Tx) (string, error) {
 	}
 	stop := t.oomFor(at)
 	if stop == nil {
+		t.TalkerExit = &brokenTurn{At: at, Epoch: t.epoch}
 		return "", nil
 	}
 	sized, err := t.sized(ctx, tx, *stop)

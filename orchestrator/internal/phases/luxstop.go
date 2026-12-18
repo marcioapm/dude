@@ -62,6 +62,8 @@ type stopState struct {
 	// (oom.go).
 	OOMKill *oomKill  `json:"oomKill,omitempty"`
 	OOMHeld *timedOut `json:"oomHeld,omitempty"`
+	// A talker's exit no kill explained yet: when and in which placement.
+	TalkerExit *brokenTurn `json:"talkerExit,omitempty"`
 }
 
 // How long a turn broken by its agent's process exiting waits for lux to

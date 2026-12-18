@@ -146,6 +146,10 @@ func TestAReviewerOutOfMemoryIsRetriedOnTheNextLargerSize(t *testing.T) {
 			if o := w.oomOutcome(w.run.ID); o.status != "running" || o.failed != 0 {
 				t.Fatalf("before the sweep: %+v; want held, running, not failed", o)
 			}
+			// The kill is the exit's reason, not a kill the agent lived through.
+			if warned := ofType(w.events(), evAgentWarning); len(warned) != 0 {
+				t.Errorf("warned %v", warned)
+			}
 			w.sweepOnce()
 			o := w.oomOutcome(w.run.ID)
 			if o.status != "aborted" || o.newRun == "" || o.failed != 0 || o.resized != 1 {
@@ -247,11 +251,17 @@ func TestAnOutOfMemoryWithNoLargerSizeFailsAtOnce(t *testing.T) {
 }
 
 // A memory.oom_kill with no broken turn (a test's child killed, the agent
-// alive) is a warning on the Run's record; the Run goes on, held for
-// nothing. The agent's process exiting much later is not this kill's.
+// alive) is a warning on the Run's record once the agent is seen alive (a
+// turn that ends well, or its next turn): not before, when the agent's own
+// exit could still follow it. The Run goes on, held for nothing. The
+// agent's process exiting much later is not this kill's.
 func TestAnOutOfMemoryKillTheAgentLivedThroughIsOnlyAWarning(t *testing.T) {
 	w := oomWorld(t, true, false)
 	w.oomKill(1, 1)
+	if warned := ofType(w.events(), evAgentWarning); len(warned) != 0 {
+		t.Fatalf("warned before the agent was seen alive: %v", warned)
+	}
+	w.feed(map[string]any{"type": "lux.activity", "data": map[string]any{"activity": "busy"}})
 	if warned := ofType(w.events(), evAgentWarning); len(warned) != 1 || !strings.Contains(warned[0].Payload["message"].(string), "killed for running out of memory") {
 		t.Fatalf("agent.warning %v", warned)
 	}
@@ -318,6 +328,41 @@ func TestATalkersOutOfMemoryIsSaidButNotResized(t *testing.T) {
 	failed := ofType(w.events(), "run.failed")
 	if len(failed) != 1 || !strings.HasPrefix(failed[0].Payload["error"].(string), "the agent ran out of memory: Standard (8 GiB) was not enough; ") {
 		t.Fatalf("run.failed %v", failed)
+	}
+	var raised, held bool
+	if err := w.owner.QueryRow(context.Background(), `SELECT t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
+		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&raised, &held); err != nil {
+		t.Fatal(err)
+	}
+	if raised || held {
+		t.Errorf("a conductor was raised %v / held for a resize %v", raised, held)
+	}
+	if warned := ofType(w.events(), evAgentWarning); len(warned) != 0 {
+		t.Errorf("warned %v", warned)
+	}
+}
+
+// The common order for a talker: its turn fails on the agent's exit, then
+// lux's memory.oom_kill is read. Its failure is said without memory first
+// (it is not held), then the kill says it ran out of memory, as that
+// failure's reason; nothing says a process in its container was killed,
+// and nothing is resized.
+func TestATalkersOutOfMemoryReadAfterItsTurnFailedIsSaid(t *testing.T) {
+	w := talkerWorld(t, "conductor")
+	w.s.Lux = &eventsLux{}
+	t.Cleanup(w.s.Stop)
+	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'x', 'name', 'Standard', 'cpus', 2,
+		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
+	w.restart()
+	w.feed(processExited)
+	w.oomKill(1, 1)
+	evs := w.events()
+	warned := ofType(evs, evAgentWarning)
+	if len(warned) != 1 || warned[0].Payload["message"] != "the agent ran out of memory: Standard (8 GiB) was not enough; that is why its turn failed" {
+		t.Fatalf("agent.warning %v", warned)
+	}
+	if n := len(ofType(evs, "run.failed")); n != 1 {
+		t.Errorf("%d run.failed, want 1", n)
 	}
 	var raised, held bool
 	if err := w.owner.QueryRow(context.Background(), `SELECT t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
