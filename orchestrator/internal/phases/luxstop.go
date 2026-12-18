@@ -263,14 +263,8 @@ func (t *translator) moving(ctx context.Context, tx pgx.Tx, s *Syncer, reason st
 // failForLux fails the Run for lux's stop, the agent's failure after it.
 // Kept, as a failed turn is, unless lux stopped it at its time limit.
 func (t *translator) failForLux(ctx context.Context, tx pgx.Tx, s *Syncer, stop luxStop, failure, agentErr string) error {
-	if held, err := t.holdTimedOut(ctx, tx, stop, failure, agentErr); held || err != nil {
-		return err
-	}
-	stop, err := t.sized(ctx, tx, stop)
-	if err != nil {
-		return err
-	}
-	if held, err := t.holdOOM(ctx, tx, stop, failure, agentErr); held || err != nil {
+	stop, held, err := t.holdForLux(ctx, tx, stop, failure, agentErr)
+	if held || err != nil {
 		return err
 	}
 	why := luxStopWords(stop, s.timeout())

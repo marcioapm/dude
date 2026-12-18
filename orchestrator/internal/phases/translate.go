@@ -668,17 +668,11 @@ func (t *translator) ended(ctx context.Context, tx pgx.Tx, s *Syncer, state, rea
 		if broken != nil {
 			failure, agentErr = broken.Error, broken.AgentError
 		}
-		if held, err := t.holdTimedOut(ctx, tx, *stop, failure, agentErr); held || err != nil {
-			return err
-		}
-		sized, err := t.sized(ctx, tx, *stop)
-		if err != nil {
+		sized, held, err := t.holdForLux(ctx, tx, *stop, failure, agentErr)
+		if held || err != nil {
 			return err
 		}
 		stop = &sized
-		if held, err := t.holdOOM(ctx, tx, sized, failure, agentErr); held || err != nil {
-			return err
-		}
 		why = luxStopWords(*stop, s.timeout())
 		if failure != "" {
 			why += "; " + failure

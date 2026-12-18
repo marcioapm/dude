@@ -149,6 +149,20 @@ func (r phaseRun) oomResizable() bool {
 	return !r.talker() && r.Phase != "" && r.TaskID != ""
 }
 
+// holdForLux holds a Run lux stopped for a replay or a resize, if either
+// applies; else it returns the stop, an oom one sized, for its failure.
+func (t *translator) holdForLux(ctx context.Context, tx pgx.Tx, stop luxStop, failure, agentErr string) (luxStop, bool, error) {
+	if held, err := t.holdTimedOut(ctx, tx, stop, failure, agentErr); held || err != nil {
+		return stop, held, err
+	}
+	stop, err := t.sized(ctx, tx, stop)
+	if err != nil {
+		return stop, false, err
+	}
+	held, err := t.holdOOM(ctx, tx, stop, failure, agentErr)
+	return stop, held, err
+}
+
 // holdOOM keeps a live phase Run for resizeForOOM instead of failing it.
 func (t *translator) holdOOM(ctx context.Context, tx pgx.Tx, stop luxStop, failure, agentErr string) (bool, error) {
 	if stop.Reason != "oom" || !t.run.oomResizable() {
