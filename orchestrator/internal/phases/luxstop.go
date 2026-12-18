@@ -352,14 +352,19 @@ func (s *Syncer) replayTimedOut(ctx context.Context, r phaseRun) error {
 		if held.Failure != "" {
 			failed += "; " + held.Failure
 		}
-		tag, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = false,
-				harness_state = harness_state - 'timedOut'
-			WHERE id = $1 AND status IN ('scheduled', 'starting', 'running')`, r.ID, failed)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		return s.failedTxWith(ctx, tx, r, failed, stopPayload(luxStop{Reason: luxTimeout}, held.AgentError))
+		return s.failHeldTx(ctx, tx, r, "timedOut", false, failed, stopPayload(luxStop{Reason: luxTimeout}, held.AgentError))
 	})
+}
+
+// failHeldTx fails a live Run a hold kept under harness_state's key.
+func (s *Syncer) failHeldTx(ctx context.Context, tx pgx.Tx, r phaseRun, key string, keep bool, why string, more map[string]any) error {
+	tag, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = $3,
+			harness_state = harness_state - $4::text
+		WHERE id = $1 AND status IN ('scheduled', 'starting', 'running')`, r.ID, why, keep, key)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	return s.failedTxWith(ctx, tx, r, why, more)
 }
 
 // stateSeen follows lux's state for a broken turn: lux resuming the Run,

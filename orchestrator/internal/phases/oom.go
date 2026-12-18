@@ -307,17 +307,11 @@ func (s *Syncer) failOOM(ctx context.Context, r phaseRun, plan oomResize) error 
 	if plan.held.Failure != "" {
 		why += "; " + plan.held.Failure
 	}
+	more := stopPayload(stop, plan.held.AgentError)
+	if len(sizes) > 0 {
+		more["sizes"] = sizes
+	}
 	return s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = true,
-				harness_state = harness_state - 'oomHeld'
-			WHERE id = $1 AND status IN ('scheduled', 'starting', 'running')`, r.ID, why)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		more := stopPayload(stop, plan.held.AgentError)
-		if len(sizes) > 0 {
-			more["sizes"] = sizes
-		}
-		return s.failedTxWith(ctx, tx, r, why, more)
+		return s.failHeldTx(ctx, tx, r, "oomHeld", true, why, more)
 	})
 }
