@@ -411,6 +411,70 @@ func TestAnOutOfMemoryHoldOutlastsLuxEndingTheRun(t *testing.T) {
 	}
 }
 
+// A correctness and a security reviewer of the round both run out of
+// memory on Standard: each is replaced on Large, the reviewer's raise
+// written once (by the first) and nothing failed. One of them then runs
+// out of memory on Large: it fails naming both sizes, as a second step of
+// its own slot.
+func TestTwoReviewersOutOfMemoryOnOneSizeAreBothResized(t *testing.T) {
+	w := oomWorld(t, true, false)
+	first := w.run
+	sib := "run_s" + w.run.Org
+	mustOwner(t, w, `INSERT INTO runs (id, organization_id, project_id, task_id, attempt, phase, role, category, status, lux_run_id, lux_state, agent_busy_at, machine)
+		SELECT 'run_s'||$1, $1, 'prj_'||$1, 'wi_'||$1, 1, 'review', 'reviewer', 'security', 'running', 'lrun_s', 'running', now(), machine
+		FROM runs WHERE id = 'run_'||$1`, w.run.Org)
+	mustOwner(t, w, `UPDATE workflow_runs SET state = jsonb_set(jsonb_set(state, '{pendingRunIds}', state->'pendingRunIds' || to_jsonb('run_s'||$1)),
+		'{reviewRunIds}', state->'reviewRunIds' || to_jsonb('run_s'||$1)) WHERE id = 'wfr_'||$1`, w.run.Org)
+	ooms := func(id, luxID string) {
+		w.run.ID, w.run.Category, w.run.LuxRunID = id, "", luxID
+		w.restart()
+		w.feed(processExited)
+		w.oomKill(1, 1)
+		w.sweepOnce()
+	}
+	ooms(first.ID, first.LuxRunID)
+	ooms(sib, "lrun_s")
+	var raisedBy string
+	if err := w.owner.QueryRow(context.Background(), `SELECT agent_machines->'reviewer'->>'askedBy' FROM tasks WHERE id = $1`, w.run.TaskID).Scan(&raisedBy); err != nil {
+		t.Fatal(err)
+	}
+	if raisedBy != first.ID {
+		t.Errorf("the reviewer's raise was written by %s, want once, by %s", raisedBy, first.ID)
+	}
+	var news []string
+	for _, id := range []string{first.ID, sib} {
+		o := w.oomOutcome(id)
+		if o.status != "aborted" || o.newRun == "" || o.resized != 1 || o.failed != 0 || o.raise != "msz_l"+w.run.Org ||
+			!strings.Contains(o.note, "you now run on Large") {
+			t.Fatalf("%s: %+v; want replaced on Large, not failed", id, o)
+		}
+		news = append(news, o.newRun)
+	}
+	// The security reviewer's replacement runs out of memory on Large.
+	mustOwner(t, w, `UPDATE runs SET status = 'running', lux_run_id = 'lrun_s2', lux_state = 'running', agent_busy_at = now(),
+		machine = jsonb_build_object('sizeId', 'msz_l'||organization_id, 'name', 'Large', 'cpus', 4, 'memoryMiB', 16384, 'diskGiB', 40, 'from', 'task')
+		WHERE id = $1`, news[1])
+	ooms(news[1], "lrun_s2")
+	o := w.oomOutcome(news[1])
+	if o.status != "failed" || o.resized != 0 || !strings.Contains(o.errText, "Large (16 GiB) was not enough; it had been moved up from Standard, which ran out of memory too") {
+		t.Fatalf("%+v; want failed naming Standard and Large", o)
+	}
+}
+
+// The reviewer's raise is already XL (an agent asked for it): a reviewer
+// out of memory on Standard is replaced, and the raise stays XL.
+func TestAnOutOfMemoryResizeNeverLowersTheRolesRaise(t *testing.T) {
+	w := oomWorld(t, true, false)
+	mustOwner(t, w, `UPDATE tasks SET agent_machines = jsonb_build_object('reviewer', jsonb_build_object('sizeId', 'msz_xl'||organization_id,
+		'askedBy', 'someone', 'reason', 'asked', 'at', now())) WHERE id = 'wi_'||$1`, w.run.Org)
+	w.feed(processExited)
+	w.oomKill(1, 1)
+	w.sweepOnce()
+	if o := w.oomOutcome(w.run.ID); o.status != "aborted" || o.resized != 1 || o.raise != "msz_xl"+w.run.Org {
+		t.Fatalf("%+v; want replaced, the raise still XL", o)
+	}
+}
+
 // lux's own exited with reason oom (the container itself killed) is
 // retried once on the next larger size too.
 func TestAContainerOutOfMemoryExitIsRetriedOnce(t *testing.T) {

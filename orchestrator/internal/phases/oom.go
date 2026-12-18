@@ -170,11 +170,15 @@ func (s *Syncer) resizeForOOM(ctx context.Context, r phaseRun) error {
 		if plan.current == nil {
 			return nil
 		}
-		// One step per size per role in the task.
-		if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT payload->'from'->>'name' FROM events
-				WHERE task_id = $1 AND event_type = $2 AND payload->>'role' = $3
+		// One step per size per slot: the resizes of the Runs this one
+		// replaced (replaced_by), not a sibling's of the same role.
+		if err := tx.QueryRow(ctx, `WITH RECURSIVE slot(id) AS (
+				SELECT id FROM runs WHERE replaced_by = $1
+				UNION SELECT p.id FROM runs p JOIN slot ON p.replaced_by = slot.id)
+			SELECT COALESCE((SELECT payload->'from'->>'name' FROM events
+				WHERE task_id = $2 AND event_type = $3 AND run_id IN (SELECT id FROM slot)
 				  AND $4 IN (payload->'from'->>'sizeId', payload->'to'->>'sizeId') ORDER BY cursor DESC LIMIT 1), '')`,
-			r.TaskID, EvRunOOMResized, plan.role, plan.current.SizeID).Scan(&plan.before); err != nil {
+			r.ID, r.TaskID, EvRunOOMResized, plan.current.SizeID).Scan(&plan.before); err != nil {
 			return err
 		}
 		if plan.before != "" {
@@ -226,11 +230,13 @@ func (s *Syncer) oomRestart(ctx context.Context, tx pgx.Tx, r phaseRun, plan oom
 		return false, false, err
 	}
 	// As request_machine's raise: later Runs of the role run on it too.
+	// Only ever up: a sibling's raise as large or larger stands.
 	raise := delivery.Raise{SizeID: to.SizeID, AskedBy: r.ID, Role: plan.role, At: time.Now().UTC(),
 		Reason: "it ran out of memory on " + sizeOf(from)}
 	layer, _ := json.Marshal(raise)
-	if _, err := tx.Exec(ctx, `UPDATE tasks SET agent_machines = jsonb_set(agent_machines, ARRAY[$2], $3::jsonb) WHERE id = $1`,
-		r.TaskID, plan.role, layer); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE tasks t SET agent_machines = jsonb_set(agent_machines, ARRAY[$2], $3::jsonb) WHERE id = $1
+			AND NOT EXISTS (SELECT 1 FROM machine_sizes m WHERE m.id = t.agent_machines->$2->>'sizeId' AND (m.memory_mib, m.cpus) >= ($4, $5))`,
+		r.TaskID, plan.role, layer, to.MemoryMiB, to.CPUs); err != nil {
 		return false, false, err
 	}
 	err = s.event(ctx, tx, r, EvRunOOMResized, ledger.ActorSystem,
