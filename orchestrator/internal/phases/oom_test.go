@@ -19,13 +19,8 @@ import (
 func oomWorld(t *testing.T, more, resumed bool) *harnessWorld {
 	t.Helper()
 	w := newHarnessWorld(t)
-	w.s.Lux = &eventsLux{}
-	t.Cleanup(w.s.Stop)
+	oomSizes(t, w)
 	q := []string{
-		// The organization's seeded Standard, under an id the test knows.
-		`UPDATE machine_sizes SET id = 'msz_std'||$1 WHERE organization_id = $1 AND name = 'Standard'`,
-		`INSERT INTO machine_sizes (id, organization_id, name, cpus, memory_mib, disk_gib, is_default)
-			VALUES ('msz_l'||$1, $1, 'Large', 4, 16384, 40, false)`,
 		`UPDATE runs SET phase = 'review', role = 'reviewer', category = 'correctness',
 			machine = jsonb_build_object('sizeId', 'msz_std'||$1, 'name', 'Standard', 'cpus', 2, 'memoryMiB', 8192, 'diskGiB', 20, 'poolId', null, 'pool', null, 'from', 'default')
 			WHERE id = 'run_'||$1`,
@@ -52,6 +47,46 @@ func oomWorld(t *testing.T, more, resumed bool) *harnessWorld {
 	return w
 }
 
+// oomSizes gives w a lux and the organization's seeded Standard under an id
+// the test knows, plus Large (16 GiB).
+func oomSizes(t *testing.T, w *harnessWorld) {
+	t.Helper()
+	w.s.Lux = &eventsLux{}
+	t.Cleanup(w.s.Stop)
+	mustOwner(t, w, `UPDATE machine_sizes SET id = 'msz_std'||$1 WHERE organization_id = $1 AND name = 'Standard'`, w.run.Org)
+	mustOwner(t, w, `INSERT INTO machine_sizes (id, organization_id, name, cpus, memory_mib, disk_gib, is_default)
+		VALUES ('msz_l'||$1, $1, 'Large', 4, 16384, 40, false)`, w.run.Org)
+}
+
+// oomTalker is a conductor on Standard, with Large to resize to.
+func oomTalker(t *testing.T) *harnessWorld {
+	t.Helper()
+	w := talkerWorld(t, "conductor")
+	oomSizes(t, w)
+	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'msz_std'||organization_id, 'name', 'Standard', 'cpus', 2,
+		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
+	w.restart()
+	return w
+}
+
+// raisedOrHeld: whether the task has any raise, and the Run is held for a resize.
+func (w *harnessWorld) raisedOrHeld() (raised, held bool) {
+	w.t.Helper()
+	if err := w.owner.QueryRow(context.Background(), `SELECT t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
+		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&raised, &held); err != nil {
+		w.t.Fatal(err)
+	}
+	return raised, held
+}
+
+// onLarge is a replacement running, as the submit gives it the raised Large.
+func onLarge(t *testing.T, w *harnessWorld, id, luxID string) {
+	t.Helper()
+	mustOwner(t, w, `UPDATE runs SET status = 'running', lux_run_id = $2, lux_state = 'running', agent_busy_at = now(),
+		machine = jsonb_build_object('sizeId', 'msz_l'||organization_id, 'name', 'Large', 'cpus', 4, 'memoryMiB', 16384, 'diskGiB', 40, 'from', 'task')
+		WHERE id = $1`, id, luxID)
+}
+
 // oomKill is lux's memory.oom_kill for placement epoch.
 func (w *harnessWorld) oomKill(epoch, count int) {
 	w.t.Helper()
@@ -68,11 +103,11 @@ func (w *harnessWorld) saveTr() {
 }
 
 // oomOutcome is what became of the Run: its status and error, its
-// replacement (and the replacement's size and restart note), the task's
-// raise for reviewer, how many run.oom.resized and run.failed it has.
+// replacement (and the replacement's restart note), the task's raise for
+// reviewer, how many run.oom.resized and run.failed it has.
 type oomOutcome struct {
-	status, errText, newRun, newSize, note, raise string
-	resized, failed                               int
+	status, errText, newRun, note, raise string
+	resized, failed                      int
 }
 
 func (w *harnessWorld) oomOutcome(id string) oomOutcome {
@@ -97,7 +132,7 @@ func (w *harnessWorld) sweepOnce() {
 	}
 }
 
-// escalationAfter is the delivery's settle: the failed reviewers' errors as
+// endedErrors is the delivery's settle: the failed reviewers' errors as
 // review_failed's detail reads them (EndedUnfinished).
 func (w *harnessWorld) endedErrors() []string {
 	w.t.Helper()
@@ -202,10 +237,7 @@ func TestASecondOutOfMemoryOnTheLargerSizeFailsNamingBothSizes(t *testing.T) {
 	w.oomKill(1, 1)
 	w.sweepOnce()
 	first := w.oomOutcome(w.run.ID)
-	// The replacement, as the submit gives it the raised size.
-	mustOwner(t, w, `UPDATE runs SET status = 'running', lux_run_id = 'lrun_2', lux_state = 'running', agent_busy_at = now(),
-		machine = jsonb_build_object('sizeId', 'msz_l'||organization_id, 'name', 'Large', 'cpus', 4, 'memoryMiB', 16384, 'diskGiB', 40, 'from', 'task')
-		WHERE id = $1`, first.newRun)
+	onLarge(t, w, first.newRun, "lrun_2")
 	w.run.ID, w.run.LuxRunID = first.newRun, "lrun_2"
 	w.restart()
 	w.feed(processExited)
@@ -315,27 +347,14 @@ func TestAnOutOfMemoryKillOfAnEarlierPlacementIsIgnored(t *testing.T) {
 // memory, and is handled as any talker's failed turn (parked), with no
 // resize and no raise.
 func TestATalkersOutOfMemoryIsSaidButNotResized(t *testing.T) {
-	w := talkerWorld(t, "conductor")
-	w.s.Lux = &eventsLux{}
-	t.Cleanup(w.s.Stop)
-	mustOwner(t, w, `UPDATE machine_sizes SET id = 'msz_std'||$1 WHERE organization_id = $1 AND name = 'Standard'`, w.run.Org)
-	mustOwner(t, w, `INSERT INTO machine_sizes (id, organization_id, name, cpus, memory_mib, disk_gib, is_default)
-		VALUES ('msz_l'||$1, $1, 'Large', 4, 16384, 40, false)`, w.run.Org)
-	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'msz_std'||organization_id, 'name', 'Standard', 'cpus', 2,
-		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
-	w.restart()
+	w := oomTalker(t)
 	w.oomKill(1, 1)
 	w.feed(processExited)
 	failed := ofType(w.events(), "run.failed")
 	if len(failed) != 1 || !strings.HasPrefix(failed[0].Payload["error"].(string), "the agent ran out of memory: Standard (8 GiB) was not enough; ") {
 		t.Fatalf("run.failed %v", failed)
 	}
-	var raised, held bool
-	if err := w.owner.QueryRow(context.Background(), `SELECT t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
-		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&raised, &held); err != nil {
-		t.Fatal(err)
-	}
-	if raised || held {
+	if raised, held := w.raisedOrHeld(); raised || held {
 		t.Errorf("a conductor was raised %v / held for a resize %v", raised, held)
 	}
 	if warned := ofType(w.events(), evAgentWarning); len(warned) != 0 {
@@ -349,12 +368,7 @@ func TestATalkersOutOfMemoryIsSaidButNotResized(t *testing.T) {
 // failure's reason; nothing says a process in its container was killed,
 // and nothing is resized.
 func TestATalkersOutOfMemoryReadAfterItsTurnFailedIsSaid(t *testing.T) {
-	w := talkerWorld(t, "conductor")
-	w.s.Lux = &eventsLux{}
-	t.Cleanup(w.s.Stop)
-	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'x', 'name', 'Standard', 'cpus', 2,
-		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
-	w.restart()
+	w := oomTalker(t)
 	w.feed(processExited)
 	w.oomKill(1, 1)
 	evs := w.events()
@@ -365,12 +379,7 @@ func TestATalkersOutOfMemoryReadAfterItsTurnFailedIsSaid(t *testing.T) {
 	if n := len(ofType(evs, "run.failed")); n != 1 {
 		t.Errorf("%d run.failed, want 1", n)
 	}
-	var raised, held bool
-	if err := w.owner.QueryRow(context.Background(), `SELECT t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
-		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&raised, &held); err != nil {
-		t.Fatal(err)
-	}
-	if raised || held {
+	if raised, held := w.raisedOrHeld(); raised || held {
 		t.Errorf("a conductor was raised %v / held for a resize %v", raised, held)
 	}
 }
@@ -379,22 +388,15 @@ func TestATalkersOutOfMemoryReadAfterItsTurnFailedIsSaid(t *testing.T) {
 // failed) ends as any talker lux ended, in oom's words: never held for a
 // resize, and nothing raised.
 func TestATalkersContainerOutOfMemoryIsNotResized(t *testing.T) {
-	w := talkerWorld(t, "conductor")
-	w.s.Lux = &eventsLux{}
-	t.Cleanup(w.s.Stop)
-	mustOwner(t, w, `INSERT INTO machine_sizes (id, organization_id, name, cpus, memory_mib, disk_gib) VALUES ('msz_l'||$1, $1, 'Large', 4, 16384, 40)`, w.run.Org)
-	mustOwner(t, w, `UPDATE runs SET machine = jsonb_build_object('sizeId', 'x', 'name', 'Standard', 'cpus', 2,
-		'memoryMiB', 8192, 'diskGiB', 20, 'from', 'default') WHERE id = $1`, w.run.ID)
-	w.restart()
+	w := oomTalker(t)
 	w.luxFrame(1, "exited", map[string]any{"reason": "oom"})
 	w.saveTr()
 	w.luxSays(1, "failed", "killed: out of memory")
 	var status, errText string
-	var raised, held bool
-	if err := w.owner.QueryRow(context.Background(), `SELECT r.status::text, COALESCE(r.error, ''), t.agent_machines <> '{}', r.harness_state ? 'oomHeld'
-		FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1`, w.run.ID).Scan(&status, &errText, &raised, &held); err != nil {
+	if err := w.owner.QueryRow(context.Background(), `SELECT status::text, COALESCE(error, '') FROM runs WHERE id = $1`, w.run.ID).Scan(&status, &errText); err != nil {
 		t.Fatal(err)
 	}
+	raised, held := w.raisedOrHeld()
 	if status != "failed" || errText != "the agent ran out of memory: Standard (8 GiB) was not enough" || raised || held {
 		t.Errorf("status %s %q, raised %v, held %v; want failed in oom's words, nothing raised or held", status, errText, raised, held)
 	}
@@ -497,9 +499,7 @@ func TestTwoReviewersOutOfMemoryOnOneSizeAreBothResized(t *testing.T) {
 		news = append(news, o.newRun)
 	}
 	// The security reviewer's replacement runs out of memory on Large.
-	mustOwner(t, w, `UPDATE runs SET status = 'running', lux_run_id = 'lrun_s2', lux_state = 'running', agent_busy_at = now(),
-		machine = jsonb_build_object('sizeId', 'msz_l'||organization_id, 'name', 'Large', 'cpus', 4, 'memoryMiB', 16384, 'diskGiB', 40, 'from', 'task')
-		WHERE id = $1`, news[1])
+	onLarge(t, w, news[1], "lrun_s2")
 	ooms(news[1], "lrun_s2")
 	o := w.oomOutcome(news[1])
 	if o.status != "failed" || o.resized != 0 || !strings.Contains(o.errText, "Large (16 GiB) was not enough; it had been moved up from Standard, which ran out of memory too") {
