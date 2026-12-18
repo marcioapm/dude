@@ -354,6 +354,47 @@ func TestATalkersContainerOutOfMemoryIsNotResized(t *testing.T) {
 	}
 }
 
+// lux ends the Run (failed, exit code 137) after the agent's turn broke and
+// before its memory.oom_kill is read, as lux sends them when the agent is
+// the workload: the broken turn is still held for heldWait, the kill then
+// resizes it, and nothing is warned. Without a kill it fails once heldWait
+// is over, in the words it fails in today.
+func TestAnOutOfMemoryKillReadAfterLuxEndedTheRunStillResizes(t *testing.T) {
+	w := oomWorld(t, true, false)
+	w.feed(processExited)
+	w.luxSays(1, "failed", "exit code 137")
+	if o := w.oomOutcome(w.run.ID); o.status != "running" || o.failed != 0 {
+		t.Fatalf("lux ended the Run: %+v; want still held", o)
+	}
+	w.oomKill(1, 1)
+	w.sweepOnce()
+	if o := w.oomOutcome(w.run.ID); o.status != "aborted" || o.newRun == "" || o.resized != 1 || o.failed != 0 {
+		t.Fatalf("%+v; want replaced on Large, not failed", o)
+	}
+	if warned := ofType(w.events(), evAgentWarning); len(warned) != 0 {
+		t.Errorf("warned %v", warned)
+	}
+
+	w2 := oomWorld(t, true, false)
+	w2.feed(processExited)
+	w2.luxSays(1, "failed", "exit code 137")
+	if o := w2.oomOutcome(w2.run.ID); o.status != "running" || o.failed != 0 {
+		t.Fatalf("lux ended the Run: %+v; want still held", o)
+	}
+	mustOwner(t, w2, `UPDATE runs SET harness_state = jsonb_set(harness_state, '{brokenTurn,at}', to_jsonb(now() - interval '5 minutes')) WHERE id = $1`, w2.run.ID)
+	w2.sweepOnce()
+	o := w2.oomOutcome(w2.run.ID)
+	if want := "the agent's turn failed: session/prompt: process exited (137); then its run ended: exit code 137"; o.status != "failed" || o.errText != want || o.failed != 1 {
+		t.Fatalf("%+v; want failed once with %q", o, want)
+	}
+	// A kill read once the Run has ended is not warned on it.
+	w2.restart()
+	w2.oomKill(1, 1)
+	if warned := ofType(w2.events(), evAgentWarning); len(warned) != 0 {
+		t.Errorf("warned on an ended Run: %v", warned)
+	}
+}
+
 // lux's own exited with reason oom (the container itself killed) is
 // retried once on the next larger size too.
 func TestAContainerOutOfMemoryExitIsRetriedOnce(t *testing.T) {

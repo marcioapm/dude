@@ -60,12 +60,18 @@ func (t *translator) oomKilled(ctx context.Context, tx pgx.Tx, s *Syncer, epoch,
 		return nil
 	}
 	var at time.Time
-	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&at); err != nil {
+	var live bool
+	if err := tx.QueryRow(ctx, `SELECT now(), status IN ('scheduled', 'starting', 'running') FROM runs WHERE id = $1`,
+		t.run.ID).Scan(&at, &live); err != nil {
 		return err
 	}
 	t.OOMKill = &oomKill{Epoch: epoch, Count: count, LimitBytes: limit, At: at}
 	if b := t.Broken; b != nil && b.Moved == "" && b.Epoch == epoch {
 		return t.stopSeen(ctx, tx, s, luxStop{Reason: "oom", Epoch: epoch, LimitBytes: limit})
+	}
+	if !live {
+		// An ended Run's failure is said already.
+		return nil
 	}
 	return s.event(ctx, tx, t.run, evAgentWarning, ledger.ActorSystem, map[string]any{
 		"message":  "a process in the agent's container was killed for running out of memory",

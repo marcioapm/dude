@@ -48,6 +48,8 @@ type brokenTurn struct {
 	At         time.Time `json:"at"`
 	Epoch      int       `json:"epoch"`
 	Moved      string    `json:"moved,omitempty"`
+	// lux's reason for ending the Run while the turn was held (ended).
+	Ended string `json:"ended,omitempty"`
 }
 
 // stopState is the part of harness_state about lux stopping the Run.
@@ -450,6 +452,8 @@ func (s *Syncer) failBroken(ctx context.Context, r phaseRun, read int64) error {
 			why = fmt.Sprintf("%s, and it was not running again within %s; %s",
 				luxStopWords(luxStop{Reason: b.Moved}, ""), cmp.Or(s.MoveWait, moveWait), b.Error)
 			more["luxStop"] = b.Moved
+		} else if b.Ended != "" {
+			why += "; then its run ended: " + b.Ended
 		}
 		if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = true,
 				harness_state = harness_state - 'brokenTurn'

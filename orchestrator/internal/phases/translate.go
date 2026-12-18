@@ -689,6 +689,11 @@ func (t *translator) ended(ctx context.Context, tx pgx.Tx, s *Syncer, state, rea
 			why += "; then its run ended: " + reason
 		}
 		event, more = why, stopPayload(*stop, agentErr)
+	case broken != nil && broken.Moved == "" && broken.Epoch == epoch && t.run.oomResizable():
+		// lux can end the Run before its memory.oom_kill is read: the turn
+		// stays held for heldWait, for the kill or failBroken to decide.
+		broken.Ended = reason
+		return nil
 	case broken != nil:
 		why = broken.Error + "; then its run ended: " + reason
 		event, more = why, map[string]any{"agentError": broken.AgentError}
