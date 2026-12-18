@@ -59,7 +59,7 @@ type stopState struct {
 	// A resumed round held for a replay: holdTimedOut.
 	TimedOut *timedOut `json:"timedOut,omitempty"`
 	// lux's last memory.oom_kill, and a phase Run held for its resize
-	// (oom.go).
+	// (oom.go); timedOut there is only the held failure's words.
 	OOMKill *oomKill  `json:"oomKill,omitempty"`
 	OOMHeld *timedOut `json:"oomHeld,omitempty"`
 	// A talker's exit no kill explained yet: when and in which placement.
