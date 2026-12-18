@@ -177,6 +177,8 @@ type execPlay struct {
 type Run struct {
 	ID   string
 	Spec json.RawMessage
+	// The OOM killer's kills in placement oomEpoch (OOMKill).
+	oomEpoch, oomKills int
 	// What dude's tool server answered its scripted calls (ToolAnswers).
 	toolAnswers []string
 	State       string

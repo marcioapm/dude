@@ -95,6 +95,9 @@ func (f *eventsLux) Output(ctx context.Context, _, _ string, _ int64, _ func(lux
 	return ctx.Err()
 }
 
+// Pools: lux lists none, which filters no size.
+func (f *eventsLux) Pools(context.Context) ([]lux.Pool, error) { return nil, nil }
+
 // snapshot is the Run as a sweep takes it up.
 func (w *heldWorld) snapshot() phaseRun {
 	w.t.Helper()

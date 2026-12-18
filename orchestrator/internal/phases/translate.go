@@ -505,6 +505,13 @@ func (t *translator) luxEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.F
 		var d struct{ UsedBytes, LimitBytes int64 }
 		_ = json.Unmarshal(f.EventData, &d)
 		return t.stopSeen(ctx, tx, s, luxStop{Reason: "disk", Epoch: f.Epoch, UsedBytes: d.UsedBytes, LimitBytes: d.LimitBytes})
+	case evLuxOOMKill:
+		var d struct {
+			Count      int   `json:"count"`
+			LimitBytes int64 `json:"limitBytes"`
+		}
+		_ = json.Unmarshal(f.EventData, &d)
+		return t.oomKilled(ctx, tx, s, f.Epoch, d.Count, d.LimitBytes)
 	case "exited":
 		if str("reason") == "oom" {
 			return t.stopSeen(ctx, tx, s, luxStop{Reason: "oom", Epoch: f.Epoch})
@@ -662,6 +669,14 @@ func (t *translator) ended(ctx context.Context, tx pgx.Tx, s *Syncer, state, rea
 			failure, agentErr = broken.Error, broken.AgentError
 		}
 		if held, err := t.holdTimedOut(ctx, tx, *stop, failure, agentErr); held || err != nil {
+			return err
+		}
+		sized, err := t.sized(ctx, tx, *stop)
+		if err != nil {
+			return err
+		}
+		stop = &sized
+		if held, err := t.holdOOM(ctx, tx, sized, failure, agentErr); held || err != nil {
 			return err
 		}
 		why = luxStopWords(*stop, s.timeout())
@@ -1440,6 +1455,14 @@ func (t *translator) turnFailed(ctx context.Context, tx pgx.Tx, s *Syncer, agent
 	if !t.run.talker() || t.movingNow() {
 		if held, err := t.luxStoppedTurn(ctx, tx, s, agentErr, reason); held || err != nil {
 			return err
+		}
+	} else if strings.Contains(agentErr, "process exited") {
+		// A talker is not held for lux's reason, but the OOM killer's,
+		// read already, is said.
+		if words, err := t.talkerOOM(ctx, tx); err != nil {
+			return err
+		} else if words != "" {
+			reason = words + "; " + reason
 		}
 	}
 	// A temporary model error (a rate limit, an overloaded upstream, a

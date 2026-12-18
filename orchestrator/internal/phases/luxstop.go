@@ -33,6 +33,8 @@ type luxStop struct {
 	Epoch      int    `json:"epoch"`
 	UsedBytes  int64  `json:"usedBytes,omitempty"`
 	LimitBytes int64  `json:"limitBytes,omitempty"`
+	// An oom stop's size, by name; LimitBytes is then its memory.
+	Size string `json:"size,omitempty"`
 }
 
 // brokenTurn is a phase Run's turn that failed because its agent's
@@ -54,6 +56,10 @@ type stopState struct {
 	Broken  *brokenTurn `json:"brokenTurn,omitempty"`
 	// A resumed round held for a replay: holdTimedOut.
 	TimedOut *timedOut `json:"timedOut,omitempty"`
+	// lux's last memory.oom_kill, and a phase Run held for its resize
+	// (oom.go).
+	OOMKill *oomKill  `json:"oomKill,omitempty"`
+	OOMHeld *timedOut `json:"oomHeld,omitempty"`
 }
 
 // How long a turn broken by its agent's process exiting waits for lux to
@@ -89,7 +95,7 @@ func luxStopWords(stop luxStop, timeout string) string {
 		}
 		return "lux stopped the Run: disk limit exceeded"
 	case "oom":
-		return "lux stopped the Run: out of memory (the container was killed)"
+		return oomWords(stop)
 	case luxTimeout:
 		return "lux stopped the Run at its time limit: " + timeout + " of running"
 	case "preempt":
@@ -215,6 +221,10 @@ func (t *translator) luxStoppedTurn(ctx context.Context, tx pgx.Tx, s *Syncer, a
 	if t.Broken == nil {
 		t.Broken = &brokenTurn{Error: reason, AgentError: agentErr, At: at, Epoch: t.epoch}
 	}
+	if stop == nil && strings.Contains(agentErr, "process exited") {
+		// The OOM killer took the agent's process just before.
+		stop = t.oomFor(at)
+	}
 	if stop == nil {
 		return true, nil
 	}
@@ -249,6 +259,13 @@ func (t *translator) failForLux(ctx context.Context, tx pgx.Tx, s *Syncer, stop 
 	if held, err := t.holdTimedOut(ctx, tx, stop, failure, agentErr); held || err != nil {
 		return err
 	}
+	stop, err := t.sized(ctx, tx, stop)
+	if err != nil {
+		return err
+	}
+	if held, err := t.holdOOM(ctx, tx, stop, failure, agentErr); held || err != nil {
+		return err
+	}
 	why := luxStopWords(stop, s.timeout())
 	if failure != "" {
 		why += "; " + failure
@@ -266,6 +283,9 @@ func stopPayload(stop luxStop, agentErr string) map[string]any {
 	p := map[string]any{"luxStop": stop.Reason}
 	if stop.UsedBytes > 0 {
 		p["usedBytes"], p["limitBytes"] = stop.UsedBytes, stop.LimitBytes
+	}
+	if stop.Size != "" {
+		p["size"] = stop.Size
 	}
 	if agentErr != "" {
 		p["agentError"] = agentErr
