@@ -33,6 +33,8 @@ type luxStop struct {
 	Epoch      int    `json:"epoch"`
 	UsedBytes  int64  `json:"usedBytes,omitempty"`
 	LimitBytes int64  `json:"limitBytes,omitempty"`
+	// An oom stop's size, by name; LimitBytes is then its memory.
+	Size string `json:"size,omitempty"`
 }
 
 // brokenTurn is a phase Run's turn that failed because its agent's
@@ -46,6 +48,8 @@ type brokenTurn struct {
 	At         time.Time `json:"at"`
 	Epoch      int       `json:"epoch"`
 	Moved      string    `json:"moved,omitempty"`
+	// lux's reason for ending the Run while the turn was held (ended).
+	Ended string `json:"ended,omitempty"`
 }
 
 // stopState is the part of harness_state about lux stopping the Run.
@@ -54,6 +58,12 @@ type stopState struct {
 	Broken  *brokenTurn `json:"brokenTurn,omitempty"`
 	// A resumed round held for a replay: holdTimedOut.
 	TimedOut *timedOut `json:"timedOut,omitempty"`
+	// lux's last memory.oom_kill, and a phase Run held for its resize
+	// (oom.go); timedOut there is only the held failure's words.
+	OOMKill *oomKill  `json:"oomKill,omitempty"`
+	OOMHeld *timedOut `json:"oomHeld,omitempty"`
+	// A talker's exit no kill explained yet: when and in which placement.
+	TalkerExit *brokenTurn `json:"talkerExit,omitempty"`
 }
 
 // How long a turn broken by its agent's process exiting waits for lux to
@@ -89,7 +99,7 @@ func luxStopWords(stop luxStop, timeout string) string {
 		}
 		return "lux stopped the Run: disk limit exceeded"
 	case "oom":
-		return "lux stopped the Run: out of memory (the container was killed)"
+		return oomWords(stop)
 	case luxTimeout:
 		return "lux stopped the Run at its time limit: " + timeout + " of running"
 	case "preempt":
@@ -215,6 +225,13 @@ func (t *translator) luxStoppedTurn(ctx context.Context, tx pgx.Tx, s *Syncer, a
 	if t.Broken == nil {
 		t.Broken = &brokenTurn{Error: reason, AgentError: agentErr, At: at, Epoch: t.epoch}
 	}
+	if stop == nil && strings.Contains(agentErr, "process exited") {
+		// The OOM killer took the agent's process just before: lux's
+		// reason from now on, as stopSeen records one.
+		if stop = t.oomFor(at); stop != nil {
+			t.LuxStop = stop
+		}
+	}
 	if stop == nil {
 		return true, nil
 	}
@@ -246,7 +263,8 @@ func (t *translator) moving(ctx context.Context, tx pgx.Tx, s *Syncer, reason st
 // failForLux fails the Run for lux's stop, the agent's failure after it.
 // Kept, as a failed turn is, unless lux stopped it at its time limit.
 func (t *translator) failForLux(ctx context.Context, tx pgx.Tx, s *Syncer, stop luxStop, failure, agentErr string) error {
-	if held, err := t.holdTimedOut(ctx, tx, stop, failure, agentErr); held || err != nil {
+	stop, held, err := t.holdForLux(ctx, tx, stop, failure, agentErr)
+	if held || err != nil {
 		return err
 	}
 	why := luxStopWords(stop, s.timeout())
@@ -266,6 +284,9 @@ func stopPayload(stop luxStop, agentErr string) map[string]any {
 	p := map[string]any{"luxStop": stop.Reason}
 	if stop.UsedBytes > 0 {
 		p["usedBytes"], p["limitBytes"] = stop.UsedBytes, stop.LimitBytes
+	}
+	if stop.Size != "" {
+		p["size"] = stop.Size
 	}
 	if agentErr != "" {
 		p["agentError"] = agentErr
@@ -325,14 +346,19 @@ func (s *Syncer) replayTimedOut(ctx context.Context, r phaseRun) error {
 		if held.Failure != "" {
 			failed += "; " + held.Failure
 		}
-		tag, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = false,
-				harness_state = harness_state - 'timedOut'
-			WHERE id = $1 AND status IN ('scheduled', 'starting', 'running')`, r.ID, failed)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		return s.failedTxWith(ctx, tx, r, failed, stopPayload(luxStop{Reason: luxTimeout}, held.AgentError))
+		return s.failHeldTx(ctx, tx, r, "timedOut", false, failed, stopPayload(luxStop{Reason: luxTimeout}, held.AgentError))
 	})
+}
+
+// failHeldTx fails a live Run a hold kept under harness_state's key.
+func (s *Syncer) failHeldTx(ctx context.Context, tx pgx.Tx, r phaseRun, key string, keep bool, why string, more map[string]any) error {
+	tag, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = $3,
+			harness_state = harness_state - $4::text
+		WHERE id = $1 AND status IN ('scheduled', 'starting', 'running')`, r.ID, why, keep, key)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	return s.failedTxWith(ctx, tx, r, why, more)
 }
 
 // stateSeen follows lux's state for a broken turn: lux resuming the Run,
@@ -430,6 +456,8 @@ func (s *Syncer) failBroken(ctx context.Context, r phaseRun, read int64) error {
 			why = fmt.Sprintf("%s, and it was not running again within %s; %s",
 				luxStopWords(luxStop{Reason: b.Moved}, ""), cmp.Or(s.MoveWait, moveWait), b.Error)
 			more["luxStop"] = b.Moved
+		} else if b.Ended != "" {
+			why += "; then its run ended: " + b.Ended
 		}
 		if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'failed', error = $2, ended_at = now(), turn_done_at = NULL, keep = true,
 				harness_state = harness_state - 'brokenTurn'

@@ -267,6 +267,8 @@ type phaseRun struct {
 	RetryDueAt    *time.Time
 	// Held by holdTimedOut, to be replayed in its slot.
 	TimedOut bool
+	// Held by holdOOM, to be resized in its slot.
+	OOMHeld bool
 }
 
 // conductor says whether r is its task's conductor: no phase, never
@@ -323,7 +325,7 @@ const runColumns = `r.id, r.organization_id, COALESCE(r.project_id, ''), COALESC
 	COALESCE(r.turn_done_at < now() - make_interval(secs => lim.warm_secs), false),
 	r.keep, COALESCE(r.kept_until <= now(), false), r.finishes, COALESCE(r.image_build_id, ''), ` + delivery.MoveUnsettled + `,
 	r.harness_state->'brokenTurn', COALESCE(extract(epoch FROM now() - (r.harness_state->'brokenTurn'->>'at')::timestamptz)::float8, 0),
-	r.retry_failures, r.retry_due_at, COALESCE(r.source_kind, ''), (r.harness_state ? 'timedOut')`
+	r.retry_failures, r.retry_due_at, COALESCE(r.source_kind, ''), (r.harness_state ? 'timedOut'), (r.harness_state ? 'oomHeld')`
 
 // runFrom is what runColumns reads from: the Run and its limits
 // (limitsFrom), whether it has anything open for a person (ask.open,
@@ -746,7 +748,7 @@ func scan(row pgx.Row) (phaseRun, error) {
 		&r.DudePause, &r.Waiting, &park, &r.Resumable, &r.Quiet, &r.Nudged, &r.QuietSince,
 		&r.PushResult, &r.PRFeedback, &r.FindingIDs, &r.BlockingSeverities, &r.Attempt, &r.WarmOver,
 		&r.Keep, &r.KeepExpired, &r.Finishes, &r.ImageBuildID, &r.Moving, &broken, &brokenSecs,
-		&r.RetryFailures, &r.RetryDueAt, &r.SourceKind, &r.TimedOut)
+		&r.RetryFailures, &r.RetryDueAt, &r.SourceKind, &r.TimedOut, &r.OOMHeld)
 	if err != nil {
 		return r, err
 	}
@@ -1207,6 +1209,9 @@ func (s *Syncer) advance(ctx context.Context, r phaseRun) (bool, error) {
 		// Whatever pause is pending: a paused spent lux Run would be
 		// stopped again at its resume.
 		return true, s.replayTimedOut(ctx, r)
+	case r.OOMHeld:
+		// As a time limit's: its lux Run is not resumed.
+		return true, s.resizeForOOM(ctx, r)
 	case r.Control == "pause_hard" || r.Control == "pause_graceful":
 		return true, s.pause(ctx, r)
 	case r.Status == statusRunning && r.Control == "none" && s.brokenOverdue(r):

@@ -505,6 +505,13 @@ func (t *translator) luxEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.F
 		var d struct{ UsedBytes, LimitBytes int64 }
 		_ = json.Unmarshal(f.EventData, &d)
 		return t.stopSeen(ctx, tx, s, luxStop{Reason: "disk", Epoch: f.Epoch, UsedBytes: d.UsedBytes, LimitBytes: d.LimitBytes})
+	case evLuxOOMKill:
+		var d struct {
+			Count      int   `json:"count"`
+			LimitBytes int64 `json:"limitBytes"`
+		}
+		_ = json.Unmarshal(f.EventData, &d)
+		return t.oomKilled(ctx, tx, s, f.Epoch, d.Count, d.LimitBytes)
 	case "exited":
 		if str("reason") == "oom" {
 			return t.stopSeen(ctx, tx, s, luxStop{Reason: "oom", Epoch: f.Epoch})
@@ -661,9 +668,11 @@ func (t *translator) ended(ctx context.Context, tx pgx.Tx, s *Syncer, state, rea
 		if broken != nil {
 			failure, agentErr = broken.Error, broken.AgentError
 		}
-		if held, err := t.holdTimedOut(ctx, tx, *stop, failure, agentErr); held || err != nil {
+		sized, held, err := t.holdForLux(ctx, tx, *stop, failure, agentErr)
+		if held || err != nil {
 			return err
 		}
+		stop = &sized
 		why = luxStopWords(*stop, s.timeout())
 		if failure != "" {
 			why += "; " + failure
@@ -674,6 +683,11 @@ func (t *translator) ended(ctx context.Context, tx pgx.Tx, s *Syncer, state, rea
 			why += "; then its run ended: " + reason
 		}
 		event, more = why, stopPayload(*stop, agentErr)
+	case broken != nil && broken.Moved == "" && broken.Epoch == epoch && t.run.oomResizable():
+		// lux can end the Run before its memory.oom_kill is read: the turn
+		// stays held for heldWait, for the kill or failBroken to decide.
+		broken.Ended = reason
+		return nil
 	case broken != nil:
 		why = broken.Error + "; then its run ended: " + reason
 		event, more = why, map[string]any{"agentError": broken.AgentError}
@@ -1099,6 +1113,9 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// A new turn: an idle held for a Claude turn's end is past.
 		t.claudeIdle = false
 		t.LastFailed = false
+		if err := t.oomSurvived(ctx, tx, s, epoch); err != nil {
+			return err
+		}
 		// Working again in a later placement: a move that broke its turn is over.
 		if t.Broken != nil && epoch > t.Broken.Epoch {
 			t.Broken = nil
@@ -1144,6 +1161,9 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	// A failed turn's idle: the turn is over, not done (turnFailed).
 	if t.LastFailed {
 		return nil
+	}
+	if err := t.oomSurvived(ctx, tx, s, t.epoch); err != nil {
+		return err
 	}
 	t.FailedTurns = 0
 	t.TurnRetries = 0
@@ -1440,6 +1460,14 @@ func (t *translator) turnFailed(ctx context.Context, tx pgx.Tx, s *Syncer, agent
 	if !t.run.talker() || t.movingNow() {
 		if held, err := t.luxStoppedTurn(ctx, tx, s, agentErr, reason); held || err != nil {
 			return err
+		}
+	} else if strings.Contains(agentErr, "process exited") {
+		// A talker is not held for lux's reason, but the OOM killer's,
+		// read already, is said.
+		if words, err := t.talkerOOM(ctx, tx); err != nil {
+			return err
+		} else if words != "" {
+			reason = words + "; " + reason
 		}
 	}
 	// A temporary model error (a rate limit, an overloaded upstream, a

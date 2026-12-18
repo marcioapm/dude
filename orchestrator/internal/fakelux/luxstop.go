@@ -31,6 +31,37 @@ func (s *Server) agentExits(run *Run) {
 	s.turnEnd(run, map[string]any{"stopReason": "", "error": ProcessExited}, true)
 }
 
+// MemoryOOMKill is lux's event for the kernel's OOM killer taking a
+// process in a Run's placement (lux's memory.oom_kill), the Run still
+// running: {count: the placement's kills so far, limitBytes}.
+const MemoryOOMKill = "memory.oom_kill"
+
+// OOMKill is the OOM killer taking a process in a running Run's container:
+// with agent, the agent's own (its turn in progress fails with
+// ProcessExited, before lux's event, as the kernel's kill reaches the
+// adapter first); without, a child of its (a test runner), the agent going
+// on. lux counts the kills per placement.
+func (s *Server) OOMKill(id string, agent bool, limitBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run := s.runs[id]
+	if run == nil || run.State != "running" {
+		return
+	}
+	if agent {
+		s.agentExits(run)
+	}
+	if run.oomEpoch != run.Epoch {
+		run.oomEpoch, run.oomKills = run.Epoch, 0
+	}
+	run.oomKills++
+	data := map[string]any{"count": run.oomKills}
+	if limitBytes > 0 {
+		data["limitBytes"] = limitBytes
+	}
+	s.luxEvent(run, MemoryOOMKill, data)
+}
+
 // ExceedDisk is lux finding a running Run over its disk limit: luxd stops
 // the placement with reason disk, then records the runner's disk.exceeded
 // with its numbers, in bytes, in that order (lux internal/server/runner.go:
