@@ -212,8 +212,8 @@ func (s *Syncer) resizeForOOM(ctx context.Context, r phaseRun) error {
 		// One step per size per slot: the resizes of the Runs this one
 		// replaced (replaced_by), not a sibling's of the same role.
 		if err := tx.QueryRow(ctx, `WITH RECURSIVE slot(id) AS (
-				SELECT id FROM runs WHERE replaced_by = $1
-				UNION SELECT p.id FROM runs p JOIN slot ON p.replaced_by = slot.id)
+				SELECT id FROM runs WHERE replaced_by = $1 AND task_id = $2
+				UNION SELECT p.id FROM runs p JOIN slot ON p.replaced_by = slot.id AND p.task_id = $2)
 			SELECT COALESCE((SELECT payload->'from'->>'name' FROM events
 				WHERE task_id = $2 AND event_type = $3 AND run_id IN (SELECT id FROM slot)
 				  AND $4 IN (payload->'from'->>'sizeId', payload->'to'->>'sizeId') ORDER BY cursor DESC LIMIT 1), '')`,
@@ -270,6 +270,7 @@ func (s *Syncer) oomRestart(ctx context.Context, tx pgx.Tx, r phaseRun, plan oom
 	}
 	// As request_machine's raise: later Runs of the role run on it too.
 	// Only ever up: a sibling's raise as large or larger stands.
+	// (memory_mib, cpus) compares lexicographically: larger by memory first, on purpose.
 	raise := delivery.Raise{SizeID: to.SizeID, AskedBy: r.ID, Role: plan.role, At: time.Now().UTC(),
 		Reason: "it ran out of memory on " + sizeOf(from)}
 	layer, _ := json.Marshal(raise)
