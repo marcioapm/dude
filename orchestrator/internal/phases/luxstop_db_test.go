@@ -63,6 +63,8 @@ type eventsLux struct {
 	getErr error
 	gets   int
 	stops  int
+	// Pools' error.
+	poolsErr error
 }
 
 func (f *eventsLux) Get(_ context.Context, id string) (lux.Run, error) {
@@ -95,8 +97,12 @@ func (f *eventsLux) Output(ctx context.Context, _, _ string, _ int64, _ func(lux
 	return ctx.Err()
 }
 
-// Pools: lux lists none, which filters no size.
-func (f *eventsLux) Pools(context.Context) ([]lux.Pool, error) { return nil, nil }
+// Pools: lux lists none, which filters no size; poolsErr unread.
+func (f *eventsLux) Pools(context.Context) ([]lux.Pool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.poolsErr
+}
 
 // snapshot is the Run as a sweep takes it up.
 func (w *heldWorld) snapshot() phaseRun {

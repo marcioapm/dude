@@ -179,10 +179,20 @@ type oomResize struct {
 // resizeForOOM restarts a held Run in its slot on the next larger size by
 // memory lux's pools can take, raised for its role in the task; else fails.
 func (s *Syncer) resizeForOOM(ctx context.Context, r phaseRun) error {
-	pools, _ := delivery.LoadPools(ctx, s.Lux)
+	// Unread, the pools or the Run would filter no size: retried later, as
+	// request_machine refuses (ErrPoolsUnread). A Run lux lost is no matter.
+	var pools []lux.Pool
 	var run lux.Run
-	if s.Lux != nil && r.LuxRunID != "" {
-		run, _ = s.Lux.Get(ctx, r.LuxRunID)
+	if s.Lux != nil {
+		var err error
+		if pools, err = s.Lux.Pools(ctx); err != nil {
+			return s.retryLater(ctx, r, fmt.Errorf("%w: %w", delivery.ErrPoolsUnread, err))
+		}
+		if r.LuxRunID != "" {
+			if run, err = s.Lux.Get(ctx, r.LuxRunID); err != nil && !lux.IsNotFound(err) {
+				return s.retryLater(ctx, r, err)
+			}
+		}
 	}
 	var plan oomResize
 	var busy, resized bool

@@ -3,6 +3,7 @@ package phases
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -517,6 +518,40 @@ func TestAnOutOfMemoryResizeNeverLowersTheRolesRaise(t *testing.T) {
 	w.sweepOnce()
 	if o := w.oomOutcome(w.run.ID); o.status != "aborted" || o.resized != 1 || o.raise != "msz_xl"+w.run.Org {
 		t.Fatalf("%+v; want replaced, the raise still XL", o)
+	}
+}
+
+// lux's pools, or the lux Run, cannot be read when the sweep takes up a
+// Run held for its resize: nothing is chosen blind. The Run stays held, to
+// be retried later, and is resized once lux answers.
+func TestAnOutOfMemoryResizeWaitsForLuxsPools(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*eventsLux)
+	}{
+		{"pools", func(l *eventsLux) { l.poolsErr = errors.New("lux is down") }},
+		{"the Run", func(l *eventsLux) { l.getErr = errors.New("lux is down") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := oomWorld(t, true, false)
+			l := w.s.Lux.(*eventsLux)
+			tc.set(l)
+			w.feed(processExited)
+			w.oomKill(1, 1)
+			w.sweepOnce()
+			if o := w.oomOutcome(w.run.ID); o.status != "running" || o.newRun != "" || o.failed != 0 {
+				t.Fatalf("%+v; want still held", o)
+			}
+			if n := w.count(`SELECT count(*) FROM runs WHERE id = $1 AND retry_due_at > now() AND harness_state ? 'oomHeld'`, w.run.ID); n != 1 {
+				t.Fatalf("not held for a retry later")
+			}
+			l.poolsErr, l.getErr = nil, nil
+			mustOwner(t, w, `UPDATE runs SET retry_due_at = NULL, next_attempt_at = NULL WHERE id = $1`, w.run.ID)
+			w.sweepOnce()
+			if o := w.oomOutcome(w.run.ID); o.status != "aborted" || o.resized != 1 {
+				t.Fatalf("%+v; want replaced once lux answers", o)
+			}
+		})
 	}
 }
 
