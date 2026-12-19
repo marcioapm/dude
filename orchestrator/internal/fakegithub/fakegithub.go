@@ -227,6 +227,13 @@ type Server struct {
 	downloadAuth []string
 	// Actions workflow runs by id (joblogs.go: SetWorkflowRun).
 	WorkflowRuns map[int64]WorkflowRun
+	// RunsOnCommit lists a commit's check runs as the jobs of every
+	// WorkflowRun at that head, as GitHub does, in place of SetChecks'
+	// "run:…" one. RunsListingStatus, when set, answers /actions/runs with
+	// it (403, 404: no Actions); RunsListed counts the listings asked.
+	RunsOnCommit      bool
+	RunsListingStatus int
+	RunsListed        int
 	// Workflow dispatches asked for (dispatch.go), in order; DispatchStatus,
 	// when set, is what a dispatch answers instead (422: no
 	// workflow_dispatch trigger). DispatchRunID, when set, is the id of a
@@ -1700,6 +1707,10 @@ func (s *Server) workflowRunLocked(id int64) (WorkflowRun, bool) {
 func (s *Server) checkRuns(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	state, forbidden, message, id, matrix := s.checks, s.CheckRunsForbidden, s.CheckRunsForbiddenMessage, s.CheckRunID, slices.Clone(s.MatrixJobs)
+	if s.RunsOnCommit {
+		state = ""
+	}
+	onCommit := s.commitJobsLocked(r.PathValue("sha"))
 	if id == 0 {
 		id = DefaultCheckRunID
 	}
@@ -1736,8 +1747,39 @@ func (s *Server) checkRuns(w http.ResponseWriter, r *http.Request) {
 				"completed_at": "2026-09-28T10:04:12Z"})
 		}
 	}
+	runs = append(runs, onCommit...)
 	write(w, 200, map[string]any{"total_count": len(runs), "check_runs": runs})
 }
+
+// commitJobsLocked are the check runs of RunsOnCommit's workflow runs at
+// sha: each job, in its run's check suite, linked to its job.
+func (s *Server) commitJobsLocked(sha string) []any {
+	if !s.RunsOnCommit {
+		return nil
+	}
+	ids := slices.Sorted(maps.Keys(s.WorkflowRuns))
+	out := []any{}
+	for _, id := range ids {
+		run := s.WorkflowRuns[id]
+		if run.HeadSHA != sha {
+			continue
+		}
+		for _, j := range run.Jobs {
+			status, conclusion := cmp.Or(j.Status, "completed"), any(j.Conclusion)
+			if status != "completed" {
+				conclusion = nil
+			}
+			out = append(out, map[string]any{"id": j.ID, "name": j.Name, "status": status, "conclusion": conclusion,
+				"app": map[string]string{"slug": "github-actions"}, "check_suite": map[string]int64{"id": checkSuiteOf(id)},
+				"html_url":   fmt.Sprintf("https://github.test/%s/actions/runs/%d/job/%d", s.Slug, id, j.ID),
+				"started_at": "2026-09-28T10:00:00Z", "completed_at": "2026-09-28T10:04:12Z"})
+		}
+	}
+	return out
+}
+
+// checkSuiteOf is the fake's check suite of workflow run id.
+func checkSuiteOf(id int64) int64 { return id + 1_000_000_000 }
 
 func (s *Server) reviews(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()

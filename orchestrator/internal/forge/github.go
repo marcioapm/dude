@@ -126,6 +126,11 @@ type Check struct {
 	// a later read given this check (WithKnownChecks) reuses it without
 	// reading its annotations again. See cancelledSettle.
 	Settled bool `json:"settled,omitempty"`
+	// An Actions check whose workflow run a later completed run of the same
+	// workflow on the same commit replaced (SupersededBy, its id): kept in
+	// the list, but it counts toward nothing and never fails.
+	Superseded   bool  `json:"superseded,omitempty"`
+	SupersededBy int64 `json:"supersededBy,omitempty"`
 }
 
 // CheckRunsForbidden: GitHub refused the check-runs listing (403, not a
@@ -135,8 +140,11 @@ const (
 	CheckUnavailable   = "unavailable"
 )
 
-// Failed says the check finished and failed: what wakes a fixer.
-func (c Check) Failed() bool { return checkRunState(c.Status, c.Conclusion) == ChecksFailing }
+// Failed says the check finished and failed: what wakes a fixer. A
+// superseded check never has.
+func (c Check) Failed() bool {
+	return !c.Superseded && checkRunState(c.Status, c.Conclusion) == ChecksFailing
+}
 
 // TimedOut says the check hit its time limit: an app reported it
 // timed_out, or GitHub cancelled an Actions job at its timeout-minutes,
@@ -864,6 +872,9 @@ func (g *GitHub) checks(ctx context.Context, slug, sha string) (string, []Check,
 	// An agent's read stops at 3 pages or 300 checks in all, saying it cut.
 	cut := false
 	known, annotationReads := knownVerdicts(ctx), 0
+	// Check runs are rolled up after the loop, once superseded ones are known.
+	firstRun := len(list)
+	suites := map[int64]int64{}
 pages:
 	for page, seen := 1, 0; ; page++ {
 		if isAgentRead(ctx) && (page > 3 || seen >= 300) {
@@ -884,6 +895,9 @@ pages:
 				App         *struct {
 					Slug string `json:"slug"`
 				} `json:"app"`
+				CheckSuite *struct {
+					ID int64 `json:"id"`
+				} `json:"check_suite"`
 			} `json:"check_runs"`
 		}
 		err := g.do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", slug, sha, page), nil, &runs)
@@ -931,13 +945,15 @@ pages:
 					}
 				}
 			}
-			rollup = worseChecks(rollup, checkRunState(r.Status, r.Conclusion))
 			link := r.HTMLURL
 			if link == "" {
 				link = r.DetailsURL
 			}
 			c := Check{Name: r.Name, Status: r.Status, Conclusion: r.Conclusion, URL: link,
 				DurationMs: elapsed(r.StartedAt, r.CompletedAt), RunID: r.ID, App: app, Settled: settled}
+			if r.CheckSuite != nil && app == ActionsApp {
+				suites[r.ID] = r.CheckSuite.ID
+			}
 			list = append(list, c)
 		}
 		seen += len(runs.CheckRuns)
@@ -945,7 +961,125 @@ pages:
 			break
 		}
 	}
+	if err := g.markSuperseded(ctx, slug, sha, list[firstRun:], suites); err != nil {
+		return "", nil, false, err
+	}
+	for _, c := range list[firstRun:] {
+		if c.Status != CheckUnavailable && !c.Superseded {
+			rollup = worseChecks(rollup, checkRunState(c.Status, c.Conclusion))
+		}
+	}
 	return rollup, list, cut, nil
+}
+
+// actionsRun is one workflow run on a commit, as /actions/runs lists it.
+type actionsRun struct {
+	ID           int64  `json:"id"`
+	WorkflowID   int64  `json:"workflow_id"`
+	RunNumber    int64  `json:"run_number"`
+	Status       string `json:"status"`
+	CreatedAt    string `json:"created_at"`
+	CheckSuiteID int64  `json:"check_suite_id"`
+}
+
+// newer says run a started after run b of the same workflow: run numbers
+// count up per workflow, a re-run keeps its number (and its id).
+func (a actionsRun) newer(b actionsRun) bool {
+	if a.RunNumber != b.RunNumber && a.RunNumber != 0 && b.RunNumber != 0 {
+		return a.RunNumber > b.RunNumber
+	}
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
+	}
+	return a.ID > b.ID
+}
+
+// markSuperseded marks the Actions check runs whose workflow run is older
+// than a completed run of the same workflow on sha: that newer run's
+// result is the workflow's, and the old one no longer counts. A newer run
+// still going supersedes nothing yet. Each check's run is read from its
+// job link, else its check suite. Only when the checks span two workflow
+// runs or more is GitHub asked, once per sync: the commit's runs, paged
+// (one list call against one call per check run). A listing GitHub
+// refuses (403, 404: no Actions) marks nothing, today's reading; a rate
+// limit or a failure that may pass fails the read, as checks does.
+func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []Check, suites map[int64]int64) error {
+	distinct := map[[2]int64]bool{}
+	for _, c := range checks {
+		if c.App != ActionsApp {
+			continue
+		}
+		if run, ok := workflowRunOf(c); ok {
+			distinct[[2]int64{run, 0}] = true
+		} else if s := suites[c.RunID]; s != 0 {
+			distinct[[2]int64{0, s}] = true
+		}
+	}
+	if len(distinct) < 2 {
+		return nil
+	}
+	most := 10
+	if isAgentRead(ctx) {
+		most = 3
+	}
+	var runs []actionsRun
+	for page := 1; page <= most; page++ {
+		var listed struct {
+			TotalCount int          `json:"total_count"`
+			Runs       []actionsRun `json:"workflow_runs"`
+		}
+		err := g.do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=100&page=%d", slug, url.QueryEscape(sha), page), nil, &listed)
+		if err != nil {
+			if Refused(err) {
+				return nil
+			}
+			return err
+		}
+		runs = append(runs, listed.Runs...)
+		if len(listed.Runs) < 100 || len(runs) >= listed.TotalCount {
+			break
+		}
+	}
+	byID, bySuite := map[int64]actionsRun{}, map[int64]actionsRun{}
+	for _, r := range runs {
+		byID[r.ID] = r
+		if r.CheckSuiteID != 0 {
+			bySuite[r.CheckSuiteID] = r
+		}
+	}
+	runOf := func(c Check) (actionsRun, bool) {
+		if run, linked := workflowRunOf(c); linked {
+			r, ok := byID[run]
+			return r, ok
+		}
+		r, ok := bySuite[suites[c.RunID]]
+		return r, ok && suites[c.RunID] != 0
+	}
+	// Only a run whose own checks are in the list supersedes: one cut off
+	// an agent's read would leave the workflow with no result counted.
+	listed := map[int64]bool{}
+	for _, c := range checks {
+		if r, ok := runOf(c); ok && c.App == ActionsApp {
+			listed[r.ID] = true
+		}
+	}
+	for i := range checks {
+		c := &checks[i]
+		if c.App != ActionsApp {
+			continue
+		}
+		own, ok := runOf(*c)
+		if !ok || own.WorkflowID == 0 {
+			continue
+		}
+		for _, r := range runs {
+			if r.WorkflowID == own.WorkflowID && r.Status == "completed" && listed[r.ID] && r.newer(own) {
+				c.Superseded, c.SupersededBy = true, r.ID
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // elapsed is the milliseconds between two GitHub timestamps, or 0.

@@ -531,7 +531,12 @@ implement → review (fan-out) ⟲ fix → simplify → [review of its diff ⟲ 
 - **The PR loop** (`internal/prs`, `forge/classify.go`): a webhook says which
   PR changed; the orchestrator reads that PR, records what changed, and
   signals the workflow only for what the classifier deems actionable — a
-  change request or a failing check. Merged → task `done`; closed →
+  change request or a failing check. An Actions check whose workflow run
+  a newer completed run of the same workflow on the same head replaced is
+  kept in the list marked `superseded` and counts toward nothing
+  (`forge.markSuperseded`: one `/actions/runs?head_sha=` listing per sync,
+  only when the head's checks span two workflow runs; refused, nothing is
+  marked). Merged → task `done`; closed →
   `aborted`. Once none is left open, the end reaches the delivery at
   whatever step it is parked on (`delivery/pr_ended.go`): live phase Runs
   are aborted, a pending conductor decision dropped and an escalation

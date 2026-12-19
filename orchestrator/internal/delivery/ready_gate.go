@@ -1140,6 +1140,9 @@ func checksAt(f forge.ReadinessFacts, p GateFacts, inGrace bool) (bool, string) 
 		if c.App == "github-actions" {
 			actions = true
 		}
+		if c.Superseded {
+			continue // a newer run of its workflow has the say
+		}
 		switch forge.CheckOutcome(c) {
 		case forge.ChecksFailing:
 			failing = append(failing, c.Name)
