@@ -2,8 +2,11 @@ package delivery
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/marciomartins/dude/orchestrator/internal/capabilities"
 )
 
 // The merge-not-rebase rule is dude's, not the role's: no saved prompt for a
@@ -150,6 +153,120 @@ func TestTheConductorIsToldToAnswerOnThePullRequest(t *testing.T) {
 				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
 			}
 		}
+	}
+}
+
+// saysOnce reports each of want that got, rendered for who, does not say
+// exactly once.
+func saysOnce(t *testing.T, who, got string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if strings.Count(got, w) != 1 {
+			t.Errorf("%s should say %q once", who, w)
+		}
+	}
+}
+
+// The conductor's rules for a pull request reviewer's findings, under every
+// saved-prompt mode, and their tool-free sentences in the least render that
+// carries them:
+//   - a reviewer's request for a person's decision stops fixes on what it
+//     names until the person picks among the reviewer's choices; an accepted
+//     risk is recorded on the pull request and re-reviewed (no tools granted);
+//   - a defect the target branch already has through an existing path is a
+//     follow-up, said on the pull request with the base path as evidence (the
+//     review loop is there only with start_phase: conduct alone);
+//   - a fix in shared code names the other callers the conductor knows of.
+func TestTheConductorsRulesForAPullRequestReviewersFindings(t *testing.T) {
+	none, conduct := capabilities.Grants{}, capabilities.Of(capabilities.Conduct)
+	for _, c := range []struct {
+		rule     string
+		in       InstructionsInput
+		least    *capabilities.Grants
+		toolFree []string
+		// granted are said only with the tools; leastOnly only without them.
+		granted, leastOnly, leastLacks []string
+	}{{
+		rule:  "a request for a person's decision",
+		in:    InstructionsInput{Tools: true},
+		least: &none,
+		toolFree: []string{
+			"Before you act on the newest review from each reviewer that asks for changes, read it whole when its excerpt is cut",
+			"a request for a person's decision usually sits at its end, such as for human adjudication, or to weigh criteria still open after several attempts.",
+			"A request is open only in a reviewer's newest review; while one is, start no fix for the criteria it names.",
+			"Ask the person one question offering the reviewer's choices: fix it here (saying what the next round would change), accept the specific risk, or change what the task promises.",
+			"Recommend one, with the facts: how many rounds the pull request has had, how much it grew, and which of the last rounds' issues came from the round before's fix.",
+			"Still fix what the reviewer marks as independently actionable.",
+			"When the person accepts a risk, record it on the pull request: one conversation comment",
+			"Wherever you offer leaving the merge to a person over a reviewer's request for changes, offer accepting the risk this way too.",
+		},
+		granted: []string{
+			"(name its id): a request",
+			"one conversation comment (`reply_on_pull_request`, without in_reply_to) that names the person",
+			"names the person and each criterion accepted, quotes their answer, and names the follow-up task (`create_task`)",
+			"Then ask that reviewer to review again (`request_review`; when refused, tell the person, who can ask the reviewer or merge).",
+		},
+	}, {
+		rule:  "a defect the target branch already has",
+		in:    InstructionsInput{Tools: true, Checkouts: true},
+		least: &conduct,
+		toolFree: []string{
+			"Before you brief a fix for, or ask the person about, one in code the target branch already has (a pull request reviewer's included), check whether it happens there",
+			"(read it at the merge base with git, without building",
+			"the same code, reached from an entry point that exists there, with the same outcome. If so it predates the change, even when the change adds another way to reach it: it is right but a follow-up",
+			"you say so on the pull request with the base path as evidence (file:line at the merge base)",
+			"One this change made reachable, more frequent or worse is this change's.",
+			"Say which in any question to the person about it.",
+		},
+		granted:    []string{"(read it at the merge base with git, without building; `sync_base` fetches it as lux/<base> when missing)"},
+		leastOnly:  []string{"(read it at the merge base with git, without building): the same code"},
+		leastLacks: []string{"sync_base"},
+	}, {
+		rule:    "a fix in shared code",
+		in:      InstructionsInput{Tools: true},
+		granted: []string{"A fix in code other paths share names in its brief the other callers you know of."},
+	}} {
+		for mode, got := range underEveryMode(RoleConductor, "", c.in) {
+			saysOnce(t, fmt.Sprintf("%s: the conductor's instructions (%s)", c.rule, mode), got, slices.Concat(c.toolFree, c.granted)...)
+		}
+		if c.least == nil {
+			continue
+		}
+		in := c.in
+		in.Grants = c.least
+		got := Instructions(RoleConductor, "", in)
+		saysOnce(t, c.rule+": the conductor's least instructions", got, slices.Concat(c.toolFree, c.leastOnly)...)
+		for _, lacks := range c.leastLacks {
+			if strings.Contains(got, lacks) {
+				t.Errorf("%s: the conductor's least instructions name %q", c.rule, lacks)
+			}
+		}
+	}
+}
+
+// A fix in shared code is checked at its other callers by the fixer and by
+// the review of that fix.
+func TestAFixInSharedCodeIsCheckedAtItsOtherCallers(t *testing.T) {
+	// The fixer's rule is its stance: a saved prompt that replaces it drops it.
+	for mode, got := range underEveryMode("fixer", "", InstructionsInput{Tools: true}) {
+		for _, want := range []string{"When the fix changes code other paths share (a helper, a hook, a serializer, a schema), find its other callers first.",
+			"Keep the change on the path the finding is about where you can; where you cannot, name the callers it changes and run the tests covering them.",
+			"When that code is widely used, keep the fix local, or ask your conductor before you change shared behaviour."} {
+			if has := strings.Count(got, want) == 1; has != (mode == "built-in" || mode == "project add") {
+				t.Errorf("the fixer's instructions (%s) say %q: %v", mode, want, has)
+			}
+		}
+	}
+	// A fixer that cannot ask says so in its report instead.
+	none := capabilities.Grants{}
+	got := Instructions("fixer", "", InstructionsInput{Tools: true, Grants: &none})
+	saysOnce(t, "the fixer that cannot ask", got, "When that code is widely used, keep the fix local; a change to shared behaviour you cannot avoid, say in your report.")
+	if strings.Contains(got, "ask your conductor before you change shared behaviour") {
+		t.Error("the fixer that cannot ask is told to ask")
+	}
+	for _, of := range []string{RangePullRequestFix, RangeFixRound} {
+		got := Prompt(PhaseReview, PromptInput{Category: "correctness", ReviewBase: map[string]string{"api": "aaa111"}, ReviewOf: of})
+		saysOnce(t, of+": the reviewer", got, "where it changed code other paths share, check those other callers, not only the lines it touched.")
 	}
 }
 
