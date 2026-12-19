@@ -153,6 +153,29 @@ func TestTheConductorIsToldToAnswerOnThePullRequest(t *testing.T) {
 	}
 }
 
+// A pull request reviewer's request for a person's decision stops fixes on
+// what it names until the person picks among the reviewer's choices; an
+// accepted risk is recorded on the pull request and re-reviewed.
+func TestAReviewersRequestForAPersonsDecisionIsPutToThePerson(t *testing.T) {
+	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
+		for _, want := range []string{
+			"Read each review on the task's pull requests whole, its end included, before you act on it",
+			"a reviewer's request for a person's decision usually sits at the end",
+			"While such a request is open, start no fix for the criteria it names.",
+			"fix it here (saying what the next round would change), accept the specific risk, or change what the task promises",
+			"how many rounds the pull request has had, how much it grew, and which of the last rounds' issues came from the round before's fix",
+			"Still fix what the reviewer marks as independently actionable.",
+			"names the person and each criterion accepted, quotes their answer, and names the follow-up task tracking it (`create_task`)",
+			"Then ask that reviewer to review again (`request_review`).",
+			"offer accepting the risk this way too",
+		} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
+			}
+		}
+	}
+}
+
 // A pull request reviewer's finding goes through the same gates: a defect
 // the target branch already has through an existing path is a follow-up,
 // said on the pull request with the base path as evidence.
