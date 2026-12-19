@@ -20,18 +20,25 @@ func reviewOnlyConductorRefusal(key string) bool {
 // A review-only task's reviewer is told what holds the author's merge
 // (contracts/severity under ReviewOnly): medium or above, rated by what
 // happens if it merges, a low never; and introduced: no only for lines the
-// pull request did not write. The writing reviewer's file
+// pull request did not write; a new call is introduced only for a failure
+// it newly reaches or worsens. The writing reviewer's file
 // (instructions-reviewer-builtin) carries none of it.
 func TestGoldenReviewOnlyReviewerInstructions(t *testing.T) {
+	const reachedBefore = "makes a failure reachable that was not, or more frequent or worse: a new way to reach a failure the base already reaches, with the same outcome, is not"
 	in := goldenTask()
 	in.Tools, in.CLI, in.BlockingSeverities, in.ReviewOnly = true, true, fixBarSeverities, true
 	in.Repositories = readOnlyRepos()
 	got := Instructions("reviewer", "correctness", in.InstructionsInput())
 	for _, want := range []string{"Only a finding at `medium` or above that this pull request introduced holds the author's merge",
-		"`introduced: no` only for a problem in lines this pull request did not write"} {
+		"`introduced: no` only for a problem in lines this pull request did not write",
+		reachedBefore} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the review-only reviewer's file lacks %q", want)
 		}
+	}
+	// The review-only conductor's contract judges a new call the same way.
+	if c := render(reviewOnlyContractTmpl, 7); !strings.Contains(c, reachedBefore) {
+		t.Errorf("the review-only contract lacks %q", reachedBefore)
 	}
 	in.ReviewOnly = false
 	if w := Instructions("reviewer", "correctness", in.InstructionsInput()); strings.Contains(w, "holds the author's merge") ||
