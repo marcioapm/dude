@@ -305,7 +305,7 @@ func TestPullRequestsGivesStateChecksReviewsAndFeedback(t *testing.T) {
 	mustExec(t, f.owner, `INSERT INTO pull_requests (id, organization_id, project_id, task_id, repository_id, number, url, head_branch,
 			base_branch, head_sha, title, state, checks, review, checks_json, reviews_json, unresolved_threads)
 		VALUES ('pr_s', $1, $2, $3, 'repo_s', 88, 'https://x/pull/88', 'dude/x/attempt-1', 'main', '5d1e0aa', 'Retry', 'merged',
-			'passing', 'approved', '[{"name":"ci","status":"completed","conclusion":"success"}]',
+			'passing', 'approved', '[{"name":"ci","status":"completed","conclusion":"success"},{"name":"ci","status":"completed","conclusion":"cancelled","superseded":true}]',
 			'[{"login":"tiago","state":"APPROVED"}]', 0)`, f.org, f.project, f.item)
 	long := strings.Repeat("browser tab will look hung past ~10s, cap it. ", 20)
 	for i, c := range []struct{ author, kind, body, ignored string }{
@@ -338,7 +338,8 @@ func TestPullRequestsGivesStateChecksReviewsAndFeedback(t *testing.T) {
 	}
 	p := out.PullRequests[0]
 	if p.Repo != "sdk" || p.Number != 88 || p.State != "merged" || p.Head != "5d1e0aa" || p.Checks != "passing" || p.Review != "approved" ||
-		len(p.CheckDetails) != 1 || p.CheckDetails[0]["conclusion"] != "success" || len(p.Reviews) != 1 || p.FeedbackTotal != 3 {
+		len(p.CheckDetails) != 2 || p.CheckDetails[0]["conclusion"] != "success" || p.CheckDetails[0]["superseded"] != nil ||
+		p.CheckDetails[1]["superseded"] != true || len(p.Reviews) != 1 || p.FeedbackTotal != 3 {
 		t.Errorf("pull request: %+v", p)
 	}
 	if len(p.Feedback) != 3 {
