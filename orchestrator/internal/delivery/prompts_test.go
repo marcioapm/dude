@@ -153,6 +153,25 @@ func TestTheConductorIsToldToAnswerOnThePullRequest(t *testing.T) {
 	}
 }
 
+// A pull request reviewer's finding goes through the same gates: a defect
+// the target branch already has through an existing path is a follow-up,
+// said on the pull request with the base path as evidence.
+func TestADefectTheTargetBranchAlreadyHasIsAFollowUp(t *testing.T) {
+	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
+		for _, want := range []string{
+			"check whether it already happens on the target branch: the same code, reached from an entry point that exists there, with the same outcome",
+			"even when the change adds another way to reach it",
+			"you say so on the pull request with the base path as evidence (file:line at the merge base)",
+			"One this change made reachable, more frequent or worse is this change's.",
+			"Say which it is in any question to the person about it.",
+		} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
+			}
+		}
+	}
+}
+
 // A fix in shared code is checked at its other callers: by the conductor's
 // brief, by the fixer and by the review of that fix.
 func TestAFixInSharedCodeIsCheckedAtItsOtherCallers(t *testing.T) {
