@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakegithub"
 )
 
@@ -182,4 +183,42 @@ func TestADraftMarkedReadyAndApprovedInOneSyncWakesOnce(t *testing.T) {
 		t.Fatalf("%d approval reasons, want 1", n)
 	}
 	w.wokenWith(task, "alice approved pull request target#1")
+}
+
+// An adopted pull request's approvals given before it was taken over are
+// recorded with it: no sync wakes the conductor for them. One given after
+// wakes it once.
+func TestAnAdoptedPullRequestsEarlierApprovalWakesNobody(t *testing.T) {
+	w := conducting(t)
+	w.gh.SetChecks("pending")
+	n := w.gh.OpenAsPerson("alice", "feature/greet", "main", "Greet")
+	w.gh.Review(n, "bo", "APPROVED")
+	wi := w.adopted("pr", n, "feature/greet", "main", delivery.ModeReview)
+	if status, out := w.call("/internal/tasks/"+wi+"/talk", map[string]any{}); status != 201 {
+		t.Fatalf("talk: %d %v", status, out)
+	}
+	w.until("its first decision", func() bool { return w.decisionAt(wi) != "" })
+	w.syncs(3)
+	if k := w.approvalWakes(wi); k != 0 {
+		t.Fatalf("%d approval reasons for an approval given before the adoption, want 0", k)
+	}
+	w.gh.Review(n, "cy", "APPROVED")
+	w.syncs(3)
+	if k := w.approvalWakes(wi); k != 1 {
+		t.Fatalf("%d approval reasons for an approval given after, want 1", k)
+	}
+}
+
+// A review-only task's conductor is not woken by an approval: dude
+// delivered nothing there, and it is never ready to merge.
+func TestAnApprovalWakesNoReviewOnlyConductor(t *testing.T) {
+	w := conducting(t)
+	w.gh.SetChecks("pending")
+	wi, n := w.adoptedConducted(delivery.ModeReviewOnly)
+	w.syncs(2)
+	w.gh.Review(n, "cy", "APPROVED")
+	w.syncs(3)
+	if k := w.approvalWakes(wi); k != 0 {
+		t.Fatalf("%d approval reasons on a review-only task, want 0", k)
+	}
 }

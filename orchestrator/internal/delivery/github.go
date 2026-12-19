@@ -157,8 +157,13 @@ func approvalLine(a Approval) string {
 // reviewer's approval, keyed by the pull request, head, reviewer and
 // verdict: every sync, webhook or sweep that reads it records it once. The
 // caller decides a conductor, not a quiet one, decides the delivery, as
-// for CloseOutTx; a person's Stop holds it as every reason is held.
+// for CloseOutTx; a person's Stop holds it as every reason is held. A
+// review-only task records nothing: dude delivered nothing there, and it
+// is never ready to merge (moveReadiness).
 func ApprovalTx(ctx context.Context, tx pgx.Tx, org, taskID string, a Approval) (bool, error) {
+	if _, reviewOnly, err := reviewOnlyTx(ctx, tx, taskID); err != nil || reviewOnly {
+		return false, err
+	}
 	key := fmt.Sprintf("%s%s#%d@%s:%s:APPROVED", ApprovalKeyPrefix, a.Repo, a.Number, a.Head, strings.ToLower(a.Login))
 	sum := sha256.Sum256([]byte(key))
 	return RecordWakeTx(ctx, tx, org, taskID, "decision", ApprovalKeyPrefix+hex.EncodeToString(sum[:16]), approvalLine(a))
