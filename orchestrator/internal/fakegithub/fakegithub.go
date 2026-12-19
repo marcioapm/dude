@@ -234,6 +234,11 @@ type Server struct {
 	RunsOnCommit      bool
 	RunsListingStatus int
 	RunsListed        int
+	// HideRunChecks leaves those workflow runs' jobs out of the commit's
+	// check runs (RunsOnCommit); JobLinksWithoutJob links each job to its
+	// run alone (no /job/), so only its check suite names the run.
+	HideRunChecks      []int64
+	JobLinksWithoutJob bool
 	// Workflow dispatches asked for (dispatch.go), in order; DispatchStatus,
 	// when set, is what a dispatch answers instead (422: no
 	// workflow_dispatch trigger). DispatchRunID, when set, is the id of a
@@ -1761,17 +1766,21 @@ func (s *Server) commitJobsLocked(sha string) []any {
 	out := []any{}
 	for _, id := range ids {
 		run := s.WorkflowRuns[id]
-		if run.HeadSHA != sha {
+		if run.HeadSHA != sha || slices.Contains(s.HideRunChecks, id) {
 			continue
 		}
 		for _, j := range run.Jobs {
+			link := fmt.Sprintf("https://github.test/%s/actions/runs/%d/job/%d", s.Slug, id, j.ID)
+			if s.JobLinksWithoutJob {
+				link = fmt.Sprintf("https://github.test/%s/actions/runs/%d", s.Slug, id)
+			}
 			status, conclusion := cmp.Or(j.Status, "completed"), any(j.Conclusion)
 			if status != "completed" {
 				conclusion = nil
 			}
 			out = append(out, map[string]any{"id": j.ID, "name": j.Name, "status": status, "conclusion": conclusion,
 				"app": map[string]string{"slug": "github-actions"}, "check_suite": map[string]int64{"id": checkSuiteOf(id)},
-				"html_url":   fmt.Sprintf("https://github.test/%s/actions/runs/%d/job/%d", s.Slug, id, j.ID),
+				"html_url":   link,
 				"started_at": "2026-09-28T10:00:00Z", "completed_at": "2026-09-28T10:04:12Z"})
 		}
 	}
