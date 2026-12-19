@@ -553,7 +553,10 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		// end itself: the workflow may be waiting on something else (a
 		// person's decision on a sibling closed), and hear of it never. A
 		// quiet conductor has nothing to close out: it is not resumed for it.
-		if status.State != pr.State && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
+		// A move between open states (draft to open, a reopen) ends
+		// nothing: it goes on to the approvals below, which this sync
+		// alone reads (reviews_json is recorded with it).
+		if status.State != pr.State && !isOpen(status.State) && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
 			return delivery.CloseOutTx(ctx, tx, org, pr.TaskID, pr.RepoName, pr.Number, status.State)
 		}
 		// A reviewer's approval is the conductor's to act on, gated as a
@@ -912,6 +915,9 @@ func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []by
 	}
 	// GitHub refusing to say who dude is leaves the factory's logins alone
 	// to tell; a failure that may pass fails the sync, to be tried again.
+	// With no factory logins configured either, dude's own approval is
+	// then counted as a reviewer's: an accepted fallback (a 403 on /user
+	// is rare, and the wake is one extra, deduped, never a merge).
 	self, err := gh.Login(ctx)
 	if err != nil && !forge.Refused(err) {
 		return nil, err

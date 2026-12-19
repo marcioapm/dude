@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/marciomartins/dude/orchestrator/internal/fakegithub"
 )
 
 // approvalWakes counts the task's reasons for a reviewer's approval.
@@ -155,4 +157,29 @@ func TestReadyToMergeWakesTheConductorOnce(t *testing.T) {
 	if st := w.gh.Pull(1).State; st != "open" {
 		t.Errorf("the pull request is %s: nothing merges", st)
 	}
+}
+
+// A draft marked ready and approved in the same sync wakes the conductor
+// once: the move between open states closes nothing out, and the
+// approval, which only that sync reads, is not dropped.
+func TestADraftMarkedReadyAndApprovedInOneSyncWakesOnce(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	w.gh.SetChecks("pending")
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		t.Fatalf("take-over: %d", status)
+	}
+	pr := w.gh.Pull(1)
+	w.gh.Set(func(*fakegithub.Server) { pr.Draft = true })
+	w.syncs(2)
+	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "draft" {
+		t.Fatalf("pull request state %v, want draft", st)
+	}
+	w.gh.Set(func(*fakegithub.Server) { pr.Draft = false })
+	w.gh.Review(1, "alice", "APPROVED")
+	w.syncs(3)
+	if n := w.approvalWakes(task); n != 1 {
+		t.Fatalf("%d approval reasons, want 1", n)
+	}
+	w.wokenWith(task, "alice approved pull request target#1")
 }
