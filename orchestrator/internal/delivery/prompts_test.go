@@ -153,6 +153,35 @@ func TestTheConductorIsToldToAnswerOnThePullRequest(t *testing.T) {
 	}
 }
 
+// A fix in shared code is checked at its other callers: by the conductor's
+// brief, by the fixer and by the review of that fix.
+func TestAFixInSharedCodeIsCheckedAtItsOtherCallers(t *testing.T) {
+	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
+		for _, want := range []string{
+			"A fix in code other paths share (a helper, a hook, a serializer, a schema) names those other callers in its brief.",
+		} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
+			}
+		}
+	}
+	// The fixer's rule is its stance: a saved prompt that replaces it drops it.
+	for mode, got := range underEveryMode("fixer", "", InstructionsInput{Tools: true}) {
+		for _, want := range []string{"When the fix changes code other paths share (a helper, a hook, a serializer, a schema), find its other callers first.",
+			"Keep the change on the path the finding is about where you can; where you cannot, name the callers it changes and run their tests."} {
+			if has := strings.Count(got, want) == 1; has != (mode == "built-in" || mode == "project add") {
+				t.Errorf("the fixer's instructions (%s) say %q: %v", mode, want, has)
+			}
+		}
+	}
+	for _, of := range []string{RangePullRequestFix, RangeFixRound} {
+		got := Prompt(PhaseReview, PromptInput{Category: "correctness", ReviewBase: map[string]string{"api": "aaa111"}, ReviewOf: of})
+		if want := "where it changed code other paths share, check those other callers too, not only the lines it touched."; strings.Count(got, want) != 1 {
+			t.Errorf("%s: the reviewer should be told %q once:\n%s", of, want, got)
+		}
+	}
+}
+
 // A conductor is told when it edits and when it delegates, how to stay
 // current with the task branch, to commit then publish, and that it runs
 // no tests and its commits are reviewed; its first message says which
