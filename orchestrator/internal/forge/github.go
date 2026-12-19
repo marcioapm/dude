@@ -175,6 +175,8 @@ type Review struct {
 	// Asked again since this verdict: it stands on GitHub, but they owe
 	// another look.
 	Rerequested bool `json:"rerequested,omitempty"`
+	// The head the verdict was given at (GitHub's commit_id).
+	Head string `json:"head,omitempty"`
 }
 
 // Mergeable states.
@@ -2114,7 +2116,7 @@ func latestReviews(reviews []ghReview, requested []ghUser) []Review {
 		if r.State == "COMMENTED" && seen && prior.State != "COMMENTED" {
 			continue
 		}
-		latest[r.User.Login] = Review{Login: r.User.Login, State: r.State, SubmittedAt: r.SubmittedAt, AvatarURL: r.User.AvatarURL}
+		latest[r.User.Login] = Review{Login: r.User.Login, State: r.State, SubmittedAt: r.SubmittedAt, AvatarURL: r.User.AvatarURL, Head: r.CommitID}
 	}
 	// Asked again after reviewing: GitHub lists them as requested once more.
 	asked := map[string]bool{}

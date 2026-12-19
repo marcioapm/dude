@@ -144,6 +144,22 @@ Pull request api#12 was merged. Close out: say so in Chat if it helps the people
 
 Pull request api#12 was closed without merging. Close out: say so in Chat if it helps the people on the task. Start nothing.
 
+## pr-approved
+
+alice approved pull request api#12 at aaaaaaa. Checks: pending; mergeable: clean. Still short of ready to merge: checks are pending. Nothing merges by itself: what comes next is yours, by your rules.
+
+## pr-approved-nothing-lacking
+
+alice approved pull request api#12 at aaaaaaa. Checks: passing; mergeable: clean. Nothing GitHub shows holds it back. Nothing merges by itself: what comes next is yours, by your rules.
+
+## ready-to-merge
+
+api#12 is ready to merge: the ready gate passes at api#12@aaaaaaa. Nothing merges by itself: what comes next is yours, by your rules.
+
+## ready-to-merge-two
+
+api#12, web#3 are ready to merge: the ready gate passes at api#12@aaaaaaa, web#3@aaaaaaa. Nothing merges by itself: what comes next is yours, by your rules.
+
 ## pr-feedback-unheard
 
 Pull request api#12 has new feedback while the task's delivery is not running: 3 actionable items (1 bot, 2 review): read them with pull_requests. dude starts no fixer for it: tell the people on the task in Chat, and act on it with your tools where you can.

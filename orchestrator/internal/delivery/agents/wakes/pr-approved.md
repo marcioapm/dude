@@ -1,0 +1,1 @@
+{{.Login}} approved pull request {{.Repo}}#{{.Number}} at {{.Head}}. Checks: {{.Checks}}; mergeable: {{.Mergeable}}. {{if .Lacks}}Still short of ready to merge: {{.Lacks}}.{{else}}Nothing GitHub shows holds it back.{{end}} Nothing merges by itself: what comes next is yours, by your rules.

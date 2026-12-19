@@ -1,7 +1,8 @@
 package orchestrator_test
 
 // A conducted task's pull requests (design: the conductor, step 5):
-// readiness is dude's notice in Chat and wakes nobody; a merge wakes the
+// readiness is dude's notice in Chat, and the move into it wakes the
+// conductor once (as the approval that brought it does); a merge wakes the
 // conductor once, to close out.
 
 import (
@@ -42,8 +43,9 @@ func (w *world) reviewingTwo() string {
 	return task
 }
 
-// Ready to merge under the conductor: dude's notice in Chat, and no wake;
-// no longer ready, a notice saying why. Under Deliver, no notice.
+// Ready to merge under the conductor: dude's notice in Chat, and one
+// reason each for the approval and the move; no longer ready, a notice
+// saying why and no reason. Under Deliver, no notice.
 func TestReadinessIsANoticeNotAWake(t *testing.T) {
 	for _, conducted := range []bool{true, false} {
 		t.Run(fmt.Sprintf("conducted=%v", conducted), func(t *testing.T) {
@@ -78,9 +80,11 @@ func TestReadinessIsANoticeNotAWake(t *testing.T) {
 			if len(notices) != 1 || notices[0] != "target#1 is ready to merge: reviewed through its head, checks green, nothing open. Merging is yours." {
 				t.Errorf("the notices: %q", notices)
 			}
-			if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`, task); n != wakes {
-				t.Errorf("readiness recorded %d reasons to wake the conductor", n-wakes)
+			if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`, task); n != wakes+2 ||
+				w.approvalWakes(task) != 1 || w.readyWakes(task) != 1 {
+				t.Errorf("readiness recorded %d reasons to wake the conductor, want the approval's and the move's", n-wakes)
 			}
+			wakes += 2
 			// A review thread left open is a person's feedback: no longer
 			// ready, the notice naming the gate's failing item.
 			w.gh.Set(func(s *fakegithub.Server) { s.Unresolved[1] = 1 })

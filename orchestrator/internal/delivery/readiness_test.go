@@ -9,7 +9,7 @@ import (
 
 // The readiness move, run twice each way on a conducted task, as a retried
 // or repeated workflow evaluation runs it: the status moves once each way,
-// with one notice each, and no reason to wake the conductor.
+// with one notice each, and one reason to wake the conductor: the move in.
 func TestReadinessIsOneNoticePerActualMove(t *testing.T) {
 	app, owner := dbtest.Open(t)
 	org := dbtest.Org(t, owner)
@@ -67,7 +67,16 @@ func TestReadinessIsOneNoticePerActualMove(t *testing.T) {
 	if n := notices("no_longer_ready"); n != 1 {
 		t.Errorf("%d no-longer-ready notices for one move", n)
 	}
-	if n := count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`); n != 0 {
-		t.Errorf("readiness recorded %d reasons to wake the conductor", n)
+	// One reason to wake the conductor, for the move into ready to merge;
+	// none for the move out, and none for the same heads ready again.
+	pr.Ready, pr.Items[0] = true, GateItem{Key: ReadyChecks, OK: true, Detail: "1 check(s) passed at the head"}
+	if err := s.moveReadiness(ctx, org, st, []PRGate{pr}, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1`); n != 1 {
+		t.Errorf("readiness recorded %d reasons to wake the conductor, want 1", n)
+	}
+	if n := count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, $2)`, ReadyToMergeKeyPrefix); n != 1 {
+		t.Errorf("%d ready-to-merge reasons, want 1", n)
 	}
 }

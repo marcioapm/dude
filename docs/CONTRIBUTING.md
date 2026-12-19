@@ -551,7 +551,12 @@ implement → review (fan-out) ⟲ fix → simplify → [review of its diff ⟲ 
   dude's own closes (Start over, Close) reach no live
   delivery: the syncer signals only the one on the pull request's branch.
   Under the conductor, ready to merge (or no longer) is dude's
-  line in Chat (`chat.notice`) and wakes nobody; a pull request merged or
+  line in Chat (`chat.notice`); unless it is quiet, the move into ready to
+  merge wakes it once per gate heads (`ready_to_merge:` key), and so does
+  a reviewer's approval it has not heard, once per pull request, head and
+  reviewer (`delivery.ApprovalTx`, never a comment or dude's own login),
+  saying the checks, mergeability and what the gate still lacks. Neither
+  merges anything. A pull request merged or
   closed wakes it once (`pr_merged`, `pr_closed`). A comment that
   mentions `@dude` (or a factory login), by someone who may wake a fixer,
   is not fixer feedback: it is a `chat.message` to the task's conductor,
