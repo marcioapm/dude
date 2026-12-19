@@ -15,7 +15,7 @@ Acceptance criteria:
   - `total`
 - Totals match the invoice page to the cent
 
-Review `aaa111..HEAD`: `git log` and `git diff` over that range are what is under review; a checkout not named here is not. This review round covers only what changed since the previous round reviewed the branch: the fix made for that round's findings, and anything else committed since. The rest of the branch was reviewed in earlier rounds. Judge whether the fix is correct and changes nothing else: where it changed code other paths share, check those other callers too, not only the lines it touched. Read the changed code and what it relies on — its callers, contracts, schemas and tests — before you judge a line. A problem in code outside the range is out of scope unless the range makes it reachable.
+Review `aaa111..HEAD`: `git log` and `git diff` over that range are what is under review; a checkout not named here is not. This review round covers only what changed since the previous round reviewed the branch: the fix made for that round's findings, and anything else committed since. The rest of the branch was reviewed in earlier rounds. Judge whether the fix is correct and changes nothing else: where it changed code other paths share, check those other callers, not only the lines it touched. Read the changed code and what it relies on — its callers, contracts, schemas and tests — before you judge a line. A problem in code outside the range is out of scope unless the range makes it reachable.
 
 ## Findings from the last review
 
