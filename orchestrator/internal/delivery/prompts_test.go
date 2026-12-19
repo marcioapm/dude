@@ -2,8 +2,11 @@ package delivery
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/marciomartins/dude/orchestrator/internal/capabilities"
 )
 
 // The merge-not-rebase rule is dude's, not the role's: no saved prompt for a
@@ -155,43 +158,71 @@ func TestTheConductorIsToldToAnswerOnThePullRequest(t *testing.T) {
 
 // A pull request reviewer's request for a person's decision stops fixes on
 // what it names until the person picks among the reviewer's choices; an
-// accepted risk is recorded on the pull request and re-reviewed.
+// accepted risk is recorded on the pull request and re-reviewed. Its
+// tool-free sentences stand with no tools granted.
 func TestAReviewersRequestForAPersonsDecisionIsPutToThePerson(t *testing.T) {
+	toolFree := []string{
+		"Before you act on the newest review from each reviewer that asks for changes, read it whole when its excerpt is cut",
+		"a request for a person's decision usually sits at its end, such as for human adjudication, or for a person to weigh criteria still open after several attempts.",
+		"A request is open only in a reviewer's newest review; while one is, start no fix for the criteria it names.",
+		"Ask the person one question offering the reviewer's choices: fix it here (saying what the next round would change), accept the specific risk, or change what the task promises.",
+		"Recommend one, and give the facts: how many rounds the pull request has had, how much it grew, and which of the last rounds' issues came from the round before's fix.",
+		"Still fix what the reviewer marks as independently actionable.",
+		"When the person accepts a risk, record it on the pull request: one conversation comment",
+		"Wherever you offer leaving the merge to a person over a reviewer's request for changes, offer accepting the risk this way too.",
+	}
+	granted := append(slices.Clone(toolFree),
+		"(name its id): a request",
+		"one conversation comment (`reply_on_pull_request`, without in_reply_to) that names the person",
+		"names the person and each criterion accepted, quotes their answer, and names the follow-up task tracking it (`create_task`)",
+		"Then ask that reviewer to review again (`request_review`; when it is refused, tell the person, who can ask the reviewer or merge).")
 	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
-		for _, want := range []string{
-			"Read each review on the task's pull requests whole, its end included, before you act on it",
-			"a reviewer's request for a person's decision usually sits at the end",
-			"While such a request is open, start no fix for the criteria it names.",
-			"fix it here (saying what the next round would change), accept the specific risk, or change what the task promises",
-			"how many rounds the pull request has had, how much it grew, and which of the last rounds' issues came from the round before's fix",
-			"Still fix what the reviewer marks as independently actionable.",
-			"names the person and each criterion accepted, quotes their answer, and names the follow-up task tracking it (`create_task`)",
-			"Then ask that reviewer to review again (`request_review`).",
-			"offer accepting the risk this way too",
-		} {
+		for _, want := range granted {
 			if strings.Count(got, want) != 1 {
 				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
 			}
+		}
+	}
+	none := capabilities.Grants{}
+	got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, Grants: &none})
+	for _, want := range toolFree {
+		if strings.Count(got, want) != 1 {
+			t.Errorf("the conductor's instructions with no tools should say %q once", want)
 		}
 	}
 }
 
 // A pull request reviewer's finding goes through the same gates: a defect
 // the target branch already has through an existing path is a follow-up,
-// said on the pull request with the base path as evidence.
+// said on the pull request with the base path as evidence. The review loop
+// is there only with start_phase: its least render is conduct alone.
 func TestADefectTheTargetBranchAlreadyHasIsAFollowUp(t *testing.T) {
-	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
-		for _, want := range []string{
-			"check whether it already happens on the target branch: the same code, reached from an entry point that exists there, with the same outcome",
-			"even when the change adds another way to reach it",
-			"you say so on the pull request with the base path as evidence (file:line at the merge base)",
-			"One this change made reachable, more frequent or worse is this change's.",
-			"Say which it is in any question to the person about it.",
-		} {
+	toolFree := []string{
+		"Before you brief a fix for, or ask the person about, one in code the target branch already has (a pull request reviewer's included), check whether it happens there",
+		"(read it at the merge base with git, without building",
+		"the same code, reached from an entry point that exists there, with the same outcome. If so it predates the change, even when the change adds another way to reach it: it is right but a follow-up",
+		"you say so on the pull request with the base path as evidence (file:line at the merge base)",
+		"One this change made reachable, more frequent or worse is this change's.",
+		"Say which it is in any question to the person about it.",
+	}
+	granted := append(slices.Clone(toolFree),
+		"(read it at the merge base with git, without building; `sync_base` fetches it as lux/<base> when missing)")
+	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true, Checkouts: true}) {
+		for _, want := range granted {
 			if strings.Count(got, want) != 1 {
 				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
 			}
 		}
+	}
+	conduct := capabilities.Of(capabilities.Conduct)
+	got := Instructions(RoleConductor, "", InstructionsInput{Tools: true, Checkouts: true, Grants: &conduct})
+	for _, want := range append(toolFree, "(read it at the merge base with git, without building): the same code") {
+		if strings.Count(got, want) != 1 {
+			t.Errorf("the conductor's instructions with conduct alone should say %q once", want)
+		}
+	}
+	if strings.Contains(got, "sync_base") {
+		t.Error("a conductor without sync_base is told of it")
 	}
 }
 
@@ -200,7 +231,7 @@ func TestADefectTheTargetBranchAlreadyHasIsAFollowUp(t *testing.T) {
 func TestAFixInSharedCodeIsCheckedAtItsOtherCallers(t *testing.T) {
 	for mode, got := range underEveryMode(RoleConductor, "", InstructionsInput{Tools: true}) {
 		for _, want := range []string{
-			"A fix in code other paths share (a helper, a hook, a serializer, a schema) names those other callers in its brief.",
+			"A fix in code other paths share names in its brief the other callers you already know of.",
 		} {
 			if strings.Count(got, want) != 1 {
 				t.Errorf("the conductor's instructions (%s) should say %q once", mode, want)
@@ -210,11 +241,19 @@ func TestAFixInSharedCodeIsCheckedAtItsOtherCallers(t *testing.T) {
 	// The fixer's rule is its stance: a saved prompt that replaces it drops it.
 	for mode, got := range underEveryMode("fixer", "", InstructionsInput{Tools: true}) {
 		for _, want := range []string{"When the fix changes code other paths share (a helper, a hook, a serializer, a schema), find its other callers first.",
-			"Keep the change on the path the finding is about where you can; where you cannot, name the callers it changes and run their tests."} {
+			"Keep the change on the path the finding is about where you can; where you cannot, name the callers it changes and run the tests covering them.",
+			"When that code is widely used, keep the fix local, or ask your conductor before you change shared behaviour."} {
 			if has := strings.Count(got, want) == 1; has != (mode == "built-in" || mode == "project add") {
 				t.Errorf("the fixer's instructions (%s) say %q: %v", mode, want, has)
 			}
 		}
+	}
+	// A fixer that cannot ask says so in its report instead.
+	none := capabilities.Grants{}
+	got := Instructions("fixer", "", InstructionsInput{Tools: true, Grants: &none})
+	if want := "When that code is widely used, keep the fix local; a change to shared behaviour you cannot avoid, say in your report."; strings.Count(got, want) != 1 ||
+		strings.Contains(got, "ask your conductor before you change shared behaviour") {
+		t.Errorf("the fixer that cannot ask should be told %q once, and not to ask", want)
 	}
 	for _, of := range []string{RangePullRequestFix, RangeFixRound} {
 		got := Prompt(PhaseReview, PromptInput{Category: "correctness", ReviewBase: map[string]string{"api": "aaa111"}, ReviewOf: of})
