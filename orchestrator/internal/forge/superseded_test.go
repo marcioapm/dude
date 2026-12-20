@@ -142,11 +142,14 @@ func TestASupersededCheckRunStopsCounting(t *testing.T) {
 }
 
 // One workflow run on the head, with any number of jobs, costs no runs
-// listing: nothing there can supersede anything.
+// listing even when one of its checks is not passing (a cancelled job, so
+// the all-green shortcut does not apply): nothing there can supersede
+// anything.
 func TestOneWorkflowRunCostsNoRunsListing(t *testing.T) {
 	target, gh, head := supersedeWorld(t)
 	target.Set(func(s *fakegithub.Server) {
-		s.WorkflowRuns = map[int64]fakegithub.WorkflowRun{100: wfRun(head, 7, 1, "2026-12-18T22:00:00Z", "success", 11, 12, 13)}
+		s.WorkflowRuns = map[int64]fakegithub.WorkflowRun{
+			100: namedRun(head, 7, 1, "2026-12-18T22:00:00Z", job(11, "a", "success"), job(12, "b", "cancelled"))}
 	})
 	st, err := gh.PullRequest(context.Background(), "acme/target", 1)
 	if err != nil {
@@ -154,8 +157,8 @@ func TestOneWorkflowRunCostsNoRunsListing(t *testing.T) {
 	}
 	var listed int
 	target.Set(func(s *fakegithub.Server) { listed = s.RunsListed })
-	if st.Checks != ChecksPassing || listed != 0 {
-		t.Fatalf("checks %s, runs listed %d times", st.Checks, listed)
+	if listed != 0 {
+		t.Fatalf("runs listed %d times, want 0 (checks %s)", listed, st.Checks)
 	}
 }
 
@@ -199,8 +202,10 @@ func job(id int64, name, conclusion string) fakegithub.WorkflowJob {
 }
 
 // A failing check stops counting only once a newer completed run of its
-// workflow gave its own verdict for it (a check of the same name); one
-// with no verdict (cancelled) stops counting once any newer run finished.
+// workflow gave its own verdict for it (a completed check of the same name
+// with a verdict: a newer cancelled one is none); one with no verdict
+// (cancelled, stale, action_required) stops counting once any newer run
+// finished.
 // A newer run whose checks are not in the list supersedes nothing, and a
 // run is found by its check suite when its job link names no job.
 func TestSupersededOnlyByANewerVerdict(t *testing.T) {
@@ -228,7 +233,33 @@ func TestSupersededOnlyByANewerVerdict(t *testing.T) {
 			runs: func(h string) map[int64]fakegithub.WorkflowRun {
 				return map[int64]fakegithub.WorkflowRun{
 					100: namedRun(h, 7, 10, early, job(11, "coverage", "cancelled"), job(12, "ui", "cancelled")),
-					200: namedRun(h, 7, 11, late, job(21, "coverage", "success"), job(22, "ui", "success"))}
+					200: namedRun(h, 7, 11, late, job(21, "coverage", "success"), job(22, "ui", "success")),
+					300: namedRun(h, 8, 1, early, job(31, "lint", "success"))}
+			}},
+		{name: "a failure, then a cancelled check of its name", checks: ChecksFailing, superseded: nil,
+			runs: func(h string) map[int64]fakegithub.WorkflowRun {
+				return map[int64]fakegithub.WorkflowRun{
+					100: namedRun(h, 7, 10, early, job(11, "e2e", "failure")),
+					200: namedRun(h, 7, 11, late, job(21, "e2e", "cancelled"))}
+			}},
+		{name: "a failure, a cancelled check of its name, a newer run of others", checks: ChecksFailing, superseded: []int64{21},
+			runs: func(h string) map[int64]fakegithub.WorkflowRun {
+				return map[int64]fakegithub.WorkflowRun{
+					100: namedRun(h, 7, 10, early, job(11, "e2e", "failure")),
+					200: namedRun(h, 7, 11, "2026-12-18T23:00:00Z", job(21, "e2e", "cancelled")),
+					300: namedRun(h, 7, 12, late, job(31, "build", "success"))}
+			}},
+		{name: "stale, a newer run of other jobs", checks: ChecksPassing, superseded: []int64{11},
+			runs: func(h string) map[int64]fakegithub.WorkflowRun {
+				return map[int64]fakegithub.WorkflowRun{
+					100: namedRun(h, 7, 10, early, job(11, "x", "stale")),
+					200: namedRun(h, 7, 11, late, job(21, "y", "success"))}
+			}},
+		{name: "action_required, a newer run of other jobs", checks: ChecksPassing, superseded: []int64{11},
+			runs: func(h string) map[int64]fakegithub.WorkflowRun {
+				return map[int64]fakegithub.WorkflowRun{
+					100: namedRun(h, 7, 10, early, job(11, "x", "action_required")),
+					200: namedRun(h, 7, 11, late, job(21, "y", "success"))}
 			}},
 		{name: "cancelled, a newer run of other jobs", checks: ChecksPassing, superseded: []int64{11},
 			runs: func(h string) map[int64]fakegithub.WorkflowRun {

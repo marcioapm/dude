@@ -185,6 +185,36 @@ func TestADraftMarkedReadyAndApprovedInOneSyncWakesOnce(t *testing.T) {
 	w.wokenWith(task, "alice approved pull request target#1")
 }
 
+// A pull request synced closed, then reopened and approved in one sync,
+// wakes the conductor once: the reopen, a move back to an open state,
+// closes nothing out, and the approval, which only that sync reads, is not
+// dropped. The closed sync is not pumped: a delivery that weighs the close
+// first aborts the task, and an ended task's pull request wakes nobody.
+func TestAReopenedAndApprovedPullRequestWakesOnce(t *testing.T) {
+	w := conducting(t)
+	task := w.reviewing()
+	w.gh.SetChecks("pending")
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		t.Fatalf("take-over: %d", status)
+	}
+	pr := w.gh.Pull(1)
+	w.gh.Set(func(*fakegithub.Server) { pr.State = "closed" })
+	w.sync()
+	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "closed" {
+		t.Fatalf("pull request state %v, want closed", st)
+	}
+	w.gh.Set(func(*fakegithub.Server) { pr.State = "open" })
+	w.gh.Review(1, "alice", "APPROVED")
+	w.syncs(3)
+	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "open" {
+		t.Fatalf("pull request state %v, want open", st)
+	}
+	if n := w.approvalWakes(task); n != 1 {
+		t.Fatalf("%d approval reasons, want 1 (task %s)", n, w.taskStatus(task))
+	}
+	w.wokenWith(task, "alice approved pull request target#1")
+}
+
 // An adopted pull request's approvals given before it was taken over are
 // recorded with it: no sync wakes the conductor for them. One given after
 // wakes it once.

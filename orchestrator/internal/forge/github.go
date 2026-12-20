@@ -1001,8 +1001,9 @@ func (a actionsRun) newer(b actionsRun) bool {
 // counts. A check with no verdict (cancelled, stale, action_required) is
 // superseded by any newer completed run of its workflow; any other (a
 // failure, a time limit, a pass, one still going) only when that newer run
-// has a check of the same name, so a job a newer run skipped or left out
-// (an if:, a dispatch input, a matrix change) keeps its failure. A newer
+// gave a check of the same name its own verdict (completed, and not with
+// no verdict), so a job a newer run skipped, left out (an if:, a dispatch
+// input, a matrix change) or cancelled keeps its failure. A newer
 // run still going supersedes nothing yet. Each check's run is read from
 // its job link, else its check suite. Only when some Actions check is not
 // passing (superseding then changes nothing: an all-green head costs no
@@ -1074,11 +1075,18 @@ func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []
 	}
 	// Only a run whose own checks are in the list supersedes: one cut off
 	// an agent's read would leave the workflow with no result counted.
-	// names are the check names each run gave a verdict for.
+	// names are the check names each run gave its own verdict for: a
+	// completed check with a conclusion other than no verdict.
 	listed, names := map[int64]bool{}, map[int64]map[string]bool{}
 	for _, c := range checks {
 		if r, ok := runOf(c); ok && c.App == ActionsApp {
 			listed[r.ID] = true
+			// A check that has not completed, or completed with no
+			// verdict (cancelled, stale, action_required), is no verdict
+			// of the newer run's: it hides no older failure.
+			if c.Status != "completed" || checkRunState(c.Status, c.Conclusion) == ChecksPending {
+				continue
+			}
 			if names[r.ID] == nil {
 				names[r.ID] = map[string]bool{}
 			}
@@ -1094,7 +1102,7 @@ func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []
 		if !ok || own.WorkflowID == 0 {
 			continue
 		}
-		noVerdict := c.Status == "completed" && slices.Contains([]string{"cancelled", "stale", "action_required"}, c.Conclusion)
+		noVerdict := c.Status == "completed" && checkRunState(c.Status, c.Conclusion) == ChecksPending
 		for _, r := range runs {
 			if r.WorkflowID == own.WorkflowID && r.Status == "completed" && listed[r.ID] && r.newer(own) &&
 				(noVerdict || names[r.ID][c.Name]) {
