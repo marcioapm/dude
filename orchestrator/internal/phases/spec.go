@@ -468,13 +468,17 @@ func buildSpec(c AgentConfig, in specInput) lux.Spec {
 			spec.Labels["dude.harness"] = in.Harness
 			spec.Workload.Adapter = in.Harness
 		} else if fakeagent.Subagents(in.Model) {
-			// lux relays a child session only from OpenCode's bus, which its
-			// opencode adapter starts (--port) and its acp adapter does not.
+			// lux relays a 1.x child session only from OpenCode's bus,
+			// which its opencode adapter starts (--port) and its acp
+			// adapter does not. (2.x has no --port and no bus: its children
+			// come over ACP, translate_opencode2.go.)
 			spec.Workload.Adapter = harnessOpenCode
 		}
 		spec.Workload.Command = []string{"lux-fake"}
 		if fakeagent.Subagents(in.Model) && spec.Workload.Adapter == harnessOpenCode {
-			// lux adds OpenCode's --port only to a command that says acp.
+			// lux adds OpenCode's --port only to a command that says acp,
+			// and only when the CLI's --version is below 2 (lux v0.1.65's
+			// version switch: 2.x refuses --port and runs its own server).
 			spec.Workload.Command = []string{"lux-fake", "acp"}
 		}
 		spec.Workload.Prompt = fakeagent.Script(step, in.Model, in.RunID)
@@ -688,13 +692,36 @@ func openCodeWorkload(c AgentConfig, in specInput, spec *lux.Spec) {
 	if !in.native(capabilities.NativeWebFetch) {
 		denied = append(denied, "webfetch")
 	}
-	spec.Env["OPENCODE_CONFIG_CONTENT"] = openCodeConfigDenying(in.Model, in.Effort, in.Options, in.Headers, denied)
+	config := openCodeConfigDenying(in.Model, in.Effort, in.Options, in.Headers, denied)
+	spec.Env["OPENCODE_CONFIG_CONTENT"] = withOpenCodeWebSearch(config, in.native(capabilities.NativeWebSearch))
 	spec.Env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
-	// OpenCode's websearch tool exists only with Exa on; its host is on
-	// the list of every OpenCode Run granted web search (harnessHosts).
+	// OpenCode 1.x's websearch tool exists only with Exa on; its host is
+	// on the list of every OpenCode Run granted web search (harnessHosts).
+	// 2.x ignores the variable: its config says (withOpenCodeWebSearch).
 	if in.native(capabilities.NativeWebSearch) {
 		spec.Env["OPENCODE_ENABLE_EXA"] = "1"
 	}
+}
+
+// withOpenCodeWebSearch adds OpenCode 2's web search selection to a Run's
+// config: granted, the keyless Exa provider ({"provider":"exa"}, mcp.exa.ai,
+// the host harnessHosts allows); otherwise off (false). 2.x always has its
+// websearch tool, and with no provider chosen it asks the client to pick
+// one in a form lux cannot answer, so the search is cancelled; false
+// removes the tool. OpenCode 2.6.4 packages/schema/src/config/websearch.ts.
+// OpenCode 1.x does not know the key and ignores it (1.18.32, run with
+// both values).
+func withOpenCodeWebSearch(config string, granted bool) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(config), &m) != nil {
+		return config
+	}
+	m["websearch"] = false
+	if granted {
+		m["websearch"] = map[string]any{"provider": "exa"}
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 // harnessSecrets supplies the harness-specific LLM key and Codex config.toml.
@@ -1053,6 +1080,9 @@ func (s *Syncer) logIgnoredOptions(r phaseRun, in specInput) {
 // OpenCode v1.18.21's ACP bridge drops subagent permission asks, hanging the
 // parent's task call. Runs are unattended; the user "*" rule overrides
 // OpenCode's built-in asks so neither parent nor subagent waits for approval.
+// OpenCode 2 migrates the 1.x permission map into its own rules; a child's
+// ask that still comes is a session/request_permission of the Run's
+// session, which lux answers allow-once (translate_opencode2.go).
 var openCodePermissions = map[string]any{"*": "allow"}
 
 // openCodeConfig is a Run's model and its tier's settings as OpenCode

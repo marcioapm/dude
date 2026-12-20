@@ -59,6 +59,13 @@ var turnRetryNudge = delivery.MustText("notices/turn-retry").Render(nil)
 //     before completion: ...".
 //   - OpenCode through lux's ACP adapter: "session/prompt: <message>
 //     (<code>)", the provider's message, e.g. "rate limited (429)".
+//     OpenCode 2 answers a failed turn with ACP's internal error, the
+//     provider's message after "Internal error: " ("session/prompt:
+//     Internal error: Overloaded (-32603)"; its error data's status and
+//     retryAfterMs lux does not relay), and a refused key with
+//     "session/prompt: Authentication required: provider authentication
+//     required (-32000)" (OpenCode packages/cli/src/acp/error.ts, seen
+//     from 2.6.4), which is not temporary.
 var (
 	// An HTTP status of a temporary failure where an error names one: after
 	// "API Error", "status" or "HTTP", or in parentheses.

@@ -17,9 +17,9 @@ import (
 // Child sessions: a subagent the Run's agent started from one of its tool
 // calls (docs/design/agent-tools.md, "Child sessions"). Each harness says
 // so its own way (translate_claude.go, translate_codex.go,
-// translate_opencode.go); what is recorded is the same: agent.child.*
-// events nested under the parent's call, and runs.children for the stall
-// detector.
+// translate_opencode.go for OpenCode 1.x, translate_opencode2.go for 2.x);
+// what is recorded is the same: agent.child.* events nested under the
+// parent's call, and runs.children for the stall detector.
 
 // childState is one child as the translator knows it, kept in
 // harness_state between batches.
@@ -44,6 +44,25 @@ type childState struct {
 	Tokens  codexTokens `json:"tokens,omitzero"`
 	// Its last message, the summary of an end that carries none.
 	LastText string `json:"lastText,omitempty"`
+	// OpenCode 2's (translate_opencode2.go): its session id (a reused
+	// session's later round has an id of its own), heard of as created or
+	// running, the message it is streaming (MsgID, its text so far, and
+	// whether that was cut), and its updates heard before its call was
+	// known, played once it is.
+	V2      bool              `json:"v2,omitempty"`
+	Session string            `json:"session,omitempty"`
+	Created bool              `json:"created,omitempty"`
+	MsgID   string            `json:"msgId,omitempty"`
+	Msg     string            `json:"msg,omitempty"`
+	MsgCut  bool              `json:"msgCut,omitempty"`
+	Held    []json.RawMessage `json:"held,omitempty"`
+	// How many updates past the held bounds were dropped.
+	HeldDropped int `json:"heldDropped,omitempty"`
+	// Its calls' tool names from their announcements, which alone name them.
+	Names map[string]string `json:"names,omitempty"`
+	// The session each of its open subagent calls takes up again, by call
+	// id, from the call's input (rawInput.sessionID).
+	Reuses map[string]string `json:"reuses,omitempty"`
 }
 
 // Child kinds: a task tool's subagent (OpenCode, Claude Code) or a spawned
@@ -76,6 +95,18 @@ type childFacts struct {
 	touched map[string]childFact
 	dropped map[string]bool
 	clear   bool
+	// Lines kept as they are, with this one written only where there is
+	// none (an OpenCode 2 child kept open across a turn's end).
+	kept map[string]childFact
+}
+
+// keep keeps callID's line as it is, or writes fact where it has none.
+func (f *childFacts) keep(callID string, fact childFact) {
+	if f.kept == nil {
+		f.kept = map[string]childFact{}
+	}
+	delete(f.dropped, callID)
+	f.kept[callID] = fact
 }
 
 func (f *childFacts) touch(callID string, fact childFact) {
@@ -91,17 +122,23 @@ func (f *childFacts) drop(callID string) {
 		f.dropped = map[string]bool{}
 	}
 	delete(f.touched, callID)
+	delete(f.kept, callID)
 	f.dropped[callID] = true
 }
 
 // args are save's parameters for runs.children: the entries touched, as
-// JSON, the calls whose entry goes, and whether all go (a turn's end).
-func (f childFacts) args() (touched []byte, dropped []string, all bool) {
+// JSON, the calls whose entry goes, whether all go (a turn's end) but the
+// kept ones, and those, as JSON.
+func (f childFacts) args() (touched []byte, dropped []string, all bool, kept []byte) {
 	touched, _ = json.Marshal(f.touched)
 	if f.touched == nil {
 		touched = []byte("{}")
 	}
-	return touched, db.NonNil(slices.Sorted(maps.Keys(f.dropped))), f.clear
+	kept, _ = json.Marshal(f.kept)
+	if f.kept == nil {
+		kept = []byte("{}")
+	}
+	return touched, db.NonNil(slices.Sorted(maps.Keys(f.dropped))), f.clear, kept
 }
 
 // child is the child with this id, nil for none.
@@ -172,6 +209,11 @@ func (t *translator) busyCalls(c *childState) []string {
 	if t.openCalls[root.CallID] {
 		calls = append(calls, root.CallID)
 	}
+	// An OpenCode 2 child outlives the call that started it: it is kept
+	// open under its own id (oc2KeepOpen).
+	if root.V2 && t.openCalls[root.ID] {
+		calls = append(calls, root.ID)
+	}
 	if root.Kind == childSpawn {
 		for _, id := range slices.Sorted(maps.Keys(t.waitsOn)) {
 			on := t.waitsOn[id]
@@ -201,6 +243,12 @@ func (t *translator) startChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *ch
 		return nil
 	}
 	c.Started, c.StartedAt = true, time.Now()
+	// An OpenCode 2 child holds the turn once OpenCode said it runs
+	// (oc2Status): here when it said so before its call bound it (a
+	// reused session's round, running before the call's completion).
+	if c.V2 && c.Created && c.ParentChildID == "" {
+		t.openCalls[c.ID] = true
+	}
 	p := map[string]any{"kind": c.Kind, "title": c.Title}
 	if c.AgentType != "" {
 		p["agentType"] = c.AgentType
@@ -310,7 +358,9 @@ func (t *translator) callEnded(ctx context.Context, tx pgx.Tx, s *Syncer, c *chi
 func (t *translator) parentCallEnded(ctx context.Context, tx pgx.Tx, s *Syncer, callID string, payload map[string]any) error {
 	t.facts.drop(callID)
 	c := t.childOfCall(callID)
-	if c == nil || c.Kind != childTask || c.Ended || !c.Started {
+	// OpenCode 2's subagents run in the background: the call returns
+	// at once, and the child ends on its own status.
+	if c == nil || c.Kind != childTask || c.Ended || !c.Started || c.V2 {
 		return nil
 	}
 	status := "completed"
@@ -404,6 +454,13 @@ func (t *translator) endChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *chil
 		p["tokens"] = tokens
 	}
 	t.touchChild(c, "ended "+status, nil)
+	if c.V2 && c.ParentChildID == "" {
+		// No longer what the agent waits on; the loop its end wakes the
+		// Run's session for is still to come (oc2Hold).
+		delete(t.openCalls, c.ID)
+		t.facts.drop(c.ID)
+		t.OC2Owed = true
+	}
 	return s.event(ctx, tx, t.run, evChildEnded, ledger.ActorAgent, childPayload(c, p))
 }
 

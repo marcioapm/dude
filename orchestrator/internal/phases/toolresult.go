@@ -23,7 +23,9 @@ const (
 // ACP puts what a person should see in `content`, and the tool's own
 // result in `rawOutput`, whose shape is the agent's. OpenCode's bash tool
 // merges both streams into rawOutput.output and reports the exit code in
-// rawOutput.metadata.exit.
+// rawOutput.metadata.exit. OpenCode 2's shell tool (recorded as bash) has
+// no rawOutput.output: its output is the content, its metadata
+// {status, truncated, exit}; a failed call's message is rawOutput.error.
 func toolResult(u map[string]any) map[string]any {
 	out := map[string]any{}
 	raw, _ := u["rawOutput"].(map[string]any)

@@ -10,9 +10,10 @@ import (
 	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
 
-// opencodeEvent translates what lux relays of OpenCode's event bus about
-// child sessions (opencode.<type>), which ACP — the Run's own session
-// only — never says: a task tool's subagent session (session), which
+// opencodeEvent translates what lux relays of OpenCode 1.x's event bus
+// about child sessions (opencode.<type>), which 1.x's ACP — the Run's own
+// session only — never says (OpenCode 2 has no bus for lux to follow and
+// says its children over ACP: translate_opencode2.go): a task tool's subagent session (session), which
 // parent call it is (task), its tool parts (part), its completed messages
 // (message), and a permission asked on it (permission).
 func (t *translator) opencodeEvent(ctx context.Context, tx pgx.Tx, s *Syncer, typ string, f lux.Frame) error {
@@ -153,12 +154,14 @@ func (t *translator) opencodeChild(id string) *childState {
 }
 
 // opencodeTaskInput names a child by the task call that started it: the
-// description the parent gave and the subagent's type, from the call as
-// the ledger has it (ACP's rawInput).
+// description the parent gave and the subagent's type (1.x's
+// subagent_type, 2.x's agent), from the call as the ledger has it (ACP's
+// rawInput).
 func (t *translator) opencodeTaskInput(ctx context.Context, tx pgx.Tx, c *childState) {
 	var input struct {
 		Description  string `json:"description"`
 		SubagentType string `json:"subagent_type"`
+		Agent        string `json:"agent"` // OpenCode 2's subagent tool
 	}
 	var raw []byte
 	if tx.QueryRow(ctx, `SELECT payload->'input' FROM events WHERE run_id = $1 AND event_type = $2 AND payload->>'callId' = $3
@@ -166,7 +169,7 @@ func (t *translator) opencodeTaskInput(ctx context.Context, tx pgx.Tx, c *childS
 		return
 	}
 	if json.Unmarshal(raw, &input) == nil {
-		c.Title, c.AgentType = cmp.Or(input.Description, c.Title), cmp.Or(c.AgentType, input.SubagentType)
+		c.Title, c.AgentType = cmp.Or(input.Description, c.Title), cmp.Or(c.AgentType, input.SubagentType, input.Agent)
 	}
 }
 

@@ -445,7 +445,12 @@ const brainstormCalls = `(SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object
 const stuckBrainstorm = `(r.role = 'brainstorm' AND r.phase IS NULL AND r.session_id IS NOT NULL
 	AND r.status = 'running' AND r.lux_state = 'running' AND r.control = 'none' AND r.turn_done_at IS NULL
 	AND EXISTS (SELECT 1 FROM jsonb_each_text(r.open_tool_calls_at) oc
-		WHERE oc.value::timestamptz <= now() - make_interval(secs => $1::float8))
+		WHERE oc.value::timestamptz <= now() - make_interval(secs => $1::float8)
+		  -- An OpenCode 2 background child, kept open under its own id
+		  -- (translate_opencode2.go oc2KeepOpen): no turn of the agent's to
+		  -- stop. Nothing watches it here: the stall detector (noProgress)
+		  -- takes only phase Runs.
+		  AND r.children->oc.key->>'childId' IS DISTINCT FROM oc.key)
 	AND (r.stuck_interrupted_at IS NULL OR r.stuck_fingerprint IS DISTINCT FROM ` + brainstormCalls + `))`
 
 // silentTalker (SQL, over runs r; $1 the limit in seconds): a conductor or
@@ -2516,10 +2521,32 @@ func (s *Syncer) followOutput(ctx context.Context, r phaseRun) error {
 
 	for {
 		var f lux.Frame
+		// An idle held for OpenCode 2's children ends the turn once the
+		// agent has been quiet long enough, with nothing on the stream to
+		// say so (oc2Settle): an empty batch then.
+		var settle <-chan time.Time
+		var timer *time.Timer
+		if due, held := t.oc2SettleDue(s.clock()); held {
+			timer = time.NewTimer(due + time.Second)
+			settle = timer.C
+		}
+		stop := func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 		select {
 		case <-ctx.Done():
+			stop()
 			return ctx.Err()
+		case <-settle:
+			if err := s.applyBatch(ctx, t, nil); err != nil {
+				t.rolledBack(s)
+				return err
+			}
+			continue
 		case next, ok := <-frames:
+			stop()
 			if !ok {
 				return <-read
 			}
@@ -2600,6 +2627,9 @@ func (s *Syncer) applyBatch(ctx context.Context, t *translator, batch []lux.Fram
 			case "lux":
 				afterEvent = max(afterEvent, f.EventID)
 			}
+		}
+		if err := t.oc2Settle(ctx, tx, s); err != nil {
+			return err
 		}
 		return t.save(ctx, tx, cursor, afterEvent)
 	})

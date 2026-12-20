@@ -1,6 +1,7 @@
 package fakelux
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -21,6 +22,11 @@ import (
 // ChildStep is one thing a child does. Op is start, tool, message, wait
 // or end; CallID names the parent's call and ChildID the child (a
 // session, a task, a thread), the same on every step of one child.
+// OpenCode 2 has two more: wake, the Run's own session answering after
+// the child ended, as OpenCode wakes it itself (its Text, as ordinary
+// acp.agent_message_chunk updates with no busy before them and no turn
+// end after); and a start with ParentChildID, a child's own subagent
+// (depth 2), or with Reuse, a later round of an ended child.
 type ChildStep struct {
 	Op        string `json:"op"`
 	CallID    string `json:"callId"`
@@ -42,6 +48,10 @@ type ChildStep struct {
 	Patterns   []string `json:"patterns,omitempty"`
 	// end: completed, failed or interrupted.
 	Status string `json:"status,omitempty"`
+	// OpenCode 2's start: the child whose subagent this is (depth 2), and
+	// a reused session (no created, the call naming its sessionID).
+	ParentChildID string `json:"parentChildId,omitempty"`
+	Reuse         bool   `json:"reuse,omitempty"`
 }
 
 // Child says one step of a child of Run id's agent as its harness would.
@@ -64,6 +74,8 @@ func (s *Server) childStep(run *Run, step ChildStep) {
 		s.claudeChild(run, step)
 	case dialectCodex:
 		s.codexChild(run, step)
+	case dialectOpenCode2:
+		s.opencode2Child(run, step)
 	default:
 		s.opencodeChild(run, step)
 	}
@@ -299,4 +311,146 @@ func (s *Server) playSubagent(run *Run, line string) {
 	oc("message", map[string]any{"sessionID": child, "messageID": msg, "role": "assistant", "text": "the child read a.txt: hello",
 		"cost": 0.001, "tokens": map[string]any{"input": 10, "output": 5, "reasoning": 0, "cacheRead": 2, "cacheWrite": 1}, "completed": now})
 	oc("task", map[string]any{"sessionID": parent, "callID": task, "childSessionID": child, "model": model, "status": "completed"})
+}
+
+// opencode2Child: OpenCode 2.6.4's child as lux v0.1.65 relays it
+// (orchestrator/internal/phases/testdata/opencode2-child.jsonl): the
+// parent's subagent call over ACP, named on its announcement, completed at
+// once with the child's session id (rawOutput.metadata.sessionID); the
+// child's created status between its start and that completion, running
+// after; the child's own updates in acp.opencode/session/child_update, its
+// tool call ids and titles prefixed with its session id and title; its
+// permission ask answered by lux (acp.permission). Subagents run in the
+// background: nothing here ends the parent's turn, and wake says the loop
+// OpenCode starts for the parent itself once a child ended. Callers hold
+// s.mu.
+func (s *Server) opencode2Child(run *Run, st ChildStep) {
+	root := run.SessionID
+	parent := root
+	if st.ParentChildID != "" {
+		parent = st.ParentChildID
+	}
+	// Its depth below the Run's session, and its parent child's, as
+	// OpenCode's child.ts meta() says them: the parent's own, as started.
+	if run.oc2Titles == nil {
+		run.oc2Titles, run.oc2Parents, run.oc2Depths = map[string]string{}, map[string]string{}, map[string]int{}
+	}
+	depth, parentDepth := 1, 0
+	if parent != root {
+		parentDepth = max(1, run.oc2Depths[parent])
+		depth = parentDepth + 1
+	}
+	if st.Op == "start" {
+		run.oc2Titles[st.ChildID], run.oc2Parents[st.ChildID], run.oc2Depths[st.ChildID] = st.Title, parent, depth
+	}
+	parentTitle := run.oc2Titles[parent]
+	child := func(typ string, ev map[string]any) {
+		data := map[string]any{"rootSessionId": root, "childSessionId": st.ChildID, "parentSessionId": parent, "depth": depth,
+			"title": st.Title, "type": typ}
+		for k, v := range ev {
+			data[k] = v
+		}
+		s.recordEvent(run, "acp.opencode/session/child_update", data)
+	}
+	meta := map[string]any{"opencode/child-session": map[string]any{"id": st.ChildID, "parentID": parent, "depth": depth, "title": st.Title}}
+	update := func(u map[string]any) {
+		u["_meta"] = meta
+		child("update", map[string]any{"update": u})
+	}
+	// The parent's call: the Run's own, or its parent child's, in that
+	// child's update: its id, title and depth.
+	call := func(u map[string]any) {
+		if parent == root {
+			s.recordEvent(run, "acp."+u["sessionUpdate"].(string), u)
+			return
+		}
+		grand := cmp.Or(run.oc2Parents[parent], root)
+		u["toolCallId"] = parent + ":" + u["toolCallId"].(string)
+		if t, ok := u["title"].(string); ok && parentTitle != "" {
+			u["title"] = parentTitle + ": " + t
+		}
+		u["_meta"] = map[string]any{"opencode/child-session": map[string]any{"id": parent, "parentID": grand, "depth": parentDepth,
+			"title": parentTitle}}
+		s.recordEvent(run, "acp.opencode/session/child_update", map[string]any{"rootSessionId": root, "childSessionId": parent,
+			"parentSessionId": grand, "depth": parentDepth, "title": parentTitle, "type": "update", "update": u})
+	}
+	name := st.Tool
+	if name == "bash" {
+		name = "shell"
+	}
+	kind := map[string]string{"shell": "execute", "read": "read", "edit": "edit", "write": "edit", "grep": "search"}[name]
+	if kind == "" {
+		kind = "other"
+	}
+	tcID := st.ChildID + ":" + st.ToolCallID
+	switch st.Op {
+	case "start":
+		input := map[string]any{"agent": st.AgentType, "description": st.Title, "prompt": st.Title}
+		if st.Reuse {
+			input["sessionID"] = st.ChildID
+		}
+		call(map[string]any{"sessionUpdate": "tool_call", "toolCallId": st.CallID, "name": "subagent", "title": "subagent",
+			"kind": "think", "status": "pending", "locations": []any{}, "rawInput": map[string]any{}})
+		call(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": st.CallID, "status": "in_progress", "kind": "think",
+			"title": "subagent", "locations": []any{}, "rawInput": input})
+		if st.Reuse {
+			child("status", map[string]any{"status": "running"})
+		} else {
+			child("status", map[string]any{"status": "created"})
+		}
+		call(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": st.CallID, "status": "completed", "locations": []any{},
+			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text",
+				"text": fmt.Sprintf("The subagent is working in the background (sessionID: %s).", st.ChildID)}}},
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": st.ChildID, "status": "running", "truncated": false}}})
+		if !st.Reuse {
+			child("status", map[string]any{"status": "running"})
+		}
+	case "tool":
+		update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": tcID, "name": name, "title": st.Title + ": " + name,
+			"kind": kind, "status": "pending", "locations": []any{}, "rawInput": map[string]any{"cwd": "/workspace"}})
+		in := maps.Clone(st.Input)
+		if name == "shell" {
+			in["cwd"] = "/workspace"
+		}
+		title := name
+		if cmd, ok := in["command"].(string); ok {
+			title = cmd
+		}
+		update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": tcID, "status": "in_progress", "kind": kind,
+			"title": st.Title + ": " + title, "locations": []any{}, "rawInput": in})
+		if st.Done {
+			update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": tcID, "status": "completed", "locations": []any{},
+				"content":   []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": st.Output}}},
+				"rawOutput": map[string]any{"metadata": map[string]any{"status": "completed", "truncated": false, "exit": 0}}})
+		}
+	case "message":
+		run.children++
+		id := fmt.Sprintf("msg_%s_%d", st.ChildID, run.children)
+		for _, chunk := range chunks(st.Text, 7) {
+			update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": id, "content": map[string]any{"type": "text", "text": chunk}})
+		}
+	case "wait":
+		var cmd any
+		if len(st.Patterns) > 0 {
+			cmd = st.Patterns[0]
+		}
+		s.recordEvent(run, "acp.permission", map[string]any{"selected": "once", "request": map[string]any{"sessionId": root,
+			"options": []any{map[string]any{"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+				map[string]any{"optionId": "reject", "kind": "reject_once", "name": "Reject"}},
+			"toolCall": map[string]any{"toolCallId": tcID, "name": name, "kind": kind, "status": "pending",
+				"title": fmt.Sprintf("%s: %v", st.Title, cmd), "rawInput": map[string]any{"command": cmd}, "_meta": meta}}})
+	case "end":
+		ev := map[string]any{"status": st.status()}
+		if st.status() == "failed" {
+			ev["error"] = map[string]any{"type": "unknown", "message": st.Text}
+		}
+		child("status", ev)
+	case "wake":
+		run.children++
+		id := fmt.Sprintf("msg_%s_wake%d", root, run.children)
+		for _, chunk := range chunks(st.Text, 7) {
+			s.recordEvent(run, "acp.agent_message_chunk", map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": id,
+				"content": map[string]any{"type": "text", "text": chunk}})
+		}
+	}
 }

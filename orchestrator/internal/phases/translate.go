@@ -153,6 +153,9 @@ type harnessState struct {
 	stopState
 	// What the Run's init printed, and a setup script that failed in it.
 	init InitOutput
+	// OpenCode 2 (translate_opencode2.go): its tools' names from their
+	// announcements, by open call, and its child sessions.
+	oc2State
 	// The cost earlier ACP sessions of this Run's harness recorded: the
 	// current session's running total (usageUpdate) counts on top of it.
 	// Set when lux replaces the session (acpSessionStarted).
@@ -203,13 +206,14 @@ type harnessStateJSON struct {
 	AcpCostBase    float64                 `json:"acpCostBase,omitempty"`
 	talkerState
 	stopState
+	oc2State
 }
 
 func (h harnessState) MarshalJSON() ([]byte, error) {
 	j := harnessStateJSON{ClaudeCost: h.claudeCost, ClaudeCostSeen: h.claudeCostSeen, ClaudeTasks: h.claudeTasks,
 		ClaudeTaskNext: h.claudeTaskNext, ClaudeHalf: h.claudeHalf, ClaudeUsage: h.claudeUsage, ClaudeIdle: h.claudeIdle, TurnError: h.turnError,
 		Children: h.Children, CodexThread: h.codexThread, CodexSpawns: h.codexSpawns, AcpCostBase: h.acpCostBase,
-		talkerState: h.talkerState, stopState: h.stopState}
+		talkerState: h.talkerState, stopState: h.stopState, oc2State: h.oc2State}
 	if h.codexTurn != (codexTokens{}) {
 		j.CodexTurn = &h.codexTurn
 	}
@@ -227,7 +231,7 @@ func (h *harnessState) UnmarshalJSON(b []byte) error {
 	*h = harnessState{claudeCost: j.ClaudeCost, claudeCostSeen: j.ClaudeCostSeen, claudeTasks: j.ClaudeTasks,
 		claudeTaskNext: j.ClaudeTaskNext, claudeHalf: j.ClaudeHalf, claudeUsage: j.ClaudeUsage, claudeIdle: j.ClaudeIdle, turnError: j.TurnError,
 		Children: j.Children, codexThread: j.CodexThread, codexSpawns: j.CodexSpawns, acpCostBase: j.AcpCostBase,
-		talkerState: j.talkerState, stopState: j.stopState}
+		talkerState: j.talkerState, stopState: j.stopState, oc2State: j.oc2State}
 	// Legacy tasks used their original one-based position as identity.
 	for i, task := range h.claudeTasks {
 		id, _ := task["id"].(string)
@@ -343,7 +347,7 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		return err
 	}
 	state = red.JSON(state)
-	touched, dropped, allGone := t.facts.args()
+	touched, dropped, allGone, kept := t.facts.args()
 	// Each open call keeps the time it was first seen open
 	// (open_tool_calls_at): what "open for how long" is measured from. A
 	// child's line (runs.children) is stamped when its event was saved.
@@ -360,12 +364,15 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		-- follower that loaded the row before the park must not write back.
 		harness_state = $14::jsonb || CASE WHEN harness_state ? 'stoppedInARow'
 			THEN jsonb_build_object('stoppedInARow', harness_state->'stoppedInARow') ELSE '{}' END,
-		children = (CASE WHEN $17 THEN '{}'::jsonb ELSE children - $16::text[] END)
+		children = (CASE WHEN $17 THEN COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(children)
+					WHERE $18::jsonb ? key), '{}') ELSE children - $16::text[] END)
+			|| COALESCE((SELECT jsonb_object_agg(key, value || jsonb_build_object('lastEventAt', now()))
+				FROM jsonb_each($18::jsonb) WHERE NOT (children ? key)), '{}')
 			|| COALESCE((SELECT jsonb_object_agg(key, value || jsonb_build_object('lastEventAt', now()))
 				FROM jsonb_each($15::jsonb)), '{}')
 		WHERE id = $1`,
 		t.run.ID, t.message.String(), t.thought.String(), u.cost, u.context, u.input, u.output, u.cacheRead, u.cacheWrite,
-		db.NonNil(open), t.active, cursor, afterEvent, state, touched, dropped, allGone)
+		db.NonNil(open), t.active, cursor, afterEvent, state, touched, dropped, allGone, kept)
 	t.active = false
 	t.facts = childFacts{}
 	t.unsettled = nil
@@ -1025,6 +1032,10 @@ func (t *translator) session(ctx context.Context, tx pgx.Tx, s *Syncer, id strin
 			}
 		}
 		t.claudeProcessStarted()
+		// OpenCode 2's children ran in the process that is gone.
+		if err := t.oc2ProcessStarted(ctx, tx, s); err != nil {
+			return err
+		}
 		// The resumed agent has its session back: lux reports it running.
 		// Its state event says so too, but trails the agent's records on
 		// the stream, the first busy included.
@@ -1110,8 +1121,10 @@ func (t *translator) sessionKept(ctx context.Context, tx pgx.Tx, s *Syncer, id s
 func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activity string, epoch int) error {
 	switch activity {
 	case "busy":
-		// A new turn: an idle held for a Claude turn's end is past.
+		// A new turn: an idle held for a Claude turn's end, or for
+		// OpenCode 2's children, is past.
 		t.claudeIdle = false
+		t.oc2Release()
 		t.LastFailed = false
 		if err := t.oomSurvived(ctx, tx, s, epoch); err != nil {
 			return err
@@ -1126,7 +1139,11 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// something answers a nudge, not a turn the nudge itself started.
 		clear(t.openCalls)
 		clear(t.waitsOn)
+		clear(t.OC2Names)
+		clear(t.OC2Reuses)
+		prev := t.facts.touched
 		t.facts = childFacts{clear: true}
+		t.oc2KeepOpen(prev)
 		t.resumeBusy(ctx, tx, s, epoch)
 		// The agent took a turn, so its resume worked: a talker's stops in
 		// a row (delivery.StoppedInARow) are over. Not on lux's running: a
@@ -1138,6 +1155,27 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// Between the halves of a Claude turn's end: held for the second.
 		if t.claudeHalf != "" {
 			t.claudeIdle = true
+			return nil
+		}
+		// While an OpenCode 2 child runs, or the loop its end wakes may:
+		// held until both are over (oc2Settle).
+		if t.oc2Hold(s) {
+			if err := t.flush(ctx, tx, s); err != nil {
+				return err
+			}
+			// The turn's own calls are over, as at any idle (idle); the
+			// running children stay open, and a call the woken loop opens
+			// after this still holds the settle.
+			for id := range t.openCalls {
+				if c := t.child(id); c == nil || !c.V2 {
+					t.facts.drop(id)
+				}
+			}
+			clear(t.openCalls)
+			clear(t.waitsOn)
+			clear(t.OC2Names)
+			clear(t.OC2Reuses)
+			t.oc2KeepOpen(nil)
 			return nil
 		}
 		return t.idle(ctx, tx, s)
@@ -1152,7 +1190,11 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	}
 	clear(t.openCalls)
 	clear(t.waitsOn)
+	clear(t.OC2Names)
+	clear(t.OC2Reuses)
+	prev := t.facts.touched
 	t.facts = childFacts{clear: true}
+	t.oc2KeepOpen(prev)
 	if t.run.AutomationRunID != "" {
 		return nil
 	}
@@ -1308,8 +1350,10 @@ func (t *translator) settleClone(ctx context.Context, tx pgx.Tx, s *Syncer, repo
 // agentEvent translates the agent's own protocol messages: ACP (OpenCode
 // and the scripted agent), Claude Code's stream-json (claude.*,
 // translate_claude.go), Codex's app-server (codex.*, translate_codex.go)
-// and OpenCode's child sessions (opencode.*, translate_opencode.go). An
-// unknown event type is ignored rather than guessed at.
+// and OpenCode's child sessions: 1.x's from its event bus (opencode.*
+// records, translate_opencode.go), 2.x's over ACP itself
+// (acp.opencode/session/child_update, translate_opencode2.go). An unknown
+// event type is ignored rather than guessed at.
 func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.Frame) error {
 	if strings.HasPrefix(f.Event.Type, "lux.") {
 		var d map[string]any
@@ -1334,12 +1378,26 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 	if t.replaying(f.Epoch) {
 		return nil
 	}
+	switch typ {
+	case oc2ChildUpdateMethod:
+		// OpenCode 2's child sessions (translate_opencode2.go).
+		return t.opencode2Event(ctx, tx, s, f.Event.Data)
+	case "permission":
+		// A permission lux answered: one of an OpenCode 2 child is said
+		// on the child; the Run's own asks are not recorded.
+		return t.oc2Permission(ctx, tx, s, f.Event.Data)
+	}
 	var u map[string]any
 	_ = json.Unmarshal(f.Event.Data, &u)
 	str := func(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 	// What the model says, thinks or does is activity; a usage report or a
 	// turn ending (a nudge cancels one) is not.
-	t.active = t.active || slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"}, typ)
+	if slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"}, typ) {
+		t.active = true
+		// The Run's own session working while its idle is held: the loop
+		// OpenCode 2 woke it for once a child ended (oc2Settle).
+		t.oc2Woke(s)
+	}
 	// The first thing it says or does after a resume ends the resume's
 	// timing.
 	if slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}, typ) {
@@ -1388,6 +1446,14 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			// Announced before its input is known; in_progress follows. Its
 			// name, when the announcement's title is one, is kept for the end.
 			t.openCalls[callID] = true
+			// OpenCode 2 names its tools (ACP's name) only here: kept
+			// for the call's later updates, which carry none.
+			if name := oc2ToolName(str(u, "name")); name != "" {
+				if t.OC2Names == nil {
+					t.OC2Names = map[string]string{}
+				}
+				t.OC2Names[callID] = name
+			}
 			if title != "" && !strings.ContainsAny(title, " /.") {
 				if t.announced == nil {
 					t.announced = map[string]string{}
@@ -1399,11 +1465,16 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 				if t.PartialTools == nil {
 					t.PartialTools = map[string]map[string]any{}
 				}
-				withholdGitHubRead([]string{toolName(u), t.seenCalls[callID]}, result)
+				withholdGitHubRead([]string{t.acpToolName(u, callID), t.seenCalls[callID]}, result)
 				t.PartialTools[callID] = result
 			}
 			t.openCalls[callID] = true
-			return t.callStarted(ctx, tx, s, nil, map[string]any{"tool": toolName(u), "callId": callID, "input": input, "title": title})
+			// An OpenCode 2 subagent call taking a session up again names
+			// it here (translate_opencode2.go, oc2Reused).
+			if t.acpToolName(u, callID) == "task" {
+				oc2Reuse(&t.OC2Reuses, callID, input)
+			}
+			return t.callStarted(ctx, tx, s, nil, map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "input": input, "title": title})
 		case "completed", "failed":
 			st := "completed"
 			if status == "failed" {
@@ -1412,8 +1483,15 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			// A tool some agents report only once it has finished has no
 			// recorded start; its completion is the whole call, under the
 			// name it would have had.
-			payload := map[string]any{"tool": toolName(u), "callId": callID, "status": st, "title": title}
+			payload := map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "status": st, "title": title}
+			delete(t.OC2Names, callID)
+			delete(t.OC2Reuses, callID)
 			maps.Copy(payload, toolResult(u))
+			// An OpenCode 2 subagent call's completion says which child
+			// session it started (translate_opencode2.go).
+			if err := t.oc2Bind(ctx, tx, s, u, callID, nil); err != nil {
+				return err
+			}
 			return t.callEnded(ctx, tx, s, nil, payload)
 		}
 
@@ -1540,11 +1618,14 @@ func (t *translator) parkFailed(ctx context.Context, tx pgx.Tx, s *Syncer, reaso
 
 // turnFailure says why a turn failed, for a person. OpenCode answers a
 // model the proxy will not serve with a generic API error (-32603, "Cannot
-// connect to API"), which reads as a network fault; when the agent did
-// nothing at all, the model its tier requested is the likelier cause, and
-// both are named.
+// connect to API"), which reads as a network fault, and OpenCode 2 a key
+// the proxy refused with "Authentication required … (-32000)"; when the
+// agent did nothing at all, the model its tier requested is the likelier
+// cause, and both are named.
 func turnFailure(agentErr, tier, model string, produced bool) string {
-	if !produced && model != "" && (strings.Contains(agentErr, "-32603") || strings.Contains(agentErr, "APIError")) {
+	refused := strings.Contains(agentErr, "-32603") || strings.Contains(agentErr, "APIError") ||
+		strings.Contains(agentErr, "Authentication required") && strings.Contains(agentErr, "-32000")
+	if !produced && model != "" && refused {
 		on := fmt.Sprintf("model %q", model)
 		if tier != "" {
 			on = fmt.Sprintf("%s, which requested %q from the LLM proxy", tier, model)
@@ -1666,11 +1747,17 @@ func number(v any) float64 {
 }
 
 // toolName: ACP carries a kind (read, edit, execute…) and a title that for
-// OpenCode starts as the tool's own name. The title is what a person
-// recognises, so it is the name when it is a single word.
+// OpenCode 1.x starts as the tool's own name. The title is what a person
+// recognises, so it is the name when it is a single word. OpenCode 2 says
+// the tool's canonical name (ACP's name) on a call's announcement, which
+// wins, under 1.x's name where it has another (oc2ToolName).
 func toolName(u map[string]any) string {
-	// OpenCode's task tool: kind think, the description as title.
-	if in, _ := u["rawInput"].(map[string]any); u["kind"] == "think" && in["subagent_type"] != nil {
+	if name := oc2ToolName(stringOf(u["name"])); name != "" {
+		return name
+	}
+	// OpenCode's task tool: kind think, the description as title; 2.x's
+	// subagent tool names its agent where 1.x's task named a type.
+	if in, _ := u["rawInput"].(map[string]any); u["kind"] == "think" && (in["subagent_type"] != nil || in["agent"] != nil) {
 		return "task"
 	}
 	title, _ := u["title"].(string)
@@ -1681,6 +1768,33 @@ func toolName(u map[string]any) string {
 		return kind
 	}
 	return "tool"
+}
+
+// acpToolName is toolName for the Run's own call callID, named by its
+// announcement when OpenCode 2 named it there.
+func (t *translator) acpToolName(u map[string]any, callID string) string {
+	if name := t.OC2Names[callID]; name != "" {
+		return name
+	}
+	return toolName(u)
+}
+
+// oc2ToolName is an OpenCode 2 tool's canonical name as dude has known it
+// since 1.x, so the chat's cards, counts and history read the same:
+// shell is bash, subagent is task; any other is its own. "" stays "".
+func oc2ToolName(name string) string {
+	switch name {
+	case "shell":
+		return "bash"
+	case "subagent":
+		return "task"
+	}
+	return name
+}
+
+func stringOf(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func isPlanTool(name string) bool {

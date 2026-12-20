@@ -19,6 +19,12 @@ const (
 	dialectACP    = "acp"
 	dialectClaude = "claude-code"
 	dialectCodex  = "codex"
+	// OpenCode 2 on lux v0.1.65's opencode adapter: the Run's own updates
+	// as ACP, its children as OpenCode's child_update notifications, which
+	// lux relays unchanged (children.go opencode2Child). Chosen per Run by
+	// its Behaviour (OpenCode2), as a Decide function picks for a role or
+	// model: the spec's adapter is opencode for either generation.
+	dialectOpenCode2 = "opencode2"
 )
 
 // dialect is how the Run's agent speaks, by its spec's adapter.
@@ -33,6 +39,8 @@ func (r *Run) dialect() string {
 		r.speaks = dialectACP
 		if spec.Workload.Adapter == dialectClaude || spec.Workload.Adapter == dialectCodex {
 			r.speaks = spec.Workload.Adapter
+		} else if r.behavior.OpenCode2 {
+			r.speaks = dialectOpenCode2
 		}
 	}
 	return r.speaks
