@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -169,17 +170,24 @@ func (s *Store) recordAdopted(ctx context.Context, org string, st *State, repo R
 	src := st.Source
 	id := ids.New(ids.PullRequest)
 	announcedNow := false
-	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
+	// The reviews as taken over: the first sync wakes the conductor only
+	// for an approval given after, not for every one before (a row already
+	// recorded keeps its own).
+	reviews, err := json.Marshal(db.NonNil(pr.Reviews))
+	if err != nil {
+		return "", err
+	}
+	err = s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
 		// The task's now: an attempt started over takes it from the last.
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO pull_requests (id, organization_id, project_id, task_id, repository_id, number, node_id, url,
-			                           head_branch, base_branch, head_sha, title, state, checks, adopted, epic_peers_told_at)
+			                           head_branch, base_branch, head_sha, title, state, checks, adopted, epic_peers_told_at, reviews_json)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::pull_request_state, 'unknown', true,
 			        -- Merged before dude knew it: no peer is woken for an old merge.
-			        CASE WHEN $13 = 'merged' THEN now() END)
+			        CASE WHEN $13 = 'merged' THEN now() END, $14::jsonb)
 			ON CONFLICT (repository_id, number) DO UPDATE SET task_id = EXCLUDED.task_id, adopted = true, updated_at = now()`,
 			id, org, st.ProjectID, st.TaskID, repo.ID, src.Number, db.Nullable(pr.NodeID), pr.URL, src.HeadBranch,
-			src.BaseBranch, pr.HeadSHA, src.Title, pr.State)
+			src.BaseBranch, pr.HeadSHA, src.Title, pr.State, reviews)
 		if err != nil {
 			return err
 		}

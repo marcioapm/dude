@@ -14,8 +14,9 @@ import (
 )
 
 // What a conducted task's pull requests do that the conductor hears of:
-// readiness is dude's notice in Chat and wakes nobody; a merge or a close
-// wakes it once, to close out.
+// readiness is dude's notice in Chat; a reviewer's approval and the move
+// into ready to merge wake it once each, to decide what comes next; a
+// merge or a close wakes it once, to close out.
 
 // EvChatNotice is dude's own line in a task's Chat, in its voice, about
 // something that wakes nobody. Payload: {text, about}.
@@ -77,6 +78,13 @@ func (s *Store) moveReadiness(ctx context.Context, org string, st *State, gates 
 		if err != nil || !moved || !st.conducted() {
 			return err
 		}
+		// Ready: the conductor decides what comes next, once per gate's
+		// heads. A quiet one is not resumed for it; nothing is merged.
+		if ready && !st.quiet() {
+			if err := readyToMergeWakeTx(ctx, tx, org, st.TaskID, gates); err != nil {
+				return err
+			}
+		}
 		about := "ready_to_merge"
 		if !ready {
 			about = "no_longer_ready"
@@ -97,6 +105,69 @@ func (s *Store) moveReadiness(ctx context.Context, org string, st *State, gates 
 		return err
 	})
 }
+
+// readyToMergeLine tells the conductor the gates passed, at which heads.
+func readyToMergeLine(gates []PRGate) string {
+	var names, heads []string
+	for _, g := range gates {
+		names = append(names, prName(g))
+		heads = append(heads, prName(g)+"@"+short(g.Head))
+	}
+	return render(readyToMergeTmpl, struct {
+		PullRequests, Heads string
+		Many                bool
+	}{strings.Join(names, ", "), strings.Join(heads, ", "), len(gates) > 1})
+}
+
+// readyToMergeWakeTx records the reason to wake the conductor for the task
+// moving into ready to merge, keyed by every gate's pull request and head:
+// the same heads ready again (out and back in) are not news.
+func readyToMergeWakeTx(ctx context.Context, tx pgx.Tx, org, taskID string, gates []PRGate) error {
+	var at []string
+	for _, g := range gates {
+		at = append(at, prName(g)+"@"+g.Head)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(at, ",")))
+	_, err := RecordWakeTx(ctx, tx, org, taskID, "decision", ReadyToMergeKeyPrefix+hex.EncodeToString(sum[:16]), readyToMergeLine(gates))
+	return err
+}
+
+// ReadyToMergeKeyPrefix starts the key of the ready-to-merge reason.
+const ReadyToMergeKeyPrefix = "ready_to_merge:"
+
+// Approval is a reviewer's approval of a pull request, at a head, with
+// what the pull request shows as it is read.
+type Approval struct {
+	Repo, Login, Head string
+	Number            int
+	Checks, Mergeable string
+	Lacks             []string // what the ready gate still lacks, in words
+}
+
+// approvalLine tells the conductor who approved, where, and what else the
+// pull request shows.
+func approvalLine(a Approval) string {
+	return render(prApprovedTmpl, struct {
+		Login, Repo, Head, Checks, Mergeable, Lacks string
+		Number                                      int
+	}{a.Login, a.Repo, short(a.Head), a.Checks, a.Mergeable, strings.Join(a.Lacks, "; "), a.Number})
+}
+
+// ApprovalTx records a conductor wake for a reviewer's approval, deduped by
+// pull request, head, and reviewer. The caller checks conductor/quiet policy;
+// review-only tasks record nothing.
+func ApprovalTx(ctx context.Context, tx pgx.Tx, org, taskID string, a Approval) (bool, error) {
+	if _, reviewOnly, err := reviewOnlyTx(ctx, tx, taskID); err != nil || reviewOnly {
+		return false, err
+	}
+	key := fmt.Sprintf("%s%s#%d@%s:%s:APPROVED", ApprovalKeyPrefix, a.Repo, a.Number, a.Head, strings.ToLower(a.Login))
+	sum := sha256.Sum256([]byte(key))
+	return RecordWakeTx(ctx, tx, org, taskID, "decision", ApprovalKeyPrefix+hex.EncodeToString(sum[:16]), approvalLine(a))
+}
+
+// ApprovalKeyPrefix starts the key of ApprovalTx's reasons: the rest is a
+// digest, of fixed length, as the key is in a unique index.
+const ApprovalKeyPrefix = "pr_approved:"
 
 // closeOutLine tells the conductor repo#number ended (state merged or
 // closed) and what to do about it.

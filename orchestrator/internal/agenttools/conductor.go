@@ -156,6 +156,9 @@ type checkOut struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion,omitempty"`
+	// A newer run of its workflow on the head gave its verdict: it
+	// counts toward nothing (forge.Check.Superseded).
+	Superseded bool `json:"superseded,omitempty"`
 }
 
 type feedbackOut struct {

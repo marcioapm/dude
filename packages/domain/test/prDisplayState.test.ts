@@ -136,3 +136,19 @@ describe("checks that cannot be read", () => {
     expect(prCheckSchema.parse(check("unit", "completed", "success")).diagnostic).toBeUndefined();
   });
 });
+
+describe("a superseded check", () => {
+  // The orchestrator marks a check whose workflow a newer finished run on the same commit replaced.
+  const old = { ...check("coverage", "completed", "cancelled"), superseded: true };
+  const failedOld = { ...check("coverage", "completed", "failure"), superseded: true };
+  const newer = check("coverage", "completed", "success");
+
+  test("counts toward nothing: not the summary, not a failure, not a row", () => {
+    expect(prChecksSummary([old, newer])).toBe("passing");
+    expect(prChecksSummary([failedOld, newer])).toBe("passing");
+    expect(prCheckFailed(failedOld)).toBe(false);
+    expect(prActualChecks([old, newer])).toEqual([newer]);
+    expect(prDisplayState(open({ checks: [failedOld, newer] }))).toBe("ready");
+    expect(prCheckSchema.parse(old).superseded).toBe(true);
+  });
+});

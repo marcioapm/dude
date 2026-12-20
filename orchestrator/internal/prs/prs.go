@@ -13,6 +13,7 @@
 package prs
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -347,6 +348,14 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 	if ended {
 		checksJSON, reviewsJSON = pr.ChecksJSON, pr.ReviewsJSON
 	}
+	// Approvals this sync is the first to read, never dude's own: asked of
+	// GitHub (cached) only when there is one.
+	var approvals []forge.Review
+	if !ended {
+		if approvals, err = s.newApprovals(ctx, gh, pr.ReviewsJSON, status.Reviews); err != nil {
+			return err
+		}
+	}
 	if !isOpen(status.State) {
 		// What it was when it closed is what it stays.
 		status.Mergeable, status.BehindBy, status.UnresolvedThreads = pr.Mergeable, pr.BehindBy, pr.UnresolvedThreads
@@ -544,8 +553,22 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		// end itself: the workflow may be waiting on something else (a
 		// person's decision on a sibling closed), and hear of it never. A
 		// quiet conductor has nothing to close out: it is not resumed for it.
-		if status.State != pr.State && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
+		// A move between open states (draft to open, a reopen) ends
+		// nothing: it goes on to the approvals below, which this sync
+		// alone reads (reviews_json is recorded with it).
+		if status.State != pr.State && !isOpen(status.State) && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
 			return delivery.CloseOutTx(ctx, tx, org, pr.TaskID, pr.RepoName, pr.Number, status.State)
+		}
+		// A reviewer's approval is the conductor's to act on, gated as a
+		// close-out is: nothing else wakes it, and readiness may not move.
+		if isOpen(status.State) && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
+			for _, r := range approvals {
+				if _, err := delivery.ApprovalTx(ctx, tx, org, pr.TaskID, delivery.Approval{Repo: pr.RepoName, Number: pr.Number,
+					Login: r.Login, Head: cmp.Or(r.Head, status.HeadSHA), Checks: status.Checks, Mergeable: status.Mergeable,
+					Lacks: forge.Blockers(status)}); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -862,6 +885,40 @@ func storedDiagnostic(checksJSON []byte) string {
 	var checks []forge.Check
 	_ = json.Unmarshal(checksJSON, &checks)
 	return forge.CheckDiagnostic(checks)
+}
+
+// newApprovals are the reviewers whose latest word is an approval they had
+// not given at that head when last read: a first approval, changes
+// requested turned approved, or an approval of a newer head. A verdict
+// recorded before heads were kept counts as the same head. dude's own
+// login and the factory's are no reviewer.
+func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []byte, after []forge.Review) ([]forge.Review, error) {
+	var prior []forge.Review
+	_ = json.Unmarshal(before, &prior)
+	was := map[string]forge.Review{}
+	for _, r := range prior {
+		was[r.Login] = r
+	}
+	var out []forge.Review
+	for _, r := range after {
+		p, seen := was[r.Login]
+		if r.State != "APPROVED" || r.Team || seen && p.State == "APPROVED" && (p.Head == "" || p.Head == r.Head) {
+			continue
+		}
+		if slices.ContainsFunc(s.FactoryLogins, func(l string) bool { return strings.EqualFold(l, r.Login) }) {
+			continue
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	// A refused /user falls back to FactoryLogins alone; transient errors fail the sync.
+	self, err := gh.Login(ctx)
+	if err != nil && !forge.Refused(err) {
+		return nil, err
+	}
+	return slices.DeleteFunc(out, func(r forge.Review) bool { return strings.EqualFold(r.Login, self) }), nil
 }
 
 // newReviews: the reviewers whose word changed since the last sync, for

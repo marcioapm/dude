@@ -1125,6 +1125,7 @@ export const prCheckSchema = z.object({
   url: z.string().nullable().optional(),
   durationMs: z.number().nullable().optional(),
   diagnostic: z.string().nullable().optional(),
+  superseded: z.boolean().nullable().optional(),
 });
 /** A reviewer's latest word (`PrReview`); `REQUESTED` for one asked who has not answered. */
 export const prReviewSchema = z.object({
@@ -1209,6 +1210,8 @@ export interface PrCheck {
   durationMs?: number | null | undefined;
   /** Set on an entry that says why checks could not be read; it is not a check. */
   diagnostic?: string | null | undefined;
+  /** A newer finished run of its workflow on the same commit replaced it: it counts toward nothing. */
+  superseded?: boolean | null | undefined;
 }
 
 /** GitHub refused the token the check-runs listing: CI may exist that dude cannot see. */
@@ -1220,9 +1223,9 @@ export function prCheckDiagnostic(checks: PrDisplayInput["checks"]): string | nu
   return checks.find((c) => c.diagnostic)?.diagnostic ?? null;
 }
 
-/** The checks GitHub reported, without diagnostic entries: what rows and counts are made of. */
+/** The checks GitHub reported, without diagnostic entries or superseded runs: what rows and counts are made of. */
 export function prActualChecks(checks: ReadonlyArray<PrCheck>): PrCheck[] {
-  return checks.filter((c) => !c.diagnostic);
+  return checks.filter((c) => !c.diagnostic && !c.superseded);
 }
 
 /** Why the checks could not all be read, in a person's words: one line. */
@@ -1307,7 +1310,7 @@ function prCheckState(check: PrCheck): "passing" | "pending" | "failing" {
 
 /** Whether a check run ended badly. */
 export function prCheckFailed(check: PrCheck): boolean {
-  return prCheckState(check) === "failing";
+  return !check.superseded && prCheckState(check) === "failing";
 }
 
 /**
@@ -1334,8 +1337,9 @@ export function prCheckRank(check: PrCheck): 0 | 1 | 2 | 3 {
 /** The checks' verdict: one failing run outweighs pending ones, which outweigh all green. */
 export function prChecksSummary(checks: PrDisplayInput["checks"]): PullRequest["checkState"] {
   if (typeof checks === "string") return checks;
-  if (checks.length === 0) return "unknown";
-  const states = checks.map(prCheckState);
+  const counted = checks.filter((c) => !c.superseded);
+  if (counted.length === 0) return "unknown";
+  const states = counted.map(prCheckState);
   if (states.includes("failing")) return "failing";
   if (states.includes("pending")) return "pending";
   return "passing";

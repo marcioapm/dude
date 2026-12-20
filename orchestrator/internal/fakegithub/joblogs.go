@@ -53,6 +53,8 @@ type WorkflowRun struct {
 	// /actions/workflows/{workflow}/runs lists it by.
 	Workflow   string
 	WorkflowID int64
+	// Its run number, counting up per workflow; 0 lists none.
+	Number int64
 }
 
 // WorkflowJob is one job of a WorkflowRun; FailedSteps' steps failed, the
@@ -92,7 +94,8 @@ func (s *Server) runJSON(id int64, run WorkflowRun) map[string]any {
 	}
 	return map[string]any{"id": id, "name": run.Name, "head_branch": run.Branch, "head_sha": run.HeadSHA,
 		"event": run.Event, "status": run.Status, "conclusion": conclusion, "created_at": run.CreatedAt,
-		"run_attempt": max(run.Attempt, 1), "html_url": fmt.Sprintf("https://github.com/%s/actions/runs/%d", s.Slug, id)}
+		"run_attempt": max(run.Attempt, 1), "html_url": fmt.Sprintf("https://github.com/%s/actions/runs/%d", s.Slug, id),
+		"workflow_id": run.WorkflowID, "run_number": run.Number, "check_suite_id": checkSuiteOf(id)}
 }
 
 // workflowRuns lists the repository's runs as GitHub does: newest first
@@ -101,14 +104,21 @@ func (s *Server) runJSON(id int64, run WorkflowRun) map[string]any {
 // /actions/workflows/{workflow}/runs, a page of per_page.
 func (s *Server) workflowRuns(w http.ResponseWriter, r *http.Request) {
 	branch, event, workflow := r.URL.Query().Get("branch"), r.URL.Query().Get("event"), r.PathValue("workflow")
+	sha := r.URL.Query().Get("head_sha")
 	type listed struct {
 		id  int64
 		run WorkflowRun
 	}
 	var all []listed
 	s.mu.Lock()
+	s.RunsListed++
+	if status := s.RunsListingStatus; status != 0 {
+		s.mu.Unlock()
+		fail(w, status, http.StatusText(status))
+		return
+	}
 	for id, run := range s.WorkflowRuns {
-		if (branch == "" || run.Branch == branch) && (event == "" || run.Event == event) &&
+		if (branch == "" || run.Branch == branch) && (event == "" || run.Event == event) && (sha == "" || run.HeadSHA == sha) &&
 			(workflow == "" || run.Workflow == workflow || strconv.FormatInt(run.WorkflowID, 10) == workflow) {
 			all = append(all, listed{id, run})
 		}
