@@ -403,7 +403,6 @@ func (t *translator) oc2Open() bool {
 	return false
 }
 
-
 // oc2ChildUpdateMethod is the notification OpenCode 2 says a child's
 // session in, as lux relays it: acp.<method>.
 const oc2ChildUpdateMethod = "opencode/session/child_update"

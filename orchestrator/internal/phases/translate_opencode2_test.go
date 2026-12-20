@@ -76,7 +76,7 @@ func oc2Shell(child, parent, title, id, command, out string) []map[string]any {
 		oc2Update(child, parent, title, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "in_progress",
 			"kind": "execute", "title": title + ": " + command, "rawInput": map[string]any{"command": command, "cwd": "/workspace"}}),
 		oc2Update(child, parent, title, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "completed",
-			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": out}}},
+			"content":   []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": out}}},
 			"rawOutput": map[string]any{"metadata": map[string]any{"status": "completed", "truncated": false, "exit": float64(0)}}}),
 	}
 }
