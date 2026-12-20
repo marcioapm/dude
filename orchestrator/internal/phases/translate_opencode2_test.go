@@ -638,6 +638,25 @@ func TestAResumeEndsTheOpenCode2ChildrenOfTheProcessBefore(t *testing.T) {
 	}
 }
 
+// A child mid-message at a resume: what it had said is recorded before it
+// ends interrupted.
+func TestAResumeKeepsTheMessageAnOpenCode2ChildWasSaying(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oc2Subagent("call_1", "ses_kid", "Look", "general", nil),
+		oneRec(oc2Say("ses_kid", oc2Root, "Look", "k1", "half way")), oneRec(activity("idle")))...)
+	w.feedAt(2, map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}})
+	var got []string
+	for _, e := range w.events() {
+		if e.Type == evChildMessage || e.Type == evChildEnded {
+			got = append(got, fmt.Sprint(e.Type, " ", e.Payload["text"], e.Payload["status"]))
+		}
+	}
+	if want := []string{evChildMessage + " half way<nil>", evChildEnded + " <nil>interrupted"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
 // A child reused after a resume: the new OpenCode process never says the
 // old session's events (its translator drops unknown children), so the
 // round its call opens is never said to run, and holds nothing.

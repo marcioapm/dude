@@ -649,6 +649,10 @@ func (t *translator) oc2ProcessStarted(ctx context.Context, tx pgx.Tx, s *Syncer
 			c.Ended, c.Held = true, nil
 			continue
 		}
+		// What it was saying when the process went is kept.
+		if err := t.oc2Flush(ctx, tx, s, c); err != nil {
+			return err
+		}
 		if err := t.endChild(ctx, tx, s, c, "interrupted", "", nil, 0); err != nil {
 			return err
 		}
