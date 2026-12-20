@@ -1072,7 +1072,7 @@ self-update off. The dev image (`images/runtime/Dockerfile`) pins them:
 
 | Harness | Binary | Version in the dev image | lux adapter |
 | --- | --- | --- | --- |
-| OpenCode | `opencode` | the latest at build time (`OPENCODE_VERSION`) | `opencode` |
+| OpenCode | `opencode` | 1.18.32 (`OPENCODE_VERSION`, the same as the dude layer) | `opencode` |
 | Claude Code | `claude` | 2.1.207 (`CLAUDE_CODE_VERSION`) | `claude-code` |
 | Codex | `codex` | 0.144.1 (`CODEX_VERSION`) | `codex` |
 
