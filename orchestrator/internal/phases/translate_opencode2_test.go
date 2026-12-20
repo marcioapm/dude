@@ -118,6 +118,23 @@ func oc2Subagent(call, child, title, agent string, extra map[string]any) []map[s
 	}
 }
 
+// oc2Nested is child kid's ("Outer") own subagent call, inner, up to
+// its completion naming grand ("Inner"), grand's created and running
+// statuses beside it.
+func oc2Nested(kid, grand string) []map[string]any {
+	sub := kid + ":inner"
+	return []map[string]any{
+		oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
+			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}}),
+		oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "in_progress",
+			"kind": "think", "title": "Outer: subagent", "rawInput": map[string]any{"agent": "explore", "description": "Inner", "prompt": "x"}}),
+		oc2Status(grand, kid, "Inner", "created"),
+		oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}}),
+		oc2Status(grand, kid, "Inner", "running"),
+	}
+}
+
 func oc2Records(groups ...[]map[string]any) []map[string]any {
 	var out []map[string]any
 	for _, g := range groups {
@@ -135,6 +152,36 @@ func activity(a string) map[string]any {
 func ownChunk(msg, text string) map[string]any {
 	return map[string]any{"type": "acp.agent_message_chunk", "data": map[string]any{"sessionUpdate": "agent_message_chunk",
 		"messageId": msg, "content": map[string]any{"type": "text", "text": text}}}
+}
+
+// trimmedLife is childLife with its tools' outputs trimmed.
+func trimmedLife(events []harnessEvent) []map[string]any {
+	life := childLife(events)
+	for _, e := range life {
+		if e["type"] == evChildToolCompleted {
+			e["output"] = strings.TrimSpace(e["output"].(string))
+		}
+	}
+	return life
+}
+
+// underCall is the Run's call a child's event is under.
+func underCall(e harnessEvent) string {
+	if p, ok := e.Payload["parentCallId"].(string); ok {
+		return p
+	}
+	return e.Payload["callId"].(string)
+}
+
+// roundLife is each event of child id: its type and the call it is under.
+func roundLife(events []harnessEvent, id string) []string {
+	var out []string
+	for _, e := range events {
+		if e.Payload["childId"] == id {
+			out = append(out, e.Type+" "+underCall(e))
+		}
+	}
+	return out
 }
 
 // turnDone says whether the Run's turn is recorded done.
@@ -194,13 +241,7 @@ func TestARealOpenCode2SubagentIsRecordedAsTheParentCallsChild(t *testing.T) {
 	if p := ofType(events, evToolCalled)[0].Payload; p["tool"] != "task" {
 		t.Errorf("parent call %v", p)
 	}
-	life := childLife(events)
-	for _, e := range life {
-		if e["type"] == evChildToolCompleted {
-			e["output"] = strings.TrimSpace(e["output"].(string))
-		}
-	}
-	sameLife(t, life, []map[string]any{
+	sameLife(t, trimmedLife(events), []map[string]any{
 		{"type": evChildStarted, "childId": oc2RealChild, "callId": oc2RealCall, "kind": "task", "title": "Echo check", "agentType": "general"},
 		{"type": evChildToolCalled, "childId": oc2RealChild, "callId": shell, "parentCallId": oc2RealCall, "tool": "bash",
 			"input": map[string]any{"command": "echo child-ok", "cwd": "/workspace"}},
@@ -361,11 +402,7 @@ func TestAReusedOpenCode2ChildIsANewRoundUnderItsCall(t *testing.T) {
 	var life []string
 	for _, e := range events {
 		if strings.HasPrefix(e.Type, "agent.child.") {
-			call := e.Payload["callId"]
-			if p, ok := e.Payload["parentCallId"]; ok {
-				call = p
-			}
-			life = append(life, e.Type+" "+e.Payload["childId"].(string)+" "+call.(string))
+			life = append(life, e.Type+" "+e.Payload["childId"].(string)+" "+underCall(e))
 		}
 	}
 	want := []string{
@@ -384,16 +421,8 @@ func TestAReusedOpenCode2ChildIsANewRoundUnderItsCall(t *testing.T) {
 func TestAnOpenCode2GrandchildNestsUnderItsChild(t *testing.T) {
 	w := newHarnessWorld(t)
 	const kid, grand = "ses_kid", "ses_grand"
-	sub := kid + ":inner"
 	w.feed(oc2Records(oc2Subagent("call_1", kid, "Outer", "general", nil),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
-			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "in_progress",
-			"kind": "think", "title": "Outer: subagent", "rawInput": map[string]any{"agent": "explore", "description": "Inner", "prompt": "x"}})),
-		oneRec(oc2Status(grand, kid, "Inner", "created")),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
-			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
-		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oc2Nested(kid, grand),
 		oneRec(map[string]any{"type": "acp.permission", "data": map[string]any{"selected": "once", "request": map[string]any{
 			"sessionId": oc2Root, "options": []any{}, "toolCall": map[string]any{"toolCallId": grand + ":g1", "name": "shell",
 				"title": "Inner: cat /etc/hostname", "kind": "execute", "rawInput": map[string]any{"command": "cat /etc/hostname"},
@@ -500,13 +529,7 @@ func TestTheFakeLuxsOpenCode2ChildOutlivesTheTurn(t *testing.T) {
 	}
 	events := w.events()
 	noChildCallAsTheParents(t, events)
-	life := childLife(events)
-	for _, e := range life {
-		if e["type"] == evChildToolCompleted {
-			e["output"] = strings.TrimSpace(e["output"].(string))
-		}
-	}
-	sameLife(t, life, []map[string]any{
+	sameLife(t, trimmedLife(events), []map[string]any{
 		{"type": evChildStarted, "childId": "ses_kid", "callId": "call_1", "kind": "task", "title": "Echo check", "agentType": "general"},
 		{"type": evChildToolCalled, "childId": "ses_kid", "callId": "t1", "parentCallId": "call_1", "tool": "bash",
 			"input": map[string]any{"command": "echo child-ok", "cwd": "/workspace"}},
@@ -846,14 +869,8 @@ func TestTheFollowersSettleTimerEndsAHeldOpenCode2Turn(t *testing.T) {
 func TestAnOpenCode2ChildWokenByItsOwnSubagentCarriesOnUnderItsCall(t *testing.T) {
 	w := newHarnessWorld(t)
 	const kid, grand = "ses_kid", "ses_grand"
-	sub := kid + ":inner"
 	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", kid, "Outer", "general", nil),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
-			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
-		oneRec(oc2Status(grand, kid, "Inner", "created")),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
-			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
-		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oc2Nested(kid, grand),
 		oneRec(oc2Say(kid, oc2Root, "Outer", "k1", "waiting on inner")),
 		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
 		oneRec(activity("idle")),
@@ -861,16 +878,7 @@ func TestAnOpenCode2ChildWokenByItsOwnSubagentCarriesOnUnderItsCall(t *testing.T
 		oneRec(oc2Status(kid, oc2Root, "Outer", "running")),
 		oc2Shell(kid, oc2Root, "Outer", "s2", "echo woken", "woken\n"),
 		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")))...)
-	var got []string
-	for _, e := range w.events() {
-		if e.Payload["childId"] == kid+"~2" {
-			call := e.Payload["callId"]
-			if p, ok := e.Payload["parentCallId"]; ok {
-				call = p
-			}
-			got = append(got, e.Type+" "+call.(string))
-		}
-	}
+	got := roundLife(w.events(), kid+"~2")
 	want := []string{evChildStarted + " call_1", evChildToolCalled + " call_1", evChildToolCompleted + " call_1", evChildEnded + " call_1"}
 	if !slices.Equal(got, want) {
 		t.Errorf("the woken round\n%v\nwant\n%v", got, want)
@@ -895,15 +903,9 @@ func TestAWokenChildCarriesOnWhileAnotherSubagentCallIsOpen(t *testing.T) {
 func wokenBesideAnOpenCall(t *testing.T, cut int) {
 	w := newHarnessWorld(t)
 	const kid, grand = "ses_kid", "ses_grand"
-	sub := kid + ":inner"
 	b := oc2Subagent("call_b", "ses_b", "B", "general", nil)
 	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", kid, "Outer", "general", nil),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
-			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
-		oneRec(oc2Status(grand, kid, "Inner", "created")),
-		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
-			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
-		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oc2Nested(kid, grand),
 		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
 		b[:cut],
 		oneRec(oc2Status(grand, kid, "Inner", "completed")),
@@ -912,16 +914,7 @@ func wokenBesideAnOpenCall(t *testing.T, cut int) {
 		oneRec(oc2Say(kid, oc2Root, "Outer", "k2", "woken")),
 		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
 		b[cut:])...)
-	var got []string
-	for _, e := range w.events() {
-		if e.Payload["childId"] == kid+"~2" {
-			call := e.Payload["callId"]
-			if p, ok := e.Payload["parentCallId"]; ok {
-				call = p
-			}
-			got = append(got, e.Type+" "+call.(string))
-		}
-	}
+	got := roundLife(w.events(), kid+"~2")
 	want := []string{evChildStarted + " call_1", evChildToolCalled + " call_1", evChildToolCompleted + " call_1",
 		evChildMessage + " call_1", evChildEnded + " call_1"}
 	if !slices.Equal(got, want) {
