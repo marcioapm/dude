@@ -142,7 +142,7 @@ func (t *translator) opencode2Event(ctx context.Context, tx pgx.Tx, s *Syncer, r
 	if json.Unmarshal(raw, &e) != nil || e.ChildSessionID == "" {
 		return nil
 	}
-	t.oc2ChildActive(s)
+	t.oc2Woke(s)
 	c := t.oc2Known(e.ChildSessionID)
 	woken := false
 	if c.Ended && e.Type == "status" && e.Status == "running" {
@@ -557,26 +557,21 @@ func (t *translator) oc2Hold(s *Syncer) bool {
 	return true
 }
 
-// oc2Woke is the Run's own session doing something: while its idle is
-// held, its quiet starts again. Whether the loop a child's end wakes has
-// come is not told from it (a child that ended mid-turn may still wake the
-// Run after the turn): only the quiet after the idle settles it.
+// oc2Woke is the Run's own session or a child doing something: while its
+// idle is held, its quiet starts again. Whether the loop a child's end
+// wakes has come is not told from it (a child that ended mid-turn may
+// still wake the Run after the turn): only the quiet after the idle
+// settles it.
 func (t *translator) oc2Woke(s *Syncer) {
 	if t.OC2Idle {
 		t.OC2QuietFrom = s.clock()
 	}
 }
 
-// oc2Busy is a new turn: whatever was held for is its now.
-func (t *translator) oc2Busy() {
+// oc2Release forgets the held idle and what it was held for: at a new
+// turn (whatever was held for is its now), a settle, or a new process.
+func (t *translator) oc2Release() {
 	t.OC2Idle, t.OC2Owed, t.OC2QuietFrom = false, false, time.Time{}
-}
-
-// oc2ChildActive is a child doing something: the Run's quiet starts again.
-func (t *translator) oc2ChildActive(s *Syncer) {
-	if t.OC2Idle {
-		t.OC2QuietFrom = s.clock()
-	}
 }
 
 // oc2SettleDue is how long until a held idle may end its turn (oc2Settle),
@@ -611,7 +606,7 @@ func (t *translator) oc2Settle(ctx context.Context, tx pgx.Tx, s *Syncer) error 
 	if !t.OC2Idle || t.oc2Blocked() || s.clock().Sub(t.OC2QuietFrom) < oc2SettleQuiet {
 		return nil
 	}
-	t.OC2Idle, t.OC2Owed, t.OC2QuietFrom = false, false, time.Time{}
+	t.oc2Release()
 	return t.idle(ctx, tx, s)
 }
 
@@ -657,6 +652,6 @@ func (t *translator) oc2ProcessStarted(ctx context.Context, tx pgx.Tx, s *Syncer
 			return err
 		}
 	}
-	t.OC2Idle, t.OC2Owed, t.OC2QuietFrom = false, false, time.Time{}
+	t.oc2Release()
 	return nil
 }

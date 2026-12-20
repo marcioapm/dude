@@ -1124,7 +1124,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// A new turn: an idle held for a Claude turn's end, or for
 		// OpenCode 2's children, is past.
 		t.claudeIdle = false
-		t.oc2Busy()
+		t.oc2Release()
 		t.LastFailed = false
 		if err := t.oomSurvived(ctx, tx, s, epoch); err != nil {
 			return err
