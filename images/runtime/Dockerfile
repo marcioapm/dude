@@ -65,8 +65,8 @@ RUN echo /opt/playwright-venv/lib/python3.11/site-packages > /usr/lib/python3/di
 # The harnesses a role can run on. Installed as root into /usr/local, so
 # the agent cannot rewrite its own binary and the home volume does not hide
 # it. Claude Code and Codex come before OpenCode, so bumping OpenCode
-# reuses this layer. Each npm platform package is a
-# standalone native binary (no Node): Claude Code's is the CLI itself,
+# reuses this layer. Each npm platform package is a standalone native
+# binary (no Node): Claude Code's is the CLI itself,
 # Codex's a static musl build with the bubblewrap and ripgrep it ships.
 # Neither updates itself in a Run (dude sets DISABLE_AUTOUPDATER and
 # check_for_update_on_startup = false; the binaries are root's anyway).

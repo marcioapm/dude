@@ -1153,8 +1153,8 @@ the image's file: dude declares it in each Run's inline config, so any name
 the proxy serves works without an image change. One the file does declare
 keeps the `limit` and `reasoning` it gives it; one it does not gets
 OpenCode's defaults — no context limit (so no automatic compaction) and
-32000 output tokens a request (observed on OpenCode 1.18.34). Declare a model in the
-file when it needs a known context window.
+32000 output tokens a request (observed on OpenCode 1.18.34). Declare a
+model in the file when it needs a known context window.
 
 The only names that are not the proxy's are the test harness models
 `fake/scripted`, `fake/hang`, `fake/tools`, `fake/request`, `fake/wait`,
