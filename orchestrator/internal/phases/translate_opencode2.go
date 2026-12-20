@@ -479,8 +479,8 @@ func (t *translator) oc2Reused(session string) bool {
 		if !c.V2 || c.Ended {
 			continue
 		}
-		for _, s := range c.Reuses {
-			if s == session {
+		for id, s := range c.Reuses {
+			if _, open := c.Calls[id]; open && s == session {
 				return true
 			}
 		}
