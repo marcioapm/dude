@@ -137,7 +137,7 @@ thinks. This is how tiers are kept, chosen, sent to the agent and shown.
   `DUDE_PRINT_TIER_CONFIG="<model> <effort>"`, layers it over the image's
   `opencode.json`, runs `opencode run --thinking` on a read-only question,
   and fails unless a reasoning part has text.
-- Why the declaration: OpenCode (1.18.34 in the image) refuses a model its
+- Why the declaration: OpenCode (observed on 1.18.34) refuses a model its
   provider does not declare (`ProviderModelNotFoundError`), and deep-merges
   the inline config over the image's file (remeda `mergeDeep`, inline
   last). So a model the image's `opencode.json` lists keeps its `limit` and

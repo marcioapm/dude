@@ -19,6 +19,8 @@
 #
 # Upgrading OpenCode or ripgrep is a change to the ARGs below, checksums
 # included: both come from the release's own SHA256 (GitHub's asset digest).
+# OpenCode's ARGs are also in images/runtime/Dockerfile and must match
+# (TestTheRuntimeImageAndTheLayerPinTheSameOpenCode).
 
 # The fetch stage runs on the build host's own platform and downloads the
 # binaries for the target's: no emulation, whatever builds it.

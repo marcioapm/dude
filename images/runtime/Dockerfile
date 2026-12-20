@@ -64,8 +64,8 @@ RUN echo /opt/playwright-venv/lib/python3.11/site-packages > /usr/lib/python3/di
 
 # The harnesses a role can run on. Installed as root into /usr/local, so
 # the agent cannot rewrite its own binary and the home volume does not hide
-# it. Claude Code and Codex are pinned, and come before OpenCode (unpinned),
-# so bumping OpenCode reuses this layer. Each npm platform package is a
+# it. Claude Code and Codex come before OpenCode, so bumping OpenCode
+# reuses this layer. Each npm platform package is a
 # standalone native binary (no Node): Claude Code's is the CLI itself,
 # Codex's a static musl build with the bubblewrap and ripgrep it ships.
 # Neither updates itself in a Run (dude sets DISABLE_AUTOUPDATER and
@@ -113,7 +113,7 @@ RUN set -eu; \
     tar -xzf /tmp/oc.tar.gz -C /tmp/oc --no-same-owner opencode; \
     install -m 0755 /tmp/oc/opencode /usr/local/bin/opencode; \
     rm -rf /tmp/oc /tmp/oc.tar.gz; \
-    opencode --version
+    test "$(opencode --version)" = "$OPENCODE_VERSION"
 
 # The agent's providers: not secret, so they are the image's. They read the
 # URL and key dude gives every Run (DUDE_LLM_URL, DUDE_LLM_KEY); a Run's
