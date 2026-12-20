@@ -2,6 +2,7 @@ package phases
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"reflect"
@@ -903,5 +904,76 @@ func TestABusyOrIdleKeepsAnOpenCode2ChildsLine(t *testing.T) {
 	w.feed(oc2Say("ses_kid", oc2Root, "Look", "k1", "half"), oc2Shell("ses_kid", oc2Root, "Look", "s2", "go vet", "")[1], activity("busy"))
 	if l, _ := at(); !strings.Contains(l, "go vet") {
 		t.Errorf("the batch's activity lost: %q", l)
+	}
+}
+
+// batch is records in one follower batch (applyBatch): settled after.
+func (w *harnessWorld) batch(records ...map[string]any) {
+	w.t.Helper()
+	var frames []lux.Frame
+	for _, r := range records {
+		data, _ := json.Marshal(r["data"])
+		frames = append(frames, lux.Frame{Kind: "record", Epoch: 1, Event: &lux.RecordEvent{Type: r["type"].(string), Data: data}})
+	}
+	if err := w.s.applyBatch(context.Background(), w.tr, frames); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// A child's update heard before its call's completion is held, and played
+// under that call once it names the child, beside a parallel one.
+func TestAnOpenCode2ChildsUpdateBeforeItsCallIsPlayedUnderIt(t *testing.T) {
+	w := newHarnessWorld(t)
+	a, b := oc2Subagent("call_a", "ses_a", "A", "general", nil), oc2Subagent("call_b", "ses_b", "B", "general", nil)
+	w.feed(oc2Records(oneRec(activity("busy")), a[:2], b[:3], a[2:3],
+		oc2Shell("ses_a", oc2Root, "A", "x", "ls a", "a\n"), b[3:], a[3:])...)
+	got := map[string]string{}
+	for _, e := range ofType(w.events(), evChildToolCalled) {
+		got[e.Payload["childId"].(string)] = e.Payload["parentCallId"].(string)
+	}
+	if !reflect.DeepEqual(got, map[string]string{"ses_a": "call_a"}) {
+		t.Errorf("child calls %v", got)
+	}
+}
+
+// A child that ended mid-turn still holds the turn's idle: the loop its
+// end wakes may come after it.
+func TestAnOpenCode2ChildEndedMidTurnHoldsTheIdle(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil),
+		oneRec(oc2Status("ses_kid", oc2Root, "Look", "completed")), oneRec(activity("idle")))...)
+	if w.turnDone() {
+		t.Fatal("done at an idle after a child ended mid-turn")
+	}
+	advance(oc2SettleQuiet + time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("not done after the quiet")
+	}
+}
+
+// A child's end, in a batch of its own more than the quiet after the held
+// idle, starts the quiet again: the loop it wakes is still to come.
+func TestAnOpenCode2ChildsLateEndDoesNotSettleAtOnce(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")))...)
+	advance(2 * oc2SettleQuiet)
+	w.batch(oc2Status("ses_kid", oc2Root, "Look", "completed"))
+	if w.turnDone() {
+		t.Fatal("a child's late end settled the turn at once")
+	}
+}
+
+// A busy while the idle is held is a new turn: what was held for is past,
+// and that turn's idle, with no child running, ends it at once.
+func TestABusyDuringAnOpenCode2HoldClearsIt(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")),
+		oneRec(oc2Status("ses_kid", oc2Root, "Look", "completed")), oneRec(activity("busy")),
+		oneRec(ownChunk("m1", "ok")), oneRec(activity("idle")))...)
+	if !w.turnDone() {
+		t.Fatal("the new turn's idle is held for a child of the turn before")
 	}
 }
