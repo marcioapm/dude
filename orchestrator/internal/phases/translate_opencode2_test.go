@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakelux"
 	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
@@ -975,5 +978,115 @@ func TestABusyDuringAnOpenCode2HoldClearsIt(t *testing.T) {
 		oneRec(ownChunk("m1", "ok")), oneRec(activity("idle")))...)
 	if !w.turnDone() {
 		t.Fatal("the new turn's idle is held for a child of the turn before")
+	}
+}
+
+// The fake's nested children as OpenCode's child.ts meta() says them: a
+// child's depth is its own (a grandchild's grandchild is 3), and its
+// parent child's subagent call comes in that child's update, its _meta
+// carrying the parent's own title, depth and parent.
+func TestTheFakeLuxsOpenCode2NestedMetaIsOpenCodes(t *testing.T) {
+	fake, id := fakeOpenCode2(t)
+	drive(t, fake, id,
+		fakelux.ChildStep{Op: "start", CallID: "c1", ChildID: "ses_a", Title: "A", AgentType: "general"},
+		fakelux.ChildStep{Op: "start", CallID: "c2", ChildID: "ses_g", Title: "G", AgentType: "general", ParentChildID: "ses_a"},
+		fakelux.ChildStep{Op: "start", CallID: "c3", ChildID: "ses_gg", Title: "GG", AgentType: "general", ParentChildID: "ses_g"})
+	depth := map[string]any{}
+	var parentCalls []string
+	for _, r := range fake.Records(id) {
+		d, _ := r["data"].(map[string]any)
+		if r["type"] != "acp.opencode/session/child_update" {
+			continue
+		}
+		if d["type"] == "status" {
+			depth[d["childSessionId"].(string)] = d["depth"]
+			continue
+		}
+		u := d["update"].(map[string]any)
+		m := u["_meta"].(map[string]any)["opencode/child-session"].(map[string]any)
+		if title, ok := u["title"].(string); ok && !strings.HasPrefix(title, m["title"].(string)+": ") {
+			t.Errorf("a parent child's call's title %q", title)
+		}
+		parentCalls = append(parentCalls, fmt.Sprint(d["childSessionId"], " ", d["depth"], " ", m["depth"], " ", m["title"], " ", m["parentID"]))
+	}
+	if !reflect.DeepEqual(depth, map[string]any{"ses_a": float64(1), "ses_g": float64(2), "ses_gg": float64(3)}) &&
+		!reflect.DeepEqual(depth, map[string]any{"ses_a": 1, "ses_g": 2, "ses_gg": 3}) {
+		t.Errorf("depths %v", depth)
+	}
+	for _, p := range parentCalls {
+		if !strings.HasPrefix(p, "ses_a 1 1 A ses_lrun_") && p != "ses_g 2 2 G ses_a" {
+			t.Errorf("a parent child's call %q", p)
+		}
+	}
+	if len(parentCalls) != 6 {
+		t.Errorf("parent calls %v", parentCalls)
+	}
+}
+
+// A reused child whose call's completion comes before its running: the
+// round is bound by the call (oc2Bind's round), and runs once said to.
+func TestAReusedOpenCode2ChildBoundBeforeItRuns(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oc2Subagent("call_1", "ses_kid", "Check", "general", nil),
+		oneRec(oc2Status("ses_kid", oc2Root, "Check", "completed")))...)
+	again := oc2Subagent("call_2", "ses_kid", "Check", "general", map[string]any{"sessionID": "ses_kid"})
+	again = append(again[:2], again[3:]...) // completion, then running
+	w.feed(oc2Records(again, oc2Shell("ses_kid", oc2Root, "Check", "s2", "echo two", "two\n"))...)
+	if open := w.openCalls(); !slices.Equal(open, []string{"ses_kid~2"}) {
+		t.Errorf("open %v", open)
+	}
+	w.feed(oc2Status("ses_kid", oc2Root, "Check", "completed"))
+	var got []string
+	for _, e := range w.events() {
+		if e.Payload["childId"] == "ses_kid~2" {
+			got = append(got, e.Type+" "+fmt.Sprint(e.Payload["callId"], e.Payload["parentCallId"]))
+		}
+	}
+	want := []string{evChildStarted + " call_2<nil>", evChildToolCalled + " s2call_2", evChildToolCompleted + " s2call_2", evChildEnded + " call_2<nil>"}
+	if !slices.Equal(got, want) {
+		t.Errorf("round\n%v\nwant\n%v", got, want)
+	}
+}
+
+// A cancel during the hold (a nudge's turn end, then lux's idle) is no
+// failure, and holds as any idle does while the child runs. A woken loop
+// slower than the quiet: the turn settles first, and the late loop's
+// reply is recorded after it, as a message of no turn.
+func TestAnOpenCode2CancelDuringTheHoldAndASlowWokenLoop(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")),
+		oneRec(map[string]any{"type": "acp.turn_end", "data": map[string]any{"stopReason": "cancelled"}}), oneRec(activity("idle")))...)
+	if w.turnDone() || !w.tr.OC2Idle {
+		t.Fatalf("a cancel during the hold: done %v, held %v", w.turnDone(), w.tr.OC2Idle)
+	}
+	w.feed(oc2Status("ses_kid", oc2Root, "Look", "completed"))
+	advance(oc2SettleQuiet + time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("not done after the quiet")
+	}
+	w.feed(ownChunk("late", "The child said done."), activity("idle"))
+	if m := ofType(w.events(), evAgentMessage); len(m) == 0 || m[len(m)-1].Payload["text"] != "The child said done." {
+		t.Errorf("the late loop's reply %v", m)
+	}
+	if !w.turnDone() {
+		t.Error("the late loop undid the settled turn")
+	}
+}
+
+// A v2 child open under its own id reads as a task in the stall report.
+func TestAnOpenCode2ChildIsATaskInTheStallReport(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil))...)
+	ctx := context.Background()
+	r := stallRow{ID: w.run.ID, Now: time.Now(), OpenCalls: map[string]time.Time{"ses_kid": time.Now()},
+		Children: map[string]childEntry{"ses_kid": {ChildID: "ses_kid", Kind: "task", Title: "Look", LastEvent: "running"}}}
+	var st delivery.Stall
+	if err := w.s.DB.InOrg(ctx, w.run.Org, func(tx pgx.Tx) error { return openCalls(ctx, tx, r, &st) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Calls) != 1 || st.Calls[0].Tool != "task" || len(st.Children) != 1 || st.Children[0].Tool != "task" {
+		t.Errorf("calls %+v children %+v", st.Calls, st.Children)
 	}
 }

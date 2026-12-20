@@ -302,6 +302,10 @@ type Run struct {
 	woken bool
 	// Child sessions its agent started (children.go playSubagent).
 	children int
+	// OpenCode 2's child sessions as started: each one's title, depth and
+	// parent session.
+	oc2Titles, oc2Parents map[string]string
+	oc2Depths             map[string]int
 	// How its agent speaks (dialect.go), and what it is saying meanwhile.
 	speaks  string
 	harness *harnessSay

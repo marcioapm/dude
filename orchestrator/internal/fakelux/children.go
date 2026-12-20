@@ -1,6 +1,7 @@
 package fakelux
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -329,35 +330,49 @@ func (s *Server) opencode2Child(run *Run, st ChildStep) {
 	if st.ParentChildID != "" {
 		parent = st.ParentChildID
 	}
+	// Its depth below the Run's session, and its parent child's, as
+	// OpenCode's child.ts meta() says them: the parent's own, as started.
+	if run.oc2Titles == nil {
+		run.oc2Titles, run.oc2Parents, run.oc2Depths = map[string]string{}, map[string]string{}, map[string]int{}
+	}
+	depth, parentDepth := 1, 0
+	if parent != root {
+		parentDepth = max(1, run.oc2Depths[parent])
+		depth = parentDepth + 1
+	}
+	if st.Op == "start" {
+		run.oc2Titles[st.ChildID], run.oc2Parents[st.ChildID], run.oc2Depths[st.ChildID] = st.Title, parent, depth
+	}
+	parentTitle := run.oc2Titles[parent]
 	child := func(typ string, ev map[string]any) {
-		data := map[string]any{"rootSessionId": root, "childSessionId": st.ChildID, "parentSessionId": parent, "depth": 1,
+		data := map[string]any{"rootSessionId": root, "childSessionId": st.ChildID, "parentSessionId": parent, "depth": depth,
 			"title": st.Title, "type": typ}
-		if parent != root {
-			data["depth"] = 2
-		}
 		for k, v := range ev {
 			data[k] = v
 		}
 		s.recordEvent(run, "acp.opencode/session/child_update", data)
 	}
-	meta := map[string]any{"opencode/child-session": map[string]any{"id": st.ChildID, "parentID": parent, "depth": 1, "title": st.Title}}
+	meta := map[string]any{"opencode/child-session": map[string]any{"id": st.ChildID, "parentID": parent, "depth": depth, "title": st.Title}}
 	update := func(u map[string]any) {
 		u["_meta"] = meta
 		child("update", map[string]any{"update": u})
 	}
-	// The parent's call: the Run's own, or its parent child's.
+	// The parent's call: the Run's own, or its parent child's, in that
+	// child's update: its id, title and depth.
 	call := func(u map[string]any) {
 		if parent == root {
 			s.recordEvent(run, "acp."+u["sessionUpdate"].(string), u)
 			return
 		}
+		grand := cmp.Or(run.oc2Parents[parent], root)
 		u["toolCallId"] = parent + ":" + u["toolCallId"].(string)
-		if t, ok := u["title"].(string); ok {
-			u["title"] = st.Title + ": " + t
+		if t, ok := u["title"].(string); ok && parentTitle != "" {
+			u["title"] = parentTitle + ": " + t
 		}
-		u["_meta"] = map[string]any{"opencode/child-session": map[string]any{"id": parent, "parentID": root, "depth": 1}}
+		u["_meta"] = map[string]any{"opencode/child-session": map[string]any{"id": parent, "parentID": grand, "depth": parentDepth,
+			"title": parentTitle}}
 		s.recordEvent(run, "acp.opencode/session/child_update", map[string]any{"rootSessionId": root, "childSessionId": parent,
-			"parentSessionId": root, "depth": 1, "type": "update", "update": u})
+			"parentSessionId": grand, "depth": parentDepth, "title": parentTitle, "type": "update", "update": u})
 	}
 	name := st.Tool
 	if name == "bash" {
