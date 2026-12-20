@@ -1029,6 +1029,10 @@ func (t *translator) session(ctx context.Context, tx pgx.Tx, s *Syncer, id strin
 			}
 		}
 		t.claudeProcessStarted()
+		// OpenCode 2's children ran in the process that is gone.
+		if err := t.oc2ProcessStarted(ctx, tx, s); err != nil {
+			return err
+		}
 		// The resumed agent has its session back: lux reports it running.
 		// Its state event says so too, but trails the agent's records on
 		// the stream, the first busy included.

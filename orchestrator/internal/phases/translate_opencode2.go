@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -57,8 +59,8 @@ type oc2State struct {
 	// last did anything while it is held, on the syncer's clock.
 	OC2Idle      bool      `json:"oc2Idle,omitempty"`
 	OC2QuietFrom time.Time `json:"oc2QuietFrom,omitzero"`
-	// A child ended since the turn's start and the Run's session has said
-	// nothing since: the loop OpenCode wakes it for may be still to come.
+	// A child ended since the turn's start: the loop OpenCode wakes the
+	// Run's session for may be still to come.
 	OC2Owed bool `json:"oc2Owed,omitempty"`
 }
 
@@ -419,9 +421,8 @@ const oc2ChildUpdateMethod = "opencode/session/child_update"
 const oc2SettleQuiet = time.Minute
 
 // oc2Hold says lux's idle is held for OpenCode 2's children: one of them
-// is running, or one ended since the turn's start and the Run's session
-// has said nothing since (the loop it wakes may still come). Its quiet
-// starts now.
+// is running, or one ended since the turn's start (the loop it wakes may
+// still come). Its quiet starts now.
 func (t *translator) oc2Hold(s *Syncer) bool {
 	if !t.oc2Open() && !t.OC2Owed {
 		t.OC2Idle = false
@@ -432,9 +433,10 @@ func (t *translator) oc2Hold(s *Syncer) bool {
 }
 
 // oc2Woke is the Run's own session doing something: while its idle is
-// held, its quiet starts again, and the loop a child's end woke has come.
+// held, its quiet starts again. Whether the loop a child's end wakes has
+// come is not told from it (a child that ended mid-turn may still wake the
+// Run after the turn): only the quiet after the idle settles it.
 func (t *translator) oc2Woke(s *Syncer) {
-	t.OC2Owed = false
 	if t.OC2Idle {
 		t.OC2QuietFrom = s.clock()
 	}
@@ -489,4 +491,25 @@ func (t *translator) oc2KeepOpen() {
 			t.facts.touch(id, childFact{ChildID: c.ID, Kind: c.Kind, Title: c.Title, LastEvent: "running"})
 		}
 	}
+}
+
+// oc2ProcessStarted is a new agent process (a resume): OpenCode 2's
+// children ran in the one that is gone, and end interrupted; nothing is
+// held for them any more.
+func (t *translator) oc2ProcessStarted(ctx context.Context, tx pgx.Tx, s *Syncer) error {
+	for _, id := range slices.Sorted(maps.Keys(t.Children)) {
+		c := t.Children[id]
+		if !c.V2 || c.Ended {
+			continue
+		}
+		if !c.Started {
+			c.Ended = true
+			continue
+		}
+		if err := t.endChild(ctx, tx, s, c, "interrupted", "", nil, 0); err != nil {
+			return err
+		}
+	}
+	t.OC2Idle, t.OC2Owed, t.OC2QuietFrom = false, false, time.Time{}
+	return nil
 }

@@ -575,3 +575,60 @@ func TestTheFakeLuxsOpenCode2ParallelNestedAndReusedChildren(t *testing.T) {
 		t.Errorf("waiting %v", wt)
 	}
 }
+
+// A session agent's OpenCode 2 background child, open long past the
+// stuck-call limit under its own id, is no stuck call of the agent's: there
+// is no turn to interrupt for it. A call of the agent's own is one.
+func TestAnOpenCode2BackgroundChildIsNoStuckBrainstormCall(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Subagent("call_1", "ses_kid", "Look", "general", nil)...)
+	ctx := context.Background()
+	if _, err := w.owner.Exec(ctx, `INSERT INTO sessions (id, organization_id, title) VALUES ('ssn_'||$1, $1, 'S')`, w.run.Org); err != nil {
+		t.Fatal(err)
+	}
+	stuck := func() bool {
+		t.Helper()
+		var n int
+		if err := w.owner.QueryRow(ctx, `SELECT count(*) FROM `+stuckBrainstorms+` AND r.id = $2`, brainstormCallLimit.Seconds(), w.run.ID).
+			Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	if _, err := w.owner.Exec(ctx, `UPDATE runs SET role = 'brainstorm', phase = NULL, task_id = NULL, session_id = 'ssn_'||organization_id,
+		open_tool_calls_at = (SELECT jsonb_object_agg(k, now() - interval '1 hour') FROM jsonb_object_keys(open_tool_calls_at) k)
+		WHERE id = $1`, w.run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if open := w.openCalls(); !slices.Equal(open, []string{"ses_kid"}) {
+		t.Fatalf("open calls %v", open)
+	}
+	if stuck() {
+		t.Error("a background child is a stuck call")
+	}
+	if _, err := w.owner.Exec(ctx, `UPDATE runs SET open_tool_calls_at = open_tool_calls_at || jsonb_build_object('own', now() - interval '1 hour')
+		WHERE id = $1`, w.run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !stuck() {
+		t.Error("the agent's own call open an hour is not stuck")
+	}
+}
+
+// A resumed agent is a new process: an OpenCode 2 child of the one that is
+// gone ends interrupted, and holds nothing.
+func TestAResumeEndsTheOpenCode2ChildrenOfTheProcessBefore(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")))...)
+	if w.turnDone() {
+		t.Fatal("done while the child runs")
+	}
+	w.feedAt(2, map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}})
+	if e := ofType(w.events(), evChildEnded); len(e) != 1 || e[0].Payload["status"] != "interrupted" {
+		t.Errorf("ended %v", e)
+	}
+	if len(w.openCalls()) != 0 || w.tr.OC2Idle {
+		t.Errorf("open %v, held %v", w.openCalls(), w.tr.OC2Idle)
+	}
+}

@@ -445,7 +445,11 @@ const brainstormCalls = `(SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_object
 const stuckBrainstorm = `(r.role = 'brainstorm' AND r.phase IS NULL AND r.session_id IS NOT NULL
 	AND r.status = 'running' AND r.lux_state = 'running' AND r.control = 'none' AND r.turn_done_at IS NULL
 	AND EXISTS (SELECT 1 FROM jsonb_each_text(r.open_tool_calls_at) oc
-		WHERE oc.value::timestamptz <= now() - make_interval(secs => $1::float8))
+		WHERE oc.value::timestamptz <= now() - make_interval(secs => $1::float8)
+		  -- An OpenCode 2 background child, kept open under its own id
+		  -- (translate_opencode2.go oc2KeepOpen): no turn of the agent's to
+		  -- stop; the stall detector watches it.
+		  AND r.children->oc.key->>'childId' IS DISTINCT FROM oc.key)
 	AND (r.stuck_interrupted_at IS NULL OR r.stuck_fingerprint IS DISTINCT FROM ` + brainstormCalls + `))`
 
 // silentTalker (SQL, over runs r; $1 the limit in seconds): a conductor or
