@@ -694,14 +694,19 @@ func TestProbeCreatedNeverBoundNeverEnds(t *testing.T) {
 }
 
 // With parallel subagents, a child created while another's call is open
-// still holds until that call says it is its own.
+// still holds until that call says it is its own: an idle before B's call
+// completes is held for it.
 func TestACreatedChildHoldsWhileItsParallelCallIsOpen(t *testing.T) {
 	w := newHarnessWorld(t)
 	a, b := oc2Subagent("call_a", "ses_a", "A", "general", nil), oc2Subagent("call_b", "ses_b", "B", "general", nil)
 	w.feed(oc2Records(oneRec(activity("busy")), a[:2], b[:3],
 		oneRec(map[string]any{"type": "acp.tool_call_update", "data": map[string]any{"sessionUpdate": "tool_call_update",
 			"toolCallId": "call_a", "status": "failed", "rawOutput": map[string]any{"error": "refused"}}}),
-		b[3:], oneRec(activity("idle")))...)
+		oneRec(activity("idle")))...)
+	if w.turnDone() {
+		t.Fatal("done while B, created, waits for its call")
+	}
+	w.feed(b[3:]...)
 	if w.turnDone() {
 		t.Fatal("done while B runs")
 	}
