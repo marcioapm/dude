@@ -156,6 +156,10 @@ type Behaviour struct {
 	// Its first turn starts a task subagent, as lux-fake's script line
 	// says ("subagent", "subagent ask"; children.go playSubagent).
 	Subagent string
+	// Its agent is OpenCode 2 on lux's opencode adapter (dialect.go): its
+	// children come as acp.opencode/session/child_update events, never
+	// opencode.* records (children.go opencode2Child).
+	OpenCode2 bool
 }
 
 // Lookup is a name the agent looks up, and whether lux lets it resolve.

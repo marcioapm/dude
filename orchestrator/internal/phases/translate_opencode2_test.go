@@ -2,10 +2,16 @@ package phases
 
 import (
 	"context"
+	"fmt"
+	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/marciomartins/dude/orchestrator/internal/fakelux"
+	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
 
 // OpenCode 2 names a tool canonically (ACP's name) on its announcement:
@@ -401,5 +407,171 @@ func TestAnOpenCode2GrandchildNestsUnderItsChild(t *testing.T) {
 	}
 	if open := w.openCalls(); !slices.Equal(open, []string{kid}) {
 		t.Errorf("open calls %v, want the outer child only", open)
+	}
+}
+
+// fakeOpenCode2 is a fake lux Run whose agent is OpenCode 2, hung in its
+// first turn, and a way to drive its children.
+func fakeOpenCode2(t *testing.T) (*fakelux.Server, string) {
+	t.Helper()
+	fake := fakelux.New("", "k", func(map[string]any) fakelux.Behaviour { return fakelux.Behaviour{Hang: true, OpenCode2: true} })
+	srv := httptest.NewServer(fake.Handler())
+	t.Cleanup(func() { srv.Close(); fake.Close() })
+	lr, err := lux.New(srv.URL, "k").Submit(context.Background(), lux.Spec{Name: "t", Image: lux.Image{Ref: "img"},
+		Workload: lux.Workload{Adapter: "opencode", Prompt: "go"}}, "oc2-"+t.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !slices.ContainsFunc(fake.Records(lr.ID), func(r map[string]any) bool {
+		return r["type"] == "lux.activity"
+	}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the fake Run never started")
+		}
+	}
+	return fake, lr.ID
+}
+
+func drive(t *testing.T, fake *fakelux.Server, id string, steps ...fakelux.ChildStep) {
+	t.Helper()
+	for _, st := range steps {
+		if err := fake.Child(id, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// newRecords are the fake Run's records after the first n.
+func newRecords(fake *fakelux.Server, id string, n *int) []map[string]any {
+	recs := fake.Records(id)
+	out := recs[*n:]
+	*n = len(recs)
+	return out
+}
+
+// The fake lux's OpenCode 2 dialect, end to end through the translator: a
+// subagent with a shell call is the call's child with its part and
+// message; it outlives the turn, which is done only once it ended and the
+// loop OpenCode woke the Run for has been quiet; the fake says no
+// opencode.* record.
+func TestTheFakeLuxsOpenCode2ChildOutlivesTheTurn(t *testing.T) {
+	fake, id := fakeOpenCode2(t)
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	seen := 0
+	drive(t, fake, id,
+		fakelux.ChildStep{Op: "start", CallID: "call_1", ChildID: "ses_kid", Title: "Echo check", AgentType: "general"},
+		fakelux.ChildStep{Op: "tool", CallID: "call_1", ChildID: "ses_kid", Title: "Echo check", ToolCallID: "t1", Tool: "bash",
+			Input: map[string]any{"command": "echo child-ok"}, Done: true, Output: "child-ok\n"})
+	fake.EndTurn(id)
+	w.feed(newRecords(fake, id, &seen)...)
+	if w.turnDone() {
+		t.Fatal("the turn is done while its child runs")
+	}
+	drive(t, fake, id,
+		fakelux.ChildStep{Op: "message", CallID: "call_1", ChildID: "ses_kid", Title: "Echo check", Text: "child-ok"},
+		fakelux.ChildStep{Op: "end", CallID: "call_1", ChildID: "ses_kid", Title: "Echo check"},
+		fakelux.ChildStep{Op: "wake", CallID: "call_1", ChildID: "ses_kid", Text: "The child said child-ok."})
+	w.feed(newRecords(fake, id, &seen)...)
+	advance(oc2SettleQuiet - time.Second)
+	w.quiet()
+	if w.turnDone() {
+		t.Fatal("the turn is done before the woken loop's quiet")
+	}
+	advance(2 * time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("the turn is not done after the child and the woken loop")
+	}
+	for _, r := range fake.Records(id) {
+		if strings.HasPrefix(r["type"].(string), "opencode.") {
+			t.Errorf("an OpenCode 2 Run said %v", r)
+		}
+	}
+	events := w.events()
+	noChildCallAsTheParents(t, events)
+	life := childLife(events)
+	for _, e := range life {
+		if e["type"] == evChildToolCompleted {
+			e["output"] = strings.TrimSpace(e["output"].(string))
+		}
+	}
+	sameLife(t, life, []map[string]any{
+		{"type": evChildStarted, "childId": "ses_kid", "callId": "call_1", "kind": "task", "title": "Echo check", "agentType": "general"},
+		{"type": evChildToolCalled, "childId": "ses_kid", "callId": "t1", "parentCallId": "call_1", "tool": "bash",
+			"input": map[string]any{"command": "echo child-ok", "cwd": "/workspace"}},
+		{"type": evChildToolCompleted, "childId": "ses_kid", "callId": "t1", "parentCallId": "call_1", "tool": "bash",
+			"status": "completed", "output": "child-ok"},
+		{"type": evChildMessage, "childId": "ses_kid", "callId": "call_1", "text": "child-ok"},
+		{"type": evChildEnded, "childId": "ses_kid", "callId": "call_1", "status": "completed", "summary": "child-ok"},
+	})
+	if m := ofType(events, evAgentMessage); len(m) == 0 || m[len(m)-1].Payload["text"] != "The child said child-ok." {
+		t.Errorf("the woken loop's reply %v", m)
+	}
+}
+
+// Through the fake: parallel subagents each under their own call, a
+// child's own subagent nested under it (depth 2) with lux's answered ask,
+// and a reused child as a new round under the call that took it up.
+func TestTheFakeLuxsOpenCode2ParallelNestedAndReusedChildren(t *testing.T) {
+	fake, id := fakeOpenCode2(t)
+	w := newHarnessWorld(t)
+	step := func(op, call, child, title string, more ...func(*fakelux.ChildStep)) fakelux.ChildStep {
+		st := fakelux.ChildStep{Op: op, CallID: call, ChildID: child, Title: title, AgentType: "general"}
+		for _, m := range more {
+			m(&st)
+		}
+		return st
+	}
+	shell := func(id, cmd string) func(*fakelux.ChildStep) {
+		return func(st *fakelux.ChildStep) {
+			st.ToolCallID, st.Tool, st.Input, st.Done, st.Output = id, "bash", map[string]any{"command": cmd}, true, cmd+"\n"
+		}
+	}
+	drive(t, fake, id,
+		step("start", "call_a", "ses_a", "A"),
+		step("start", "call_b", "ses_b", "B"),
+		step("tool", "call_b", "ses_b", "B", shell("tb", "echo b")),
+		step("tool", "call_a", "ses_a", "A", shell("ta", "echo a")),
+		step("start", "inner", "ses_g", "G", func(st *fakelux.ChildStep) { st.ParentChildID = "ses_a" }),
+		step("wait", "inner", "ses_g", "G", func(st *fakelux.ChildStep) {
+			st.ParentChildID, st.ToolCallID, st.Tool, st.Permission, st.Patterns = "ses_a", "tg", "bash", "bash", []string{"cat /etc/hostname"}
+		}),
+		step("tool", "inner", "ses_g", "G", shell("tg", "cat /etc/hostname"), func(st *fakelux.ChildStep) { st.ParentChildID = "ses_a" }),
+		step("end", "inner", "ses_g", "G", func(st *fakelux.ChildStep) { st.ParentChildID = "ses_a" }),
+		step("end", "call_a", "ses_a", "A"),
+		step("end", "call_b", "ses_b", "B", func(st *fakelux.ChildStep) { st.Status = "interrupted" }),
+		step("start", "call_c", "ses_a", "A", func(st *fakelux.ChildStep) { st.Reuse = true }),
+		step("tool", "call_c", "ses_a", "A", shell("ta2", "echo again")),
+		step("end", "call_c", "ses_a", "A"),
+	)
+	w.feed(fake.Records(id)...)
+	events := w.events()
+	noChildCallAsTheParents(t, events)
+	if got := ownCalls(events); !slices.Equal(got, []any{"call_a", "call_b", "call_c"}) {
+		t.Errorf("the Run's own calls %v", got)
+	}
+	var calls []string
+	for _, e := range ofType(events, evChildToolCalled) {
+		calls = append(calls, fmt.Sprint(e.Payload["childId"], " ", e.Payload["parentCallId"], " ", e.Payload["tool"], " ", e.Payload["callId"]))
+	}
+	want := []string{"ses_b call_b bash tb", "ses_a call_a bash ta", "ses_a call_a task inner", "ses_g inner bash tg", "ses_a~2 call_c bash ta2"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("child calls\n%v\nwant\n%v", calls, want)
+	}
+	for _, e := range ofType(events, evChildStarted) {
+		if e.Payload["childId"] == "ses_g" && e.Payload["parentChildId"] != "ses_a" {
+			t.Errorf("grandchild %v", e.Payload)
+		}
+	}
+	ended := map[any]any{}
+	for _, e := range ofType(events, evChildEnded) {
+		ended[e.Payload["childId"]] = e.Payload["status"]
+	}
+	if !reflect.DeepEqual(ended, map[any]any{"ses_a": "completed", "ses_b": "interrupted", "ses_g": "completed", "ses_a~2": "completed"}) {
+		t.Errorf("ended %v", ended)
+	}
+	if wt := ofType(events, evChildWaiting); len(wt) != 1 || wt[0].Payload["childId"] != "ses_g" || wt[0].Payload["held"] != false {
+		t.Errorf("waiting %v", wt)
 	}
 }
