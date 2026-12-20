@@ -1035,6 +1035,10 @@ func TestAReusedOpenCode2ChildBoundBeforeItRuns(t *testing.T) {
 	if open := w.openCalls(); !slices.Equal(open, []string{"ses_kid~2"}) {
 		t.Errorf("open %v", open)
 	}
+	// The call made the round itself: the first round is still call_1's.
+	if c := w.tr.child("ses_kid"); c.CallID != "call_1" || w.tr.child("ses_kid~2").CallID != "call_2" {
+		t.Errorf("rounds' calls %q, %+v", c.CallID, w.tr.child("ses_kid~2"))
+	}
 	w.feed(oc2Status("ses_kid", oc2Root, "Check", "completed"))
 	var got []string
 	for _, e := range w.events() {
