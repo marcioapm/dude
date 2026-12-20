@@ -1072,7 +1072,7 @@ self-update off. The dev image (`images/runtime/Dockerfile`) pins them:
 
 | Harness | Binary | Version in the dev image | lux adapter |
 | --- | --- | --- | --- |
-| OpenCode | `opencode` | the latest at build time (`OPENCODE_VERSION`) | `opencode` |
+| OpenCode | `opencode` | 1.18.32 (`OPENCODE_VERSION`, the same as the dude layer) | `opencode` |
 | Claude Code | `claude` | 2.1.207 (`CLAUDE_CODE_VERSION`) | `claude-code` |
 | Codex | `codex` | 0.144.1 (`CODEX_VERSION`) | `codex` |
 
@@ -1153,8 +1153,8 @@ the image's file: dude declares it in each Run's inline config, so any name
 the proxy serves works without an image change. One the file does declare
 keeps the `limit` and `reasoning` it gives it; one it does not gets
 OpenCode's defaults — no context limit (so no automatic compaction) and
-32000 output tokens a request (OpenCode 1.18.34). Declare a model in the
-file when it needs a known context window.
+32000 output tokens a request (observed on OpenCode 1.18.34). Declare a
+model in the file when it needs a known context window.
 
 The only names that are not the proxy's are the test harness models
 `fake/scripted`, `fake/hang`, `fake/tools`, `fake/request`, `fake/wait`,

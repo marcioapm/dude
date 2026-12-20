@@ -64,9 +64,9 @@ RUN echo /opt/playwright-venv/lib/python3.11/site-packages > /usr/lib/python3/di
 
 # The harnesses a role can run on. Installed as root into /usr/local, so
 # the agent cannot rewrite its own binary and the home volume does not hide
-# it. Claude Code and Codex are pinned, and come before OpenCode (unpinned),
-# so bumping OpenCode reuses this layer. Each npm platform package is a
-# standalone native binary (no Node): Claude Code's is the CLI itself,
+# it. Claude Code and Codex come before OpenCode, so bumping OpenCode
+# reuses this layer. Each npm platform package is a standalone native
+# binary (no Node): Claude Code's is the CLI itself,
 # Codex's a static musl build with the bubblewrap and ripgrep it ships.
 # Neither updates itself in a Run (dude sets DISABLE_AUTOUPDATER and
 # check_for_update_on_startup = false; the binaries are root's anyway).
@@ -91,11 +91,29 @@ RUN set -eu; \
     rm -rf /tmp/claude /tmp/codex; \
     claude --version; codex --version
 
-# OpenCode, the default harness, at its latest release.
-ARG OPENCODE_VERSION=latest
-RUN curl -fsSL https://opencode.ai/install | HOME=/tmp/install bash \
-    && install -m 0755 /tmp/install/.opencode/bin/opencode /usr/local/bin/opencode \
-    && rm -rf /tmp/install
+# OpenCode, the default harness, pinned like the dude layer
+# (images/layer/Dockerfile): the same release tarball and checksums. Not
+# opencode.ai/install: it installs the newest release, and its newest is
+# OpenCode 2.x, whose subagents dude does not follow yet. A bump changes
+# both files together.
+# https://github.com/anomalyco/opencode/releases (opencode-linux-<arch>.tar.gz)
+ARG OPENCODE_VERSION=1.18.32
+ARG OPENCODE_SHA256_ARM64=568461b7d4d8c19865c97e9a1102e613049c6039d01fe772154de873c1865840
+ARG OPENCODE_SHA256_X64=3046e0404fdc60fb80307e7a47824ba07477364178a4d09baa8548496dd6d43b
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      arm64) oc=arm64; oc_sum="$OPENCODE_SHA256_ARM64" ;; \
+      amd64) oc=x64;   oc_sum="$OPENCODE_SHA256_X64" ;; \
+      *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/oc; \
+    curl -fsSLo /tmp/oc.tar.gz \
+      "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-${oc}.tar.gz"; \
+    echo "$oc_sum  /tmp/oc.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/oc.tar.gz -C /tmp/oc --no-same-owner opencode; \
+    install -m 0755 /tmp/oc/opencode /usr/local/bin/opencode; \
+    rm -rf /tmp/oc /tmp/oc.tar.gz; \
+    test "$(opencode --version)" = "$OPENCODE_VERSION"
 
 # The agent's providers: not secret, so they are the image's. They read the
 # URL and key dude gives every Run (DUDE_LLM_URL, DUDE_LLM_KEY); a Run's
