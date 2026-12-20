@@ -913,11 +913,7 @@ func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []by
 	if len(out) == 0 {
 		return nil, nil
 	}
-	// GitHub refusing to say who dude is leaves the factory's logins alone
-	// to tell; a failure that may pass fails the sync, to be tried again.
-	// With no factory logins configured either, dude's own approval is
-	// then counted as a reviewer's: an accepted fallback (a 403 on /user
-	// is rare, and the wake is one extra, deduped, never a merge).
+	// A refused /user falls back to FactoryLogins alone; transient errors fail the sync.
 	self, err := gh.Login(ctx)
 	if err != nil && !forge.Refused(err) {
 		return nil, err

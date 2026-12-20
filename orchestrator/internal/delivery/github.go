@@ -153,13 +153,9 @@ func approvalLine(a Approval) string {
 	}{a.Login, a.Repo, short(a.Head), a.Checks, a.Mergeable, strings.Join(a.Lacks, "; "), a.Number})
 }
 
-// ApprovalTx records the reason to wake a conducted task's conductor for a
-// reviewer's approval, keyed by the pull request, head, reviewer and
-// verdict: every sync, webhook or sweep that reads it records it once. The
-// caller decides a conductor, not a quiet one, decides the delivery, as
-// for CloseOutTx; a person's Stop holds it as every reason is held. A
-// review-only task records nothing: dude delivered nothing there, and it
-// is never ready to merge (moveReadiness).
+// ApprovalTx records a conductor wake for a reviewer's approval, deduped by
+// pull request, head, and reviewer. The caller checks conductor/quiet policy;
+// review-only tasks record nothing.
 func ApprovalTx(ctx context.Context, tx pgx.Tx, org, taskID string, a Approval) (bool, error) {
 	if _, reviewOnly, err := reviewOnlyTx(ctx, tx, taskID); err != nil || reviewOnly {
 		return false, err

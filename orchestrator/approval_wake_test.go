@@ -14,12 +14,26 @@ import (
 
 // approvalWakes counts the task's reasons for a reviewer's approval.
 func (w *world) approvalWakes(task string) int {
-	return w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, 'pr_approved:')`, task)
+	return w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, $2)`, task, delivery.ApprovalKeyPrefix)
 }
 
 // readyWakes counts the task's reasons for its move into ready to merge.
 func (w *world) readyWakes(task string) int {
-	return w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, 'ready_to_merge:')`, task)
+	return w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND starts_with(key, $2)`, task, delivery.ReadyToMergeKeyPrefix)
+}
+
+func (w *world) conductInChat(task string) {
+	w.t.Helper()
+	if status, _ := w.chat(task, "mine now"); status != 201 {
+		w.t.Fatalf("take-over: %d", status)
+	}
+}
+
+func (w *world) wantPRState(task, want string) {
+	w.t.Helper()
+	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != want {
+		w.t.Fatalf("pull request state %v, want %s", st, want)
+	}
 }
 
 // parkedConductor takes the task over in Chat and waits for its conductor
@@ -27,9 +41,7 @@ func (w *world) readyWakes(task string) int {
 func (w *world) parkedConductor(task string) string {
 	w.t.Helper()
 	w.syncer.ConductorWarm = 300 * time.Millisecond
-	if status, _ := w.chat(task, "mine now"); status != 201 {
-		w.t.Fatalf("take-over: %d", status)
-	}
+	w.conductInChat(task)
 	w.until("the conductor parked", func() bool {
 		_, status, pause := w.conductor(task)
 		return status == "paused" && pause == "conductor"
@@ -95,9 +107,7 @@ func TestChangesRequestedThenApprovedWakesOnce(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	w.gh.SetChecks("pending")
-	if status, _ := w.chat(task, "mine now"); status != 201 {
-		t.Fatalf("take-over: %d", status)
-	}
+	w.conductInChat(task)
 	w.gh.Review(1, "alice", "CHANGES_REQUESTED")
 	w.syncs(2)
 	if n := w.approvalWakes(task); n != 0 {
@@ -119,9 +129,7 @@ func TestAnApprovalWakesNoQuietOrPolicyDelivery(t *testing.T) {
 			w := conducting(t)
 			task := w.reviewing()
 			if how == "quiet" {
-				if status, _ := w.chat(task, "mine now"); status != 201 {
-					t.Fatalf("take-over: %d", status)
-				}
+				w.conductInChat(task)
 				w.quietly(task)
 			}
 			w.gh.Review(1, "alice", "APPROVED")
@@ -140,9 +148,7 @@ func TestAnApprovalWakesNoQuietOrPolicyDelivery(t *testing.T) {
 func TestReadyToMergeWakesTheConductorOnce(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
-	if status, _ := w.chat(task, "mine now"); status != 201 {
-		t.Fatalf("take-over: %d", status)
-	}
+	w.conductInChat(task)
 	c, _, _ := w.conductor(task)
 	w.until("the conductor's turn", func() bool { return len(w.said(c)) > 0 })
 	w.gh.Review(1, "alice", "APPROVED")
@@ -167,15 +173,11 @@ func TestADraftMarkedReadyAndApprovedInOneSyncWakesOnce(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	w.gh.SetChecks("pending")
-	if status, _ := w.chat(task, "mine now"); status != 201 {
-		t.Fatalf("take-over: %d", status)
-	}
+	w.conductInChat(task)
 	pr := w.gh.Pull(1)
 	w.gh.Set(func(*fakegithub.Server) { pr.Draft = true })
 	w.syncs(2)
-	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "draft" {
-		t.Fatalf("pull request state %v, want draft", st)
-	}
+	w.wantPRState(task, "draft")
 	w.gh.Set(func(*fakegithub.Server) { pr.Draft = false })
 	w.gh.Review(1, "alice", "APPROVED")
 	w.syncs(3)
@@ -194,21 +196,15 @@ func TestAReopenedAndApprovedPullRequestWakesOnce(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	w.gh.SetChecks("pending")
-	if status, _ := w.chat(task, "mine now"); status != 201 {
-		t.Fatalf("take-over: %d", status)
-	}
+	w.conductInChat(task)
 	pr := w.gh.Pull(1)
 	w.gh.Set(func(*fakegithub.Server) { pr.State = "closed" })
 	w.sync()
-	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "closed" {
-		t.Fatalf("pull request state %v, want closed", st)
-	}
+	w.wantPRState(task, "closed")
 	w.gh.Set(func(*fakegithub.Server) { pr.State = "open" })
 	w.gh.Review(1, "alice", "APPROVED")
 	w.syncs(3)
-	if st := w.ids(`SELECT state::text FROM pull_requests WHERE task_id = $1`, task); len(st) != 1 || st[0] != "open" {
-		t.Fatalf("pull request state %v, want open", st)
-	}
+	w.wantPRState(task, "open")
 	if n := w.approvalWakes(task); n != 1 {
 		t.Fatalf("%d approval reasons, want 1 (task %s)", n, w.taskStatus(task))
 	}

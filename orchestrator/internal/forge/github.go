@@ -996,32 +996,21 @@ func (a actionsRun) newer(b actionsRun) bool {
 	return a.ID > b.ID
 }
 
-// markSuperseded marks the Actions check runs a newer completed run of the
-// same workflow on sha gave its own verdict for: the old check no longer
-// counts. A check with no verdict (cancelled, stale, action_required) is
-// superseded by any newer completed run of its workflow; any other (a
-// failure, a time limit, a pass, one still going) only when that newer run
-// gave a check of the same name its own verdict (completed, and not with
-// no verdict), so a job a newer run skipped, left out (an if:, a dispatch
-// input, a matrix change) or cancelled keeps its failure. A newer
-// run still going supersedes nothing yet. Each check's run is read from
-// its job link, else its check suite. Only when some Actions check is not
-// passing (superseding then changes nothing: an all-green head costs no
-// call) and the checks span two workflow runs or more is GitHub asked,
-// once per sync: the commit's runs, paged (one list call against one call
-// per check run). A listing GitHub refuses (403, 404: no Actions) marks
-// nothing, today's reading; a rate limit or a failure that may pass fails
-// the read, as checks does.
+// markSuperseded marks Actions check runs replaced by a newer completed run of
+// the same workflow on sha (present in checks, so a capped read hides nothing).
+// Checks with no verdict (cancelled, stale, action_required) are superseded by
+// any such newer run; all others only when that run gave a verdict for the same
+// check name. All-green or single-run heads skip the listing; a refused listing
+// marks nothing, while a transient error fails the read.
 func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []Check, suites map[int64]int64) error {
-	if !slices.ContainsFunc(checks, func(c Check) bool {
-		return c.App == ActionsApp && c.Status != CheckUnavailable && checkRunState(c.Status, c.Conclusion) != ChecksPassing
-	}) {
-		return nil
-	}
+	anyNotPassing := false
 	distinct := map[[2]int64]bool{}
 	for _, c := range checks {
 		if c.App != ActionsApp {
 			continue
+		}
+		if c.Status != CheckUnavailable && checkRunState(c.Status, c.Conclusion) != ChecksPassing {
+			anyNotPassing = true
 		}
 		if run, ok := workflowRunOf(c); ok {
 			distinct[[2]int64{run, 0}] = true
@@ -1029,9 +1018,79 @@ func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []
 			distinct[[2]int64{0, s}] = true
 		}
 	}
-	if len(distinct) < 2 {
+	if !anyNotPassing || len(distinct) < 2 {
 		return nil
 	}
+	runs, err := g.commitWorkflowRuns(ctx, slug, sha)
+	if err != nil {
+		if Refused(err) {
+			return nil
+		}
+		return err
+	}
+	byID, bySuite := make(map[int64]actionsRun, len(runs)), make(map[int64]actionsRun, len(runs))
+	for _, r := range runs {
+		byID[r.ID] = r
+		if r.CheckSuiteID != 0 {
+			bySuite[r.CheckSuiteID] = r
+		}
+	}
+	runOf := func(c Check) (actionsRun, bool) {
+		if c.App != ActionsApp {
+			return actionsRun{}, false
+		}
+		if run, ok := workflowRunOf(c); ok {
+			r, ok := byID[run]
+			return r, ok
+		}
+		if s := suites[c.RunID]; s != 0 {
+			r, ok := bySuite[s]
+			return r, ok
+		}
+		return actionsRun{}, false
+	}
+	// Only runs whose own checks appear in checks can supersede; verdicts
+	// tracks check names that completed with a real verdict (not pending/
+	// cancelled/stale/action_required).
+	listed := map[int64]bool{}
+	verdicts := map[int64]map[string]bool{}
+	for _, c := range checks {
+		r, ok := runOf(c)
+		if !ok {
+			continue
+		}
+		listed[r.ID] = true
+		if c.Status == "completed" && checkRunState(c.Status, c.Conclusion) != ChecksPending {
+			if verdicts[r.ID] == nil {
+				verdicts[r.ID] = map[string]bool{}
+			}
+			verdicts[r.ID][c.Name] = true
+		}
+	}
+	var completed []actionsRun
+	for _, r := range runs {
+		if r.Status == "completed" && r.WorkflowID != 0 && listed[r.ID] {
+			completed = append(completed, r)
+		}
+	}
+	for i := range checks {
+		c := &checks[i]
+		own, ok := runOf(*c)
+		if !ok || own.WorkflowID == 0 {
+			continue
+		}
+		noVerdict := c.Status == "completed" && checkRunState(c.Status, c.Conclusion) == ChecksPending
+		for _, r := range completed {
+			if r.WorkflowID == own.WorkflowID && r.newer(own) && (noVerdict || verdicts[r.ID][c.Name]) {
+				c.Superseded, c.SupersededBy = true, r.ID
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (g *GitHub) commitWorkflowRuns(ctx context.Context, slug, sha string) ([]actionsRun, error) {
 	most := 10
 	if isAgentRead(ctx) {
 		most = 3
@@ -1044,74 +1103,14 @@ func (g *GitHub) markSuperseded(ctx context.Context, slug, sha string, checks []
 		}
 		err := g.do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=100&page=%d", slug, url.QueryEscape(sha), page), nil, &listed)
 		if err != nil {
-			// Refused (no Actions, no permission): nothing is marked, and
-			// it is asked again on the next sync, which, with the
-			// all-passing return above, is only while some Actions check
-			// is not passing. Accepted: no cache of the refusal.
-			if Refused(err) {
-				return nil
-			}
-			return err
+			return nil, err
 		}
 		runs = append(runs, listed.Runs...)
 		if len(listed.Runs) < 100 || len(runs) >= listed.TotalCount {
 			break
 		}
 	}
-	byID, bySuite := map[int64]actionsRun{}, map[int64]actionsRun{}
-	for _, r := range runs {
-		byID[r.ID] = r
-		if r.CheckSuiteID != 0 {
-			bySuite[r.CheckSuiteID] = r
-		}
-	}
-	runOf := func(c Check) (actionsRun, bool) {
-		if run, linked := workflowRunOf(c); linked {
-			r, ok := byID[run]
-			return r, ok
-		}
-		r, ok := bySuite[suites[c.RunID]]
-		return r, ok && suites[c.RunID] != 0
-	}
-	// Only a run whose own checks are in the list supersedes: one cut off
-	// an agent's read would leave the workflow with no result counted.
-	// names are the check names each run gave its own verdict for: a
-	// completed check with a conclusion other than no verdict.
-	listed, names := map[int64]bool{}, map[int64]map[string]bool{}
-	for _, c := range checks {
-		if r, ok := runOf(c); ok && c.App == ActionsApp {
-			listed[r.ID] = true
-			// A check that has not completed, or completed with no
-			// verdict (cancelled, stale, action_required), is no verdict
-			// of the newer run's: it hides no older failure.
-			if c.Status != "completed" || checkRunState(c.Status, c.Conclusion) == ChecksPending {
-				continue
-			}
-			if names[r.ID] == nil {
-				names[r.ID] = map[string]bool{}
-			}
-			names[r.ID][c.Name] = true
-		}
-	}
-	for i := range checks {
-		c := &checks[i]
-		if c.App != ActionsApp {
-			continue
-		}
-		own, ok := runOf(*c)
-		if !ok || own.WorkflowID == 0 {
-			continue
-		}
-		noVerdict := c.Status == "completed" && checkRunState(c.Status, c.Conclusion) == ChecksPending
-		for _, r := range runs {
-			if r.WorkflowID == own.WorkflowID && r.Status == "completed" && listed[r.ID] && r.newer(own) &&
-				(noVerdict || names[r.ID][c.Name]) {
-				c.Superseded, c.SupersededBy = true, r.ID
-				break
-			}
-		}
-	}
-	return nil
+	return runs, nil
 }
 
 // elapsed is the milliseconds between two GitHub timestamps, or 0.
