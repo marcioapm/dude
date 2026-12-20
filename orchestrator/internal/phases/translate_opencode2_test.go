@@ -719,3 +719,19 @@ func TestACallOfTheWokenLoopBlocksTheSettle(t *testing.T) {
 		t.Fatal("done while the woken loop's call is open")
 	}
 }
+
+// No settle timer is armed while a child runs past the quiet (or a call
+// of the Run's own is open): its end comes as a frame, which arms it.
+func TestNoSettleTimerWhileAnOpenCode2ChildRuns(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")))...)
+	advance(2 * oc2SettleQuiet)
+	if due, held := w.tr.oc2SettleDue(w.s.clock()); held {
+		t.Fatalf("a settle due in %v while the child runs", due)
+	}
+	w.feed(oc2Status("ses_kid", oc2Root, "Look", "completed"))
+	if due, held := w.tr.oc2SettleDue(w.s.clock()); !held || due != oc2SettleQuiet {
+		t.Fatalf("after the child's end: due %v, held %v", due, held)
+	}
+}

@@ -503,24 +503,35 @@ func (t *translator) oc2ChildActive(s *Syncer) {
 
 // oc2SettleDue is how long until a held idle may end its turn (oc2Settle),
 // and false when none is held.
+// While something blocks it (oc2Blocked) none is due: what unblocks it
+// comes as a frame, and the timer is armed again after that batch.
 func (t *translator) oc2SettleDue(now time.Time) (time.Duration, bool) {
-	if !t.OC2Idle {
+	if !t.OC2Idle || t.oc2Blocked() {
 		return 0, false
 	}
 	return max(0, t.OC2QuietFrom.Add(oc2SettleQuiet).Sub(now)), true
+}
+
+// oc2Blocked says a held idle may not end its turn however quiet: a child
+// runs, or a call of the Run's own is open.
+func (t *translator) oc2Blocked() bool {
+	if t.oc2Open() {
+		return true
+	}
+	for id := range t.openCalls {
+		if c := t.child(id); c == nil || !c.V2 {
+			return true
+		}
+	}
+	return false
 }
 
 // oc2Settle ends the turn whose idle was held for OpenCode 2's children,
 // once none runs, none of the Run's own calls is open, and the agent has
 // been quiet for oc2SettleQuiet: the idle lux reported then, now.
 func (t *translator) oc2Settle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
-	if !t.OC2Idle || t.oc2Open() || s.clock().Sub(t.OC2QuietFrom) < oc2SettleQuiet {
+	if !t.OC2Idle || t.oc2Blocked() || s.clock().Sub(t.OC2QuietFrom) < oc2SettleQuiet {
 		return nil
-	}
-	for id := range t.openCalls {
-		if c := t.child(id); c == nil || !c.V2 {
-			return nil
-		}
 	}
 	t.OC2Idle, t.OC2Owed, t.OC2QuietFrom = false, false, time.Time{}
 	return t.idle(ctx, tx, s)
