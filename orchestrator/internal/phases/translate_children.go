@@ -92,6 +92,18 @@ type childFacts struct {
 	touched map[string]childFact
 	dropped map[string]bool
 	clear   bool
+	// Lines kept as they are, with this one written only where there is
+	// none (an OpenCode 2 child kept open across a turn's end).
+	kept map[string]childFact
+}
+
+// keep keeps callID's line as it is, or writes fact where it has none.
+func (f *childFacts) keep(callID string, fact childFact) {
+	if f.kept == nil {
+		f.kept = map[string]childFact{}
+	}
+	delete(f.dropped, callID)
+	f.kept[callID] = fact
 }
 
 func (f *childFacts) touch(callID string, fact childFact) {
@@ -107,17 +119,23 @@ func (f *childFacts) drop(callID string) {
 		f.dropped = map[string]bool{}
 	}
 	delete(f.touched, callID)
+	delete(f.kept, callID)
 	f.dropped[callID] = true
 }
 
 // args are save's parameters for runs.children: the entries touched, as
-// JSON, the calls whose entry goes, and whether all go (a turn's end).
-func (f childFacts) args() (touched []byte, dropped []string, all bool) {
+// JSON, the calls whose entry goes, whether all go (a turn's end) but the
+// kept ones, and those, as JSON.
+func (f childFacts) args() (touched []byte, dropped []string, all bool, kept []byte) {
 	touched, _ = json.Marshal(f.touched)
 	if f.touched == nil {
 		touched = []byte("{}")
 	}
-	return touched, db.NonNil(slices.Sorted(maps.Keys(f.dropped))), f.clear
+	kept, _ = json.Marshal(f.kept)
+	if f.kept == nil {
+		kept = []byte("{}")
+	}
+	return touched, db.NonNil(slices.Sorted(maps.Keys(f.dropped))), f.clear, kept
 }
 
 // child is the child with this id, nil for none.

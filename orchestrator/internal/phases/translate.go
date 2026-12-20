@@ -347,7 +347,7 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		return err
 	}
 	state = red.JSON(state)
-	touched, dropped, allGone := t.facts.args()
+	touched, dropped, allGone, kept := t.facts.args()
 	// Each open call keeps the time it was first seen open
 	// (open_tool_calls_at): what "open for how long" is measured from. A
 	// child's line (runs.children) is stamped when its event was saved.
@@ -364,12 +364,15 @@ func (t *translator) save(ctx context.Context, tx pgx.Tx, cursor string, afterEv
 		-- follower that loaded the row before the park must not write back.
 		harness_state = $14::jsonb || CASE WHEN harness_state ? 'stoppedInARow'
 			THEN jsonb_build_object('stoppedInARow', harness_state->'stoppedInARow') ELSE '{}' END,
-		children = (CASE WHEN $17 THEN '{}'::jsonb ELSE children - $16::text[] END)
+		children = (CASE WHEN $17 THEN COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(children)
+					WHERE $18::jsonb ? key), '{}') ELSE children - $16::text[] END)
+			|| COALESCE((SELECT jsonb_object_agg(key, value || jsonb_build_object('lastEventAt', now()))
+				FROM jsonb_each($18::jsonb) WHERE NOT (children ? key)), '{}')
 			|| COALESCE((SELECT jsonb_object_agg(key, value || jsonb_build_object('lastEventAt', now()))
 				FROM jsonb_each($15::jsonb)), '{}')
 		WHERE id = $1`,
 		t.run.ID, t.message.String(), t.thought.String(), u.cost, u.context, u.input, u.output, u.cacheRead, u.cacheWrite,
-		db.NonNil(open), t.active, cursor, afterEvent, state, touched, dropped, allGone)
+		db.NonNil(open), t.active, cursor, afterEvent, state, touched, dropped, allGone, kept)
 	t.active = false
 	t.facts = childFacts{}
 	t.unsettled = nil
@@ -1137,8 +1140,9 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		clear(t.openCalls)
 		clear(t.waitsOn)
 		clear(t.OC2Names)
+		prev := t.facts.touched
 		t.facts = childFacts{clear: true}
-		t.oc2KeepOpen()
+		t.oc2KeepOpen(prev)
 		t.resumeBusy(ctx, tx, s, epoch)
 		// The agent took a turn, so its resume worked: a talker's stops in
 		// a row (delivery.StoppedInARow) are over. Not on lux's running: a
@@ -1169,7 +1173,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 			clear(t.openCalls)
 			clear(t.waitsOn)
 			clear(t.OC2Names)
-			t.oc2KeepOpen()
+			t.oc2KeepOpen(nil)
 			return nil
 		}
 		return t.idle(ctx, tx, s)
@@ -1185,8 +1189,9 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	clear(t.openCalls)
 	clear(t.waitsOn)
 	clear(t.OC2Names)
+	prev := t.facts.touched
 	t.facts = childFacts{clear: true}
-	t.oc2KeepOpen()
+	t.oc2KeepOpen(prev)
 	if t.run.AutomationRunID != "" {
 		return nil
 	}

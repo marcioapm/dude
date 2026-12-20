@@ -569,11 +569,18 @@ func (t *translator) oc2Settle(ctx context.Context, tx pgx.Tx, s *Syncer) error 
 // the child is what the agent is waiting on — a long command in it is not
 // the agent gone quiet (quiet), and its line in runs.children (by the same
 // id, busyCalls) dates its progress for the stall detector (callSince).
-func (t *translator) oc2KeepOpen() {
+//
+// Its line is kept as it was, with its last activity's time (or what the
+// batch touched of it before, prev): one is written only where it has none.
+func (t *translator) oc2KeepOpen(prev map[string]childFact) {
 	for id, c := range t.Children {
 		if c.V2 && c.Started && c.Created && !c.Ended && c.ParentChildID == "" {
 			t.openCalls[id] = true
-			t.facts.touch(id, childFact{ChildID: c.ID, Kind: c.Kind, Title: c.Title, LastEvent: "running"})
+			if f, ok := prev[id]; ok {
+				t.facts.touch(id, f)
+			} else if _, touched := t.facts.touched[id]; !touched {
+				t.facts.keep(id, childFact{ChildID: c.ID, Kind: c.Kind, Title: c.Title, LastEvent: "running"})
+			}
 		}
 	}
 }

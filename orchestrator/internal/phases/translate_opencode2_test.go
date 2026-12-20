@@ -876,3 +876,32 @@ func TestHeldUpdatesOfAnOpenCode2ChildAreBounded(t *testing.T) {
 		t.Errorf("held %d updates, %d bytes, %d dropped", len(c.Held), n, c.HeldDropped)
 	}
 }
+
+// A busy or idle keeps a running child's line as it was: its last
+// activity, and when it was, for the stall report.
+func TestABusyOrIdleKeepsAnOpenCode2ChildsLine(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil),
+		oc2Shell("ses_kid", oc2Root, "Look", "s1", "make test", ""))...)
+	mustExecH(t, w, `UPDATE runs SET children = jsonb_set(children, '{ses_kid,lastEventAt}', to_jsonb(now() - interval '1 hour')) WHERE id = $1`)
+	at := func() (last, when string) {
+		t.Helper()
+		if err := w.owner.QueryRow(context.Background(), `SELECT children->'ses_kid'->>'lastEvent', children->'ses_kid'->>'lastEventAt'
+			FROM runs WHERE id = $1`, w.run.ID).Scan(&last, &when); err != nil {
+			t.Fatal(err)
+		}
+		return last, when
+	}
+	last, when := at()
+	w.feed(activity("idle"))
+	w.feed(activity("busy"))
+	w.feed(ownChunk("m1", "still waiting"), activity("idle"))
+	if l, wh := at(); l != last || wh != when || !strings.HasPrefix(l, "bash") {
+		t.Errorf("the child's line %q at %s, was %q at %s", l, wh, last, when)
+	}
+	// Its activity in the batch of a busy is kept too.
+	w.feed(oc2Say("ses_kid", oc2Root, "Look", "k1", "half"), oc2Shell("ses_kid", oc2Root, "Look", "s2", "go vet", "")[1], activity("busy"))
+	if l, _ := at(); !strings.Contains(l, "go vet") {
+		t.Errorf("the batch's activity lost: %q", l)
+	}
+}
