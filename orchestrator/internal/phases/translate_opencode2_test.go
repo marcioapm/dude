@@ -1,7 +1,11 @@
 package phases
 
 import (
+	"context"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // OpenCode 2 names a tool canonically (ACP's name) on its announcement:
@@ -45,5 +49,357 @@ func TestAnOpenCode2ShellCallIsBashThroughout(t *testing.T) {
 	}
 	if len(done) != 1 || done[0].Payload["tool"] != "bash" || done[0].Payload["exitCode"] != float64(0) {
 		t.Fatalf("completed %v", done)
+	}
+}
+
+// oc2 builders: the records lux v0.1.65 relays for OpenCode 2.6.4, in the
+// shapes of testdata/opencode2-child.jsonl.
+const oc2Root = "ses_root"
+
+func oc2Status(child, parent, title, status string) map[string]any {
+	return map[string]any{"type": "acp.opencode/session/child_update", "data": map[string]any{"rootSessionId": oc2Root,
+		"childSessionId": child, "parentSessionId": parent, "depth": 1, "title": title, "type": "status", "status": status}}
+}
+
+func oc2Update(child, parent, title string, u map[string]any) map[string]any {
+	u["_meta"] = map[string]any{"opencode/child-session": map[string]any{"id": child, "parentID": parent, "depth": 1, "title": title}}
+	return map[string]any{"type": "acp.opencode/session/child_update", "data": map[string]any{"rootSessionId": oc2Root,
+		"childSessionId": child, "parentSessionId": parent, "depth": 1, "title": title, "type": "update", "update": u}}
+}
+
+// oc2Shell is a child's shell call, announced, run and completed with out.
+func oc2Shell(child, parent, title, id, command, out string) []map[string]any {
+	cid := child + ":" + id
+	return []map[string]any{
+		oc2Update(child, parent, title, map[string]any{"sessionUpdate": "tool_call", "toolCallId": cid, "name": "shell",
+			"title": title + ": shell", "kind": "execute", "status": "pending", "rawInput": map[string]any{"cwd": "/workspace"}}),
+		oc2Update(child, parent, title, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "in_progress",
+			"kind": "execute", "title": title + ": " + command, "rawInput": map[string]any{"command": command, "cwd": "/workspace"}}),
+		oc2Update(child, parent, title, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "completed",
+			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": out}}},
+			"rawOutput": map[string]any{"metadata": map[string]any{"status": "completed", "truncated": false, "exit": float64(0)}}}),
+	}
+}
+
+func oc2Say(child, parent, title, msg, text string) map[string]any {
+	return oc2Update(child, parent, title, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": msg,
+		"content": map[string]any{"type": "text", "text": text}})
+}
+
+// oc2Subagent is the Run's (or with from a child's) subagent call up to its
+// completion naming the child session, the child's created status between.
+func oc2Subagent(call, child, title, agent string, extra map[string]any) []map[string]any {
+	in := map[string]any{"agent": agent, "description": title, "prompt": "do " + title}
+	for k, v := range extra {
+		in[k] = v
+	}
+	return []map[string]any{
+		{"type": "acp.tool_call", "data": map[string]any{"sessionUpdate": "tool_call", "toolCallId": call, "name": "subagent",
+			"title": "subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}}},
+		{"type": "acp.tool_call_update", "data": map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": call,
+			"status": "in_progress", "kind": "think", "title": "subagent", "rawInput": in}},
+		oc2Status(child, oc2Root, title, "created"),
+		{"type": "acp.tool_call_update", "data": map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed",
+			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text",
+				"text": "The subagent is working in the background (sessionID: " + child + ")."}}},
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": child, "status": "running", "truncated": false}}}},
+		oc2Status(child, oc2Root, title, "running"),
+	}
+}
+
+func oc2Records(groups ...[]map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+func oneRec(r map[string]any) []map[string]any { return []map[string]any{r} }
+
+func activity(a string) map[string]any {
+	return map[string]any{"type": "lux.activity", "data": map[string]any{"activity": a}}
+}
+
+func ownChunk(msg, text string) map[string]any {
+	return map[string]any{"type": "acp.agent_message_chunk", "data": map[string]any{"sessionUpdate": "agent_message_chunk",
+		"messageId": msg, "content": map[string]any{"type": "text", "text": text}}}
+}
+
+// turnDone says whether the Run's turn is recorded done.
+func (w *harnessWorld) turnDone() bool {
+	w.t.Helper()
+	var done bool
+	if err := w.owner.QueryRow(context.Background(), `SELECT turn_done_at IS NOT NULL FROM runs WHERE id = $1`, w.run.ID).Scan(&done); err != nil {
+		w.t.Fatal(err)
+	}
+	return done
+}
+
+// openCalls is the Run's runs.open_tool_calls.
+func (w *harnessWorld) openCalls() []string {
+	w.t.Helper()
+	var open []string
+	if err := w.owner.QueryRow(context.Background(), `SELECT open_tool_calls FROM runs WHERE id = $1`, w.run.ID).Scan(&open); err != nil {
+		w.t.Fatal(err)
+	}
+	return open
+}
+
+// fakeClock makes the syncer's clock now and returns a way to move it on.
+func (w *harnessWorld) fakeClock() func(time.Duration) {
+	now := time.Now()
+	w.s.Now = func() time.Time { return now }
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+// quiet is the follower's empty batch, as its settle timer runs it.
+func (w *harnessWorld) quiet() {
+	w.t.Helper()
+	if err := w.s.applyBatch(context.Background(), w.tr, nil); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+const oc2RealParent, oc2RealChild, oc2RealCall = "ses_d6b838f4affes2cvJrOGm9P1Fy", "ses_d6b838a86ffeezb2di3SpmSwEU", "toolu_01WY64ZPXGDKoh9e5a2pfVRi"
+
+// A real OpenCode 2.6.4 turn (testdata/opencode2-child.jsonl, as lux
+// v0.1.65 records it): its subagent call is task, completed at once; the
+// background child's shell call is bash, its id and title its own, with
+// its output; its message is recorded; it ends on its own completed status
+// after the Run's turn ended, and the turn is done only once the loop
+// OpenCode woke the Run for has settled.
+func TestARealOpenCode2SubagentIsRecordedAsTheParentCallsChild(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	mustExecH(t, w, `UPDATE runs SET agent_busy_at = NULL WHERE id = $1`)
+	w.feed(recorded(t, "opencode2-child.jsonl")...)
+	events := w.events()
+	noChildCallAsTheParents(t, events)
+	const shell = "toolu_01VyxRYjwWowvsVdiVPxqV9g"
+	if got := ownCalls(events); !slices.Equal(got, []any{oc2RealCall}) {
+		t.Errorf("the Run's own calls %v", got)
+	}
+	if p := ofType(events, evToolCalled)[0].Payload; p["tool"] != "task" {
+		t.Errorf("parent call %v", p)
+	}
+	life := childLife(events)
+	for _, e := range life {
+		if e["type"] == evChildToolCompleted {
+			e["output"] = strings.TrimSpace(e["output"].(string))
+		}
+	}
+	sameLife(t, life, []map[string]any{
+		{"type": evChildStarted, "childId": oc2RealChild, "callId": oc2RealCall, "kind": "task", "title": "Echo check", "agentType": "general"},
+		{"type": evChildToolCalled, "childId": oc2RealChild, "callId": shell, "parentCallId": oc2RealCall, "tool": "bash",
+			"input": map[string]any{"command": "echo child-ok", "cwd": "/workspace"}},
+		{"type": evChildToolCompleted, "childId": oc2RealChild, "callId": shell, "parentCallId": oc2RealCall, "tool": "bash",
+			"status": "completed", "output": "child-ok"},
+		{"type": evChildMessage, "childId": oc2RealChild, "callId": oc2RealCall, "text": "child-ok"},
+		{"type": evChildEnded, "childId": oc2RealChild, "callId": oc2RealCall, "status": "completed", "summary": "child-ok"},
+	})
+	if p := ofType(events, evChildToolCalled)[0].Payload; p["title"] != "echo child-ok" {
+		t.Errorf("the child's call's title %v", p["title"])
+	}
+	if p := ofType(events, evChildToolCompleted)[0].Payload; p["exitCode"] != float64(0) {
+		t.Errorf("the child's call's exit %v", p)
+	}
+	if p := ofType(events, evChildStarted)[0].Payload; p["model"] != nil || p["costUsd"] != nil {
+		t.Errorf("a 2.x child's model or cost invented: %v", p)
+	}
+	// The woken loop's reply streams after the idle, and holds the turn.
+	if w.turnDone() {
+		t.Fatal("the turn is done while the loop OpenCode woke streams")
+	}
+	advance(oc2SettleQuiet - time.Second)
+	w.quiet()
+	if w.turnDone() {
+		t.Fatal("the turn is done before its quiet")
+	}
+	advance(2 * time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("the turn is not done once the woken loop settled")
+	}
+	msgs := ofType(w.events(), evAgentMessage)
+	if len(msgs) == 0 || !strings.Contains(msgs[len(msgs)-1].Payload["text"].(string), `echoed back "child-ok"`) {
+		t.Errorf("the woken loop's reply %v", msgs)
+	}
+}
+
+// A background child that outlives the turn: lux's idle is held while it
+// runs, across a restart; its calls keep the Run open and its activity is
+// the agent's; its end and the loop it wakes (no busy) settle the turn
+// only after the quiet; the 1.x path is not touched.
+func TestAnOpenCode2BackgroundChildHoldsTheTurn(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	const kid, title = "ses_kid", "Long check"
+	w.feed(oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oneRec(activity("busy")),
+		oc2Subagent("call_1", kid, title, "general", nil),
+		oneRec(ownChunk("m1", "Launched it.")),
+		oneRec(map[string]any{"type": "acp.turn_end", "data": map[string]any{"stopReason": "end_turn"}}),
+		oneRec(activity("idle")))...)
+	if w.turnDone() {
+		t.Fatal("the turn is done while its child runs")
+	}
+	if open := w.openCalls(); !slices.Equal(open, []string{kid}) {
+		t.Errorf("open calls %v, want the child's", open)
+	}
+	advance(10 * oc2SettleQuiet)
+	w.quiet()
+	if w.turnDone() {
+		t.Fatal("a running child's quiet ended the turn")
+	}
+	w.restart()
+	w.feed(oc2Shell(kid, oc2Root, title, "t1", "sleep 1", "")...)
+	if c := w.children()[kid]; c == nil || !strings.HasPrefix(c["lastEvent"].(string), "bash") {
+		t.Errorf("the child's line %v", w.children())
+	}
+	w.feed(oc2Say(kid, oc2Root, title, "km1", "done"), oc2Status(kid, oc2Root, title, "completed"))
+	if len(w.openCalls()) != 0 {
+		t.Errorf("open calls after the child ended %v", w.openCalls())
+	}
+	advance(oc2SettleQuiet / 2)
+	w.feed(ownChunk("m2", "The child said done."))
+	advance(oc2SettleQuiet - time.Second)
+	w.quiet()
+	if w.turnDone() {
+		t.Fatal("the turn is done before the woken loop's quiet")
+	}
+	advance(2 * time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("the turn is not done after its child and the woken loop")
+	}
+	events := w.events()
+	if e := ofType(events, evChildEnded); len(e) != 1 || e[0].Payload["status"] != "completed" || e[0].Payload["summary"] != "done" {
+		t.Errorf("ended %v", e)
+	}
+	if m := ofType(events, evAgentMessage); len(m) != 2 || m[1].Payload["text"] != "The child said done." {
+		t.Errorf("woken loop's message %v", m)
+	}
+}
+
+// Two subagents at once: each child is its own call's, told apart by the
+// session id its call's completion names, whatever order they speak in;
+// one interrupted ends as dude's interrupted; the turn waits for both.
+func TestParallelOpenCode2SubagentsAreEachTheirOwnCallsChild(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	a, b := oc2Subagent("call_a", "ses_a", "Check A", "general", nil), oc2Subagent("call_b", "ses_b", "Check B", "explore", nil)
+	// Both calls announced and running before either's child is known.
+	w.feed(oc2Records(oneRec(activity("busy")), a[:2], b[:2], b[2:3], a[2:3], b[3:], a[3:],
+		oc2Shell("ses_b", oc2Root, "Check B", "x", "ls b", "b\n"),
+		oc2Shell("ses_a", oc2Root, "Check A", "x", "ls a", "a\n"),
+		oneRec(activity("idle")),
+		oneRec(oc2Status("ses_a", oc2Root, "Check A", "completed")))...)
+	if w.turnDone() {
+		t.Fatal("the turn is done while B runs")
+	}
+	w.feed(oc2Status("ses_b", oc2Root, "Check B", "interrupted"))
+	advance(oc2SettleQuiet + time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatal("not done after both")
+	}
+	events := w.events()
+	noChildCallAsTheParents(t, events)
+	got := map[string]string{}
+	for _, e := range ofType(events, evChildToolCalled) {
+		got[e.Payload["childId"].(string)] = e.Payload["parentCallId"].(string) + " " + e.Payload["input"].(map[string]any)["command"].(string)
+	}
+	if got["ses_a"] != "call_a ls a" || got["ses_b"] != "call_b ls b" {
+		t.Errorf("child calls %v", got)
+	}
+	ended := map[string]any{}
+	for _, e := range ofType(events, evChildEnded) {
+		ended[e.Payload["childId"].(string)] = e.Payload["status"]
+	}
+	if ended["ses_a"] != "completed" || ended["ses_b"] != "interrupted" {
+		t.Errorf("ended %v", ended)
+	}
+	for _, e := range ofType(events, evChildStarted) {
+		if (e.Payload["childId"] == "ses_b") != (e.Payload["agentType"] == "explore") {
+			t.Errorf("started %v", e.Payload)
+		}
+	}
+}
+
+// A child taken up again by a later subagent call (its sessionID): a new
+// round of it, a child of its own under that call, with no created.
+func TestAReusedOpenCode2ChildIsANewRoundUnderItsCall(t *testing.T) {
+	w := newHarnessWorld(t)
+	first := oc2Subagent("call_1", "ses_kid", "Check", "general", nil)
+	w.feed(oc2Records(first, oneRec(oc2Say("ses_kid", oc2Root, "Check", "k1", "one")),
+		oneRec(oc2Status("ses_kid", oc2Root, "Check", "completed")))...)
+	again := oc2Subagent("call_2", "ses_kid", "Check", "general", map[string]any{"sessionID": "ses_kid"})
+	again = append(again[:2], again[3:]...) // no created for a reused child
+	// running comes before the call's completion here: the order of a reuse.
+	again[2], again[3] = again[3], again[2]
+	w.feed(oc2Records(again, oc2Shell("ses_kid", oc2Root, "Check", "s2", "echo two", "two\n"),
+		oneRec(oc2Say("ses_kid", oc2Root, "Check", "k2", "two")),
+		oneRec(oc2Status("ses_kid", oc2Root, "Check", "completed")))...)
+	events := w.events()
+	var life []string
+	for _, e := range events {
+		if strings.HasPrefix(e.Type, "agent.child.") {
+			call := e.Payload["callId"]
+			if p, ok := e.Payload["parentCallId"]; ok {
+				call = p
+			}
+			life = append(life, e.Type+" "+e.Payload["childId"].(string)+" "+call.(string))
+		}
+	}
+	want := []string{
+		evChildStarted + " ses_kid call_1", evChildMessage + " ses_kid call_1", evChildEnded + " ses_kid call_1",
+		evChildStarted + " ses_kid~2 call_2", evChildToolCalled + " ses_kid~2 call_2", evChildToolCompleted + " ses_kid~2 call_2",
+		evChildMessage + " ses_kid~2 call_2", evChildEnded + " ses_kid~2 call_2",
+	}
+	if !slices.Equal(life, want) {
+		t.Errorf("life\n%v\nwant\n%v", strings.Join(life, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A child's own subagent (depth 2): nested under the child that started
+// it, by its parentSessionId and its call's completion; its permission
+// ask, answered by lux (acp.permission), is said and holds nothing.
+func TestAnOpenCode2GrandchildNestsUnderItsChild(t *testing.T) {
+	w := newHarnessWorld(t)
+	const kid, grand = "ses_kid", "ses_grand"
+	sub := kid + ":inner"
+	w.feed(oc2Records(oc2Subagent("call_1", kid, "Outer", "general", nil),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
+			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "in_progress",
+			"kind": "think", "title": "Outer: subagent", "rawInput": map[string]any{"agent": "explore", "description": "Inner", "prompt": "x"}})),
+		oneRec(oc2Status(grand, kid, "Inner", "created")),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
+		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oneRec(map[string]any{"type": "acp.permission", "data": map[string]any{"selected": "once", "request": map[string]any{
+			"sessionId": oc2Root, "options": []any{}, "toolCall": map[string]any{"toolCallId": grand + ":g1", "name": "shell",
+				"title": "Inner: cat /etc/hostname", "kind": "execute", "rawInput": map[string]any{"command": "cat /etc/hostname"},
+				"_meta": map[string]any{"opencode/child-session": map[string]any{"id": grand, "parentID": kid, "depth": 2}}}}}}),
+		oc2Shell(grand, kid, "Inner", "g1", "cat /etc/hostname", "box\n"),
+		oneRec(oc2Status(grand, kid, "Inner", "completed")))...)
+	events := w.events()
+	started := ofType(events, evChildStarted)
+	if len(started) != 2 || started[1].Payload["childId"] != grand || started[1].Payload["parentChildId"] != kid ||
+		started[1].Payload["callId"] != "inner" {
+		t.Fatalf("started %v", started)
+	}
+	if c := ofType(events, evChildToolCalled); len(c) != 2 || c[0].Payload["tool"] != "task" || c[1].Payload["childId"] != grand ||
+		c[1].Payload["callId"] != "g1" {
+		t.Errorf("child calls %v", c)
+	}
+	waiting := ofType(events, evChildWaiting)
+	if len(waiting) != 1 || waiting[0].Payload["childId"] != grand || waiting[0].Payload["answered"] != "allow" ||
+		waiting[0].Payload["held"] != false || waiting[0].Payload["permission"] != "bash" {
+		t.Errorf("waiting %v", waiting)
+	}
+	if open := w.openCalls(); !slices.Equal(open, []string{kid}) {
+		t.Errorf("open calls %v, want the outer child only", open)
 	}
 }

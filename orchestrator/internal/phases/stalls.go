@@ -193,6 +193,11 @@ func openCalls(ctx context.Context, tx pgx.Tx, r stallRow, s *delivery.Stall) er
 		if err != nil && err != pgx.ErrNoRows {
 			return err
 		}
+		// An OpenCode 2 child is kept open under its own id, with no call
+		// of the Run's by it: the task it is.
+		if _, child := r.Children[id]; child && tool == "" {
+			tool = "task"
+		}
 		s.Calls = append(s.Calls, delivery.OpenCall{Tool: cmp.Or(tool, "tool"), Input: callInput(input),
 			OpenSecs: int64(r.Now.Sub(r.OpenCalls[id]).Seconds()), Command: commandTools[strings.ToLower(tool)]})
 		if c, ok := r.Children[id]; ok {

@@ -44,6 +44,20 @@ type childState struct {
 	Tokens  codexTokens `json:"tokens,omitzero"`
 	// Its last message, the summary of an end that carries none.
 	LastText string `json:"lastText,omitempty"`
+	// OpenCode 2's (translate_opencode2.go): its session id (a reused
+	// session's later round has an id of its own), heard of as created or
+	// running, the message it is streaming (MsgID, its text so far, and
+	// whether that was cut), and its updates heard before its call was
+	// known, played once it is.
+	V2      bool              `json:"v2,omitempty"`
+	Session string            `json:"session,omitempty"`
+	Created bool              `json:"created,omitempty"`
+	MsgID   string            `json:"msgId,omitempty"`
+	Msg     string            `json:"msg,omitempty"`
+	MsgCut  bool              `json:"msgCut,omitempty"`
+	Held    []json.RawMessage `json:"held,omitempty"`
+	// Its calls' tool names from their announcements, which alone name them.
+	Names map[string]string `json:"names,omitempty"`
 }
 
 // Child kinds: a task tool's subagent (OpenCode, Claude Code) or a spawned
@@ -172,6 +186,11 @@ func (t *translator) busyCalls(c *childState) []string {
 	if t.openCalls[root.CallID] {
 		calls = append(calls, root.CallID)
 	}
+	// An OpenCode 2 child outlives the call that started it: it is kept
+	// open under its own id (oc2KeepOpen).
+	if root.V2 && t.openCalls[root.ID] {
+		calls = append(calls, root.ID)
+	}
 	if root.Kind == childSpawn {
 		for _, id := range slices.Sorted(maps.Keys(t.waitsOn)) {
 			on := t.waitsOn[id]
@@ -201,6 +220,9 @@ func (t *translator) startChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *ch
 		return nil
 	}
 	c.Started, c.StartedAt = true, time.Now()
+	if c.V2 && c.ParentChildID == "" {
+		t.openCalls[c.ID] = true
+	}
 	p := map[string]any{"kind": c.Kind, "title": c.Title}
 	if c.AgentType != "" {
 		p["agentType"] = c.AgentType
@@ -310,7 +332,9 @@ func (t *translator) callEnded(ctx context.Context, tx pgx.Tx, s *Syncer, c *chi
 func (t *translator) parentCallEnded(ctx context.Context, tx pgx.Tx, s *Syncer, callID string, payload map[string]any) error {
 	t.facts.drop(callID)
 	c := t.childOfCall(callID)
-	if c == nil || c.Kind != childTask || c.Ended || !c.Started {
+	// OpenCode 2's subagents run in the background: the call returns
+	// at once, and the child ends on its own status.
+	if c == nil || c.Kind != childTask || c.Ended || !c.Started || c.V2 {
 		return nil
 	}
 	status := "completed"
@@ -404,6 +428,13 @@ func (t *translator) endChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *chil
 		p["tokens"] = tokens
 	}
 	t.touchChild(c, "ended "+status, nil)
+	if c.V2 && c.ParentChildID == "" {
+		// No longer what the agent waits on; the loop its end wakes the
+		// Run's session for is still to come (oc2Hold).
+		delete(t.openCalls, c.ID)
+		t.facts.drop(c.ID)
+		t.OC2Owed = true
+	}
 	return s.event(ctx, tx, t.run, evChildEnded, ledger.ActorAgent, childPayload(c, p))
 }
 

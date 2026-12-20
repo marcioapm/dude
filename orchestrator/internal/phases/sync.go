@@ -2516,10 +2516,32 @@ func (s *Syncer) followOutput(ctx context.Context, r phaseRun) error {
 
 	for {
 		var f lux.Frame
+		// An idle held for OpenCode 2's children ends the turn once the
+		// agent has been quiet long enough, with nothing on the stream to
+		// say so (oc2Settle): an empty batch then.
+		var settle <-chan time.Time
+		var timer *time.Timer
+		if due, held := t.oc2SettleDue(s.clock()); held {
+			timer = time.NewTimer(due + time.Second)
+			settle = timer.C
+		}
+		stop := func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 		select {
 		case <-ctx.Done():
+			stop()
 			return ctx.Err()
+		case <-settle:
+			if err := s.applyBatch(ctx, t, nil); err != nil {
+				t.rolledBack(s)
+				return err
+			}
+			continue
 		case next, ok := <-frames:
+			stop()
 			if !ok {
 				return <-read
 			}
@@ -2600,6 +2622,9 @@ func (s *Syncer) applyBatch(ctx context.Context, t *translator, batch []lux.Fram
 			case "lux":
 				afterEvent = max(afterEvent, f.EventID)
 			}
+		}
+		if err := t.oc2Settle(ctx, tx, s); err != nil {
+			return err
 		}
 		return t.save(ctx, tx, cursor, afterEvent)
 	})

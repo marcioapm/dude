@@ -153,12 +153,14 @@ func (t *translator) opencodeChild(id string) *childState {
 }
 
 // opencodeTaskInput names a child by the task call that started it: the
-// description the parent gave and the subagent's type, from the call as
-// the ledger has it (ACP's rawInput).
+// description the parent gave and the subagent's type (1.x's
+// subagent_type, 2.x's agent), from the call as the ledger has it (ACP's
+// rawInput).
 func (t *translator) opencodeTaskInput(ctx context.Context, tx pgx.Tx, c *childState) {
 	var input struct {
 		Description  string `json:"description"`
 		SubagentType string `json:"subagent_type"`
+		Agent        string `json:"agent"` // OpenCode 2's subagent tool
 	}
 	var raw []byte
 	if tx.QueryRow(ctx, `SELECT payload->'input' FROM events WHERE run_id = $1 AND event_type = $2 AND payload->>'callId' = $3
@@ -166,7 +168,7 @@ func (t *translator) opencodeTaskInput(ctx context.Context, tx pgx.Tx, c *childS
 		return
 	}
 	if json.Unmarshal(raw, &input) == nil {
-		c.Title, c.AgentType = cmp.Or(input.Description, c.Title), cmp.Or(c.AgentType, input.SubagentType)
+		c.Title, c.AgentType = cmp.Or(input.Description, c.Title), cmp.Or(c.AgentType, input.SubagentType, input.Agent)
 	}
 }
 

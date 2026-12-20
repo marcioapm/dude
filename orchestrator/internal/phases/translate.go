@@ -1114,8 +1114,10 @@ func (t *translator) sessionKept(ctx context.Context, tx pgx.Tx, s *Syncer, id s
 func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activity string, epoch int) error {
 	switch activity {
 	case "busy":
-		// A new turn: an idle held for a Claude turn's end is past.
+		// A new turn: an idle held for a Claude turn's end, or for
+		// OpenCode 2's children, is past.
 		t.claudeIdle = false
+		t.oc2Busy()
 		t.LastFailed = false
 		if err := t.oomSurvived(ctx, tx, s, epoch); err != nil {
 			return err
@@ -1132,6 +1134,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		clear(t.waitsOn)
 		clear(t.OC2Names)
 		t.facts = childFacts{clear: true}
+		t.oc2KeepOpen()
 		t.resumeBusy(ctx, tx, s, epoch)
 		// The agent took a turn, so its resume worked: a talker's stops in
 		// a row (delivery.StoppedInARow) are over. Not on lux's running: a
@@ -1144,6 +1147,11 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		if t.claudeHalf != "" {
 			t.claudeIdle = true
 			return nil
+		}
+		// While an OpenCode 2 child runs, or the loop its end wakes may:
+		// held until both are over (oc2Settle).
+		if t.oc2Hold(s) {
+			return t.flush(ctx, tx, s)
 		}
 		return t.idle(ctx, tx, s)
 	}
@@ -1159,6 +1167,7 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	clear(t.waitsOn)
 	clear(t.OC2Names)
 	t.facts = childFacts{clear: true}
+	t.oc2KeepOpen()
 	if t.run.AutomationRunID != "" {
 		return nil
 	}
@@ -1340,12 +1349,26 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 	if t.replaying(f.Epoch) {
 		return nil
 	}
+	switch typ {
+	case oc2ChildUpdateMethod:
+		// OpenCode 2's child sessions (translate_opencode2.go).
+		return t.opencode2Event(ctx, tx, s, f.Event.Data)
+	case "permission":
+		// A permission lux answered: one of an OpenCode 2 child is said
+		// on the child; the Run's own asks are not recorded.
+		return t.oc2Permission(ctx, tx, s, f.Event.Data)
+	}
 	var u map[string]any
 	_ = json.Unmarshal(f.Event.Data, &u)
 	str := func(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 	// What the model says, thinks or does is activity; a usage report or a
 	// turn ending (a nudge cancels one) is not.
-	t.active = t.active || slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"}, typ)
+	if slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"}, typ) {
+		t.active = true
+		// The Run's own session working while its idle is held: the loop
+		// OpenCode 2 woke it for once a child ended (oc2Settle).
+		t.oc2Woke(s)
+	}
 	// The first thing it says or does after a resume ends the resume's
 	// timing.
 	if slices.Contains([]string{"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}, typ) {
@@ -1429,6 +1452,11 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			payload := map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "status": st, "title": title}
 			delete(t.OC2Names, callID)
 			maps.Copy(payload, toolResult(u))
+			// An OpenCode 2 subagent call's completion says which child
+			// session it started (translate_opencode2.go).
+			if err := t.oc2Bind(ctx, tx, s, u, callID, nil); err != nil {
+				return err
+			}
 			return t.callEnded(ctx, tx, s, nil, payload)
 		}
 
