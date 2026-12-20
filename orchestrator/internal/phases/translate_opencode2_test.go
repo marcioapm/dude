@@ -652,3 +652,36 @@ func TestAChildReusedAfterAResumeHoldsNoTurn(t *testing.T) {
 		t.Errorf("open calls %v", w.openCalls())
 	}
 }
+
+// A child created whose subagent call then failed (sessions.prompt
+// refused, subagent.ts): the call names no session, and OpenCode says no
+// end of it; once no subagent call is open it holds nothing.
+func TestProbeCreatedNeverBoundNeverEnds(t *testing.T) {
+	w := newHarnessWorld(t)
+	sub := oc2Subagent("call_1", "ses_kid", "Look", "general", nil)
+	w.feed(oc2Records(oneRec(activity("busy")), sub[:3],
+		oneRec(map[string]any{"type": "acp.tool_call_update", "data": map[string]any{"sessionUpdate": "tool_call_update",
+			"toolCallId": "call_1", "status": "failed", "rawOutput": map[string]any{"error": "prompt refused"}}}),
+		oneRec(map[string]any{"type": "acp.turn_end", "data": map[string]any{"stopReason": "end_turn"}}),
+		oneRec(activity("idle")))...)
+	if !w.turnDone() {
+		t.Fatalf("a child whose call failed holds the turn: open %v, held %v", w.openCalls(), w.tr.OC2Idle)
+	}
+}
+
+// With parallel subagents, a child created while another's call is open
+// still holds until that call says it is its own.
+func TestACreatedChildHoldsWhileItsParallelCallIsOpen(t *testing.T) {
+	w := newHarnessWorld(t)
+	a, b := oc2Subagent("call_a", "ses_a", "A", "general", nil), oc2Subagent("call_b", "ses_b", "B", "general", nil)
+	w.feed(oc2Records(oneRec(activity("busy")), a[:2], b[:3],
+		oneRec(map[string]any{"type": "acp.tool_call_update", "data": map[string]any{"sessionUpdate": "tool_call_update",
+			"toolCallId": "call_a", "status": "failed", "rawOutput": map[string]any{"error": "refused"}}}),
+		b[3:], oneRec(activity("idle")))...)
+	if w.turnDone() {
+		t.Fatal("done while B runs")
+	}
+	if open := w.openCalls(); !slices.Equal(open, []string{"ses_b"}) {
+		t.Errorf("open %v", open)
+	}
+}

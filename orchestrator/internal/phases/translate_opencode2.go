@@ -402,11 +402,51 @@ func (t *translator) oc2Permission(ctx context.Context, tx pgx.Tx, s *Syncer, ra
 }
 
 // oc2Open says an OpenCode 2 child is still running: one OpenCode said
-// was created or runs that has not ended.
+// was created or runs that has not ended. One no call has said is its own
+// counts only while a subagent call is open that may yet say so: created
+// and then its call failed (subagent.ts: sessions.prompt refused), it is
+// never said to end.
 func (t *translator) oc2Open() bool {
+	var taskOpen *bool
 	for _, c := range t.Children {
-		if c.V2 && !c.Ended && c.Created {
+		if !c.V2 || c.Ended || !c.Created {
+			continue
+		}
+		if c.Started || c.CallID != "" {
 			return true
+		}
+		if taskOpen == nil {
+			open := t.oc2TaskCallOpen()
+			taskOpen = &open
+		}
+		if *taskOpen {
+			return true
+		}
+	}
+	return false
+}
+
+// oc2TaskCallOpen says a subagent call is open, the Run's own or a
+// child's: its completion may still name a child.
+func (t *translator) oc2TaskCallOpen() bool {
+	for id := range t.openCalls {
+		if t.seenCalls[id] == "task" || t.OC2Names[id] == "task" {
+			return true
+		}
+	}
+	for _, c := range t.Children {
+		if !c.V2 || c.Ended {
+			continue
+		}
+		for _, name := range c.Calls {
+			if name == "task" {
+				return true
+			}
+		}
+		for _, name := range c.Names {
+			if name == "task" {
+				return true
+			}
 		}
 	}
 	return false
