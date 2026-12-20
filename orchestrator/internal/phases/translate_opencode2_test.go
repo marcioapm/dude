@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -734,4 +735,73 @@ func TestNoSettleTimerWhileAnOpenCode2ChildRuns(t *testing.T) {
 	if due, held := w.tr.oc2SettleDue(w.s.clock()); !held || due != oc2SettleQuiet {
 		t.Fatalf("after the child's end: due %v, held %v", due, held)
 	}
+}
+
+// The follower's settle timer (followOutput): with no frame after it, a
+// held idle ends its turn once its quiet passed; while a child runs no
+// timer is armed, so no empty write transaction a second.
+func TestTheFollowersSettleTimerEndsAHeldOpenCode2Turn(t *testing.T) {
+	fake, id := fakeOpenCode2(t)
+	w := newHarnessWorld(t)
+	srv := httptest.NewServer(fake.Handler())
+	t.Cleanup(srv.Close)
+	w.s.Lux = lux.New(srv.URL, "k")
+	var mu sync.Mutex
+	offset := time.Duration(0)
+	w.s.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return time.Now().Add(offset) }
+	advance := func(d time.Duration) { mu.Lock(); offset += d; mu.Unlock() }
+	r := w.run
+	r.LuxRunID = id
+	follow := func() (stop func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = w.s.followOutput(ctx, r) }()
+		return func() { cancel(); <-done }
+	}
+	ctx := context.Background()
+	state := func(q string) (out string) {
+		t.Helper()
+		if err := w.owner.QueryRow(ctx, `SELECT COALESCE(`+q+`, '') FROM runs WHERE id = $1`, w.run.ID).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	until := func(what, q, want string, within time.Duration) {
+		t.Helper()
+		for deadline := time.Now().Add(within); state(q) != want; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %s is %q", what, q, state(q))
+			}
+		}
+	}
+	drive(t, fake, id, fakelux.ChildStep{Op: "start", CallID: "call_1", ChildID: "ses_kid", Title: "Look", AgentType: "general"})
+	fake.EndTurn(id)
+	stop := follow()
+	until("the idle is held", `harness_state->>'oc2Idle'`, "true", 5*time.Second)
+	drive(t, fake, id, fakelux.ChildStep{Op: "tool", CallID: "call_1", ChildID: "ses_kid", Title: "Look", ToolCallID: "t1", Tool: "bash",
+		Input: map[string]any{"command": "sleep 9"}})
+	until("the child's update is read", `children->'ses_kid'->>'lastEvent'`, "bash sleep 9", 5*time.Second)
+	// The child runs long past the quiet, with nothing said: the follower
+	// (restarted, so its timer is computed afresh) arms no timer.
+	stop()
+	advance(3 * oc2SettleQuiet)
+	stop = follow()
+	time.Sleep(500 * time.Millisecond)
+	xmin := state(`xmin::text`)
+	time.Sleep(2500 * time.Millisecond)
+	if now := state(`xmin::text`); now != xmin {
+		t.Errorf("the Run's row was written while its child ran (xmin %s → %s): a settle timer is armed", xmin, now)
+	}
+	// The child ends; the follower is restarted and the clock moved past
+	// the quiet: with no frame after, its timer ends the turn.
+	drive(t, fake, id, fakelux.ChildStep{Op: "end", CallID: "call_1", ChildID: "ses_kid", Title: "Look"})
+	until("the child's end is read", `harness_state->'children'->'ses_kid'->>'ended'`, "true", 5*time.Second)
+	if state(`turn_done_at::text`) != "" {
+		t.Fatal("done before the quiet")
+	}
+	stop()
+	advance(oc2SettleQuiet + time.Second)
+	stop = follow()
+	defer stop()
+	until("the timer settles the turn", `(turn_done_at IS NOT NULL)::text`, "true", 3*time.Second)
 }
