@@ -86,6 +86,9 @@ func TestTheModelAndEffortAreInlineOpenCodeConfig(t *testing.T) {
 		{"my-claude-proxy", "", `{"model":"llm-openai/my-claude-proxy",` + permissions + `,"provider":{"llm-openai":{"models":{"my-claude-proxy":{"options":{"reasoningSummary":"auto"}}}}}}`},
 	} {
 		spec := llmSpec(tc.model, tc.effort)
+		// OpenCode 2's web search selection, added to every Run's config
+		// (withOpenCodeWebSearch); the implementer is granted web search.
+		tc.want = strings.TrimSuffix(tc.want, "}") + `,"websearch":{"provider":"exa"}}`
 		if got := spec.Env["OPENCODE_CONFIG_CONTENT"]; got != tc.want {
 			t.Errorf("%s effort %q:\n got %s\nwant %s", tc.model, tc.effort, got, tc.want)
 		}

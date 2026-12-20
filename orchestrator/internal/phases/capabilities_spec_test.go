@@ -236,3 +236,24 @@ func TestAnAgentRunIsNeverMarkedAsAPreview(t *testing.T) {
 		}
 	}
 }
+
+// OpenCode 2 ignores OPENCODE_ENABLE_EXA: its config chooses web search.
+// A Run granted web search has the keyless Exa provider there; one
+// without has 2.x's websearch tool off. Every role, both ways.
+func TestOpenCode2WebSearchIsChosenInItsConfig(t *testing.T) {
+	websearch := func(spec lux.Spec) any {
+		var config map[string]any
+		if err := json.Unmarshal([]byte(spec.Env["OPENCODE_CONFIG_CONTENT"]), &config); err != nil {
+			t.Fatal(err)
+		}
+		return config["websearch"]
+	}
+	for role := range everyRole {
+		if got := websearch(nativeSpec(t, role, delivery.HarnessOpenCode, nil)); !reflect.DeepEqual(got, map[string]any{"provider": "exa"}) {
+			t.Errorf("%s granted web search: websearch = %v, want the Exa provider", role, got)
+		}
+		if got := websearch(nativeSpec(t, role, delivery.HarnessOpenCode, grantsWithout(role, capabilities.WebSearch))); got != false {
+			t.Errorf("%s without web search: websearch = %v, want false", role, got)
+		}
+	}
+}

@@ -688,13 +688,36 @@ func openCodeWorkload(c AgentConfig, in specInput, spec *lux.Spec) {
 	if !in.native(capabilities.NativeWebFetch) {
 		denied = append(denied, "webfetch")
 	}
-	spec.Env["OPENCODE_CONFIG_CONTENT"] = openCodeConfigDenying(in.Model, in.Effort, in.Options, in.Headers, denied)
+	config := openCodeConfigDenying(in.Model, in.Effort, in.Options, in.Headers, denied)
+	spec.Env["OPENCODE_CONFIG_CONTENT"] = withOpenCodeWebSearch(config, in.native(capabilities.NativeWebSearch))
 	spec.Env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
-	// OpenCode's websearch tool exists only with Exa on; its host is on
-	// the list of every OpenCode Run granted web search (harnessHosts).
+	// OpenCode 1.x's websearch tool exists only with Exa on; its host is
+	// on the list of every OpenCode Run granted web search (harnessHosts).
+	// 2.x ignores the variable: its config says (withOpenCodeWebSearch).
 	if in.native(capabilities.NativeWebSearch) {
 		spec.Env["OPENCODE_ENABLE_EXA"] = "1"
 	}
+}
+
+// withOpenCodeWebSearch adds OpenCode 2's web search selection to a Run's
+// config: granted, the keyless Exa provider ({"provider":"exa"}, mcp.exa.ai,
+// the host harnessHosts allows); otherwise off (false). 2.x always has its
+// websearch tool, and with no provider chosen it asks the client to pick
+// one in a form lux cannot answer, so the search is cancelled; false
+// removes the tool. OpenCode 2.6.4 packages/schema/src/config/websearch.ts.
+// OpenCode 1.x does not know the key and ignores it (1.18.32, run with
+// both values).
+func withOpenCodeWebSearch(config string, granted bool) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(config), &m) != nil {
+		return config
+	}
+	m["websearch"] = false
+	if granted {
+		m["websearch"] = map[string]any{"provider": "exa"}
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 // harnessSecrets supplies the harness-specific LLM key and Codex config.toml.
