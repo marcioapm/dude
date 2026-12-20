@@ -188,8 +188,15 @@ func (t *translator) opencode2Event(ctx context.Context, tx pgx.Tx, s *Syncer, r
 func (t *translator) oc2Status(ctx context.Context, tx pgx.Tx, s *Syncer, c *childState, e oc2ChildUpdate) error {
 	switch e.Status {
 	case "created", "running":
+		// OpenCode says it runs: only now does it hold the turn. A round
+		// a call bound that OpenCode never says runs (a session of the
+		// process before a resume, which the new one does not relay)
+		// holds nothing.
 		c.Created = true
 		if c.Started {
+			if !c.Ended && c.ParentChildID == "" {
+				t.openCalls[c.ID] = true
+			}
 			t.touchChild(c, e.Status, nil)
 		}
 		return nil
@@ -394,11 +401,11 @@ func (t *translator) oc2Permission(ctx context.Context, tx pgx.Tx, s *Syncer, ra
 	return t.childWaiting(ctx, tx, s, c, callID, permission, patterns, answered)
 }
 
-// oc2Open says an OpenCode 2 child is still running: one heard of that has
-// not ended.
+// oc2Open says an OpenCode 2 child is still running: one OpenCode said
+// was created or runs that has not ended.
 func (t *translator) oc2Open() bool {
 	for _, c := range t.Children {
-		if c.V2 && !c.Ended && (c.Created || c.Started) {
+		if c.V2 && !c.Ended && c.Created {
 			return true
 		}
 	}
@@ -486,7 +493,7 @@ func (t *translator) oc2Settle(ctx context.Context, tx pgx.Tx, s *Syncer) error 
 // id, busyCalls) dates its progress for the stall detector (callSince).
 func (t *translator) oc2KeepOpen() {
 	for id, c := range t.Children {
-		if c.V2 && c.Started && !c.Ended && c.ParentChildID == "" {
+		if c.V2 && c.Started && c.Created && !c.Ended && c.ParentChildID == "" {
 			t.openCalls[id] = true
 			t.facts.touch(id, childFact{ChildID: c.ID, Kind: c.Kind, Title: c.Title, LastEvent: "running"})
 		}

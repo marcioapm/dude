@@ -220,7 +220,9 @@ func (t *translator) startChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *ch
 		return nil
 	}
 	c.Started, c.StartedAt = true, time.Now()
-	if c.V2 && c.ParentChildID == "" {
+	// An OpenCode 2 child holds the turn once OpenCode said it runs
+	// (oc2Status).
+	if c.V2 && c.Created && c.ParentChildID == "" {
 		t.openCalls[c.ID] = true
 	}
 	p := map[string]any{"kind": c.Kind, "title": c.Title}

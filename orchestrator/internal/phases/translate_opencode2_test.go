@@ -632,3 +632,23 @@ func TestAResumeEndsTheOpenCode2ChildrenOfTheProcessBefore(t *testing.T) {
 		t.Errorf("open %v, held %v", w.openCalls(), w.tr.OC2Idle)
 	}
 }
+
+// A child reused after a resume: the new OpenCode process never says the
+// old session's events (its translator drops unknown children), so the
+// round its call opens is never said to run, and holds nothing.
+func TestAChildReusedAfterAResumeHoldsNoTurn(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil), oneRec(activity("idle")))...)
+	again := oc2Subagent("call_2", "ses_kid", "Look", "general", map[string]any{"sessionID": "ses_kid"})
+	w.feedAt(2, oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oneRec(activity("busy")), again[:2], again[3:4],
+		oneRec(map[string]any{"type": "acp.turn_end", "data": map[string]any{"stopReason": "end_turn"}}),
+		oneRec(activity("idle")))...)
+	if !w.turnDone() {
+		t.Fatalf("the turn is held by a round never said to run: open %v, held %v", w.openCalls(), w.tr.OC2Idle)
+	}
+	if len(w.openCalls()) != 0 {
+		t.Errorf("open calls %v", w.openCalls())
+	}
+}
