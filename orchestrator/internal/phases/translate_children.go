@@ -244,7 +244,8 @@ func (t *translator) startChild(ctx context.Context, tx pgx.Tx, s *Syncer, c *ch
 	}
 	c.Started, c.StartedAt = true, time.Now()
 	// An OpenCode 2 child holds the turn once OpenCode said it runs
-	// (oc2Status).
+	// (oc2Status): here when it said so before its call bound it (a
+	// reused session's round, running before the call's completion).
 	if c.V2 && c.Created && c.ParentChildID == "" {
 		t.openCalls[c.ID] = true
 	}

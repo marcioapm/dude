@@ -448,7 +448,8 @@ const stuckBrainstorm = `(r.role = 'brainstorm' AND r.phase IS NULL AND r.sessio
 		WHERE oc.value::timestamptz <= now() - make_interval(secs => $1::float8)
 		  -- An OpenCode 2 background child, kept open under its own id
 		  -- (translate_opencode2.go oc2KeepOpen): no turn of the agent's to
-		  -- stop; the stall detector watches it.
+		  -- stop. Nothing watches it here: the stall detector (noProgress)
+		  -- takes only phase Runs.
 		  AND r.children->oc.key->>'childId' IS DISTINCT FROM oc.key)
 	AND (r.stuck_interrupted_at IS NULL OR r.stuck_fingerprint IS DISTINCT FROM ` + brainstormCalls + `))`
 

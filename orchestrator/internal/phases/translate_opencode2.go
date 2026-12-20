@@ -488,8 +488,8 @@ func (t *translator) oc2Reused(session string) bool {
 	return false
 }
 
-// oc2Reuse keeps (or with an empty session, forgets) the session an open
-// subagent call names in its input, in reuses by call id.
+// oc2Reuse keeps the session an open subagent call names in its input, in
+// reuses by call id; a call naming none (or with no id) keeps nothing.
 func oc2Reuse(reuses *map[string]string, callID string, in any) {
 	m, _ := in.(map[string]any)
 	session, _ := m["sessionID"].(string)

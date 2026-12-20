@@ -349,7 +349,12 @@ func TestAReusedOpenCode2ChildIsANewRoundUnderItsCall(t *testing.T) {
 	again = append(again[:2], again[3:]...) // no created for a reused child
 	// running comes before the call's completion here: the order of a reuse.
 	again[2], again[3] = again[3], again[2]
-	w.feed(oc2Records(again, oc2Shell("ses_kid", oc2Root, "Check", "s2", "echo two", "two\n"),
+	w.feed(again...)
+	// Said to run before its call bound it, the round holds once bound.
+	if open := w.openCalls(); !slices.Equal(open, []string{"ses_kid~2"}) {
+		t.Errorf("open %v", open)
+	}
+	w.feed(oc2Records(oc2Shell("ses_kid", oc2Root, "Check", "s2", "echo two", "two\n"),
 		oneRec(oc2Say("ses_kid", oc2Root, "Check", "k2", "two")),
 		oneRec(oc2Status("ses_kid", oc2Root, "Check", "completed")))...)
 	events := w.events()
