@@ -153,6 +153,9 @@ type harnessState struct {
 	stopState
 	// What the Run's init printed, and a setup script that failed in it.
 	init InitOutput
+	// OpenCode 2 (translate_opencode2.go): its tools' names from their
+	// announcements, by open call, and its child sessions.
+	oc2State
 	// The cost earlier ACP sessions of this Run's harness recorded: the
 	// current session's running total (usageUpdate) counts on top of it.
 	// Set when lux replaces the session (acpSessionStarted).
@@ -203,13 +206,14 @@ type harnessStateJSON struct {
 	AcpCostBase    float64                 `json:"acpCostBase,omitempty"`
 	talkerState
 	stopState
+	oc2State
 }
 
 func (h harnessState) MarshalJSON() ([]byte, error) {
 	j := harnessStateJSON{ClaudeCost: h.claudeCost, ClaudeCostSeen: h.claudeCostSeen, ClaudeTasks: h.claudeTasks,
 		ClaudeTaskNext: h.claudeTaskNext, ClaudeHalf: h.claudeHalf, ClaudeUsage: h.claudeUsage, ClaudeIdle: h.claudeIdle, TurnError: h.turnError,
 		Children: h.Children, CodexThread: h.codexThread, CodexSpawns: h.codexSpawns, AcpCostBase: h.acpCostBase,
-		talkerState: h.talkerState, stopState: h.stopState}
+		talkerState: h.talkerState, stopState: h.stopState, oc2State: h.oc2State}
 	if h.codexTurn != (codexTokens{}) {
 		j.CodexTurn = &h.codexTurn
 	}
@@ -227,7 +231,7 @@ func (h *harnessState) UnmarshalJSON(b []byte) error {
 	*h = harnessState{claudeCost: j.ClaudeCost, claudeCostSeen: j.ClaudeCostSeen, claudeTasks: j.ClaudeTasks,
 		claudeTaskNext: j.ClaudeTaskNext, claudeHalf: j.ClaudeHalf, claudeUsage: j.ClaudeUsage, claudeIdle: j.ClaudeIdle, turnError: j.TurnError,
 		Children: j.Children, codexThread: j.CodexThread, codexSpawns: j.CodexSpawns, acpCostBase: j.AcpCostBase,
-		talkerState: j.talkerState, stopState: j.stopState}
+		talkerState: j.talkerState, stopState: j.stopState, oc2State: j.oc2State}
 	// Legacy tasks used their original one-based position as identity.
 	for i, task := range h.claudeTasks {
 		id, _ := task["id"].(string)
@@ -1126,6 +1130,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// something answers a nudge, not a turn the nudge itself started.
 		clear(t.openCalls)
 		clear(t.waitsOn)
+		clear(t.OC2Names)
 		t.facts = childFacts{clear: true}
 		t.resumeBusy(ctx, tx, s, epoch)
 		// The agent took a turn, so its resume worked: a talker's stops in
@@ -1152,6 +1157,7 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	}
 	clear(t.openCalls)
 	clear(t.waitsOn)
+	clear(t.OC2Names)
 	t.facts = childFacts{clear: true}
 	if t.run.AutomationRunID != "" {
 		return nil
@@ -1388,6 +1394,14 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			// Announced before its input is known; in_progress follows. Its
 			// name, when the announcement's title is one, is kept for the end.
 			t.openCalls[callID] = true
+			// OpenCode 2 names its tools (ACP's name) only here: kept
+			// for the call's later updates, which carry none.
+			if name := oc2ToolName(str(u, "name")); name != "" {
+				if t.OC2Names == nil {
+					t.OC2Names = map[string]string{}
+				}
+				t.OC2Names[callID] = name
+			}
 			if title != "" && !strings.ContainsAny(title, " /.") {
 				if t.announced == nil {
 					t.announced = map[string]string{}
@@ -1399,11 +1413,11 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 				if t.PartialTools == nil {
 					t.PartialTools = map[string]map[string]any{}
 				}
-				withholdGitHubRead([]string{toolName(u), t.seenCalls[callID]}, result)
+				withholdGitHubRead([]string{t.acpToolName(u, callID), t.seenCalls[callID]}, result)
 				t.PartialTools[callID] = result
 			}
 			t.openCalls[callID] = true
-			return t.callStarted(ctx, tx, s, nil, map[string]any{"tool": toolName(u), "callId": callID, "input": input, "title": title})
+			return t.callStarted(ctx, tx, s, nil, map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "input": input, "title": title})
 		case "completed", "failed":
 			st := "completed"
 			if status == "failed" {
@@ -1412,7 +1426,8 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			// A tool some agents report only once it has finished has no
 			// recorded start; its completion is the whole call, under the
 			// name it would have had.
-			payload := map[string]any{"tool": toolName(u), "callId": callID, "status": st, "title": title}
+			payload := map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "status": st, "title": title}
+			delete(t.OC2Names, callID)
 			maps.Copy(payload, toolResult(u))
 			return t.callEnded(ctx, tx, s, nil, payload)
 		}
@@ -1666,11 +1681,17 @@ func number(v any) float64 {
 }
 
 // toolName: ACP carries a kind (read, edit, execute…) and a title that for
-// OpenCode starts as the tool's own name. The title is what a person
-// recognises, so it is the name when it is a single word.
+// OpenCode 1.x starts as the tool's own name. The title is what a person
+// recognises, so it is the name when it is a single word. OpenCode 2 says
+// the tool's canonical name (ACP's name) on a call's announcement, which
+// wins, under 1.x's name where it has another (oc2ToolName).
 func toolName(u map[string]any) string {
-	// OpenCode's task tool: kind think, the description as title.
-	if in, _ := u["rawInput"].(map[string]any); u["kind"] == "think" && in["subagent_type"] != nil {
+	if name := oc2ToolName(stringOf(u["name"])); name != "" {
+		return name
+	}
+	// OpenCode's task tool: kind think, the description as title; 2.x's
+	// subagent tool names its agent where 1.x's task named a type.
+	if in, _ := u["rawInput"].(map[string]any); u["kind"] == "think" && (in["subagent_type"] != nil || in["agent"] != nil) {
 		return "task"
 	}
 	title, _ := u["title"].(string)
@@ -1681,6 +1702,33 @@ func toolName(u map[string]any) string {
 		return kind
 	}
 	return "tool"
+}
+
+// acpToolName is toolName for the Run's own call callID, named by its
+// announcement when OpenCode 2 named it there.
+func (t *translator) acpToolName(u map[string]any, callID string) string {
+	if name := t.OC2Names[callID]; name != "" {
+		return name
+	}
+	return toolName(u)
+}
+
+// oc2ToolName is an OpenCode 2 tool's canonical name as dude has known it
+// since 1.x, so the chat's cards, counts and history read the same:
+// shell is bash, subagent is task; any other is its own. "" stays "".
+func oc2ToolName(name string) string {
+	switch name {
+	case "shell":
+		return "bash"
+	case "subagent":
+		return "task"
+	}
+	return name
+}
+
+func stringOf(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func isPlanTool(name string) bool {
