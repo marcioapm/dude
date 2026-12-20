@@ -685,3 +685,37 @@ func TestACreatedChildHoldsWhileItsParallelCallIsOpen(t *testing.T) {
 		t.Errorf("open %v", open)
 	}
 }
+
+// A call of the Run's own announced and never completed when its turn
+// ended: the idle ends it, as an idle with no child does, and it blocks
+// no settle once the child ran and the quiet passed.
+func TestAnOwnCallLeftOpenAtAHeldIdleBlocksNoSettle(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil),
+		oneRec(map[string]any{"type": "acp.tool_call", "data": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "own_1",
+			"name": "read", "title": "read", "kind": "read", "status": "pending", "rawInput": map[string]any{}}}),
+		oneRec(map[string]any{"type": "acp.turn_end", "data": map[string]any{"stopReason": "end_turn"}}),
+		oneRec(activity("idle")),
+		oneRec(oc2Status("ses_kid", oc2Root, "Look", "completed")))...)
+	advance(oc2SettleQuiet + time.Second)
+	w.quiet()
+	if !w.turnDone() {
+		t.Fatalf("an own call open at the idle holds the turn: open %v", w.openCalls())
+	}
+}
+
+// A call the woken loop opens after the held idle still blocks the settle.
+func TestACallOfTheWokenLoopBlocksTheSettle(t *testing.T) {
+	w := newHarnessWorld(t)
+	advance := w.fakeClock()
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", "ses_kid", "Look", "general", nil),
+		oneRec(activity("idle")), oneRec(oc2Status("ses_kid", oc2Root, "Look", "completed")),
+		oneRec(map[string]any{"type": "acp.tool_call", "data": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "own_2",
+			"name": "read", "title": "read", "kind": "read", "status": "pending", "rawInput": map[string]any{}}}))...)
+	advance(oc2SettleQuiet + time.Second)
+	w.quiet()
+	if w.turnDone() {
+		t.Fatal("done while the woken loop's call is open")
+	}
+}

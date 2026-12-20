@@ -1155,7 +1155,22 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		// While an OpenCode 2 child runs, or the loop its end wakes may:
 		// held until both are over (oc2Settle).
 		if t.oc2Hold(s) {
-			return t.flush(ctx, tx, s)
+			if err := t.flush(ctx, tx, s); err != nil {
+				return err
+			}
+			// The turn's own calls are over, as at any idle (idle); the
+			// running children stay open, and a call the woken loop opens
+			// after this still holds the settle.
+			for id := range t.openCalls {
+				if c := t.child(id); c == nil || !c.V2 {
+					t.facts.drop(id)
+				}
+			}
+			clear(t.openCalls)
+			clear(t.waitsOn)
+			clear(t.OC2Names)
+			t.oc2KeepOpen()
+			return nil
 		}
 		return t.idle(ctx, tx, s)
 	}
