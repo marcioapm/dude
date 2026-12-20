@@ -805,3 +805,44 @@ func TestTheFollowersSettleTimerEndsAHeldOpenCode2Turn(t *testing.T) {
 	defer stop()
 	until("the timer settles the turn", `(turn_done_at IS NOT NULL)::text`, "true", 3*time.Second)
 }
+
+// A child woken by its own background subagent once that ended
+// (subagent-completion.ts): OpenCode says it runs again, with no subagent
+// call naming it; it carries on under the call that started it, and what
+// it does then is recorded there, not held and dropped.
+func TestAnOpenCode2ChildWokenByItsOwnSubagentCarriesOnUnderItsCall(t *testing.T) {
+	w := newHarnessWorld(t)
+	const kid, grand = "ses_kid", "ses_grand"
+	sub := kid + ":inner"
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", kid, "Outer", "general", nil),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
+			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
+		oneRec(oc2Status(grand, kid, "Inner", "created")),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
+		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oneRec(oc2Say(kid, oc2Root, "Outer", "k1", "waiting on inner")),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
+		oneRec(activity("idle")),
+		oneRec(oc2Status(grand, kid, "Inner", "completed")),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "running")),
+		oc2Shell(kid, oc2Root, "Outer", "s2", "echo woken", "woken\n"),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")))...)
+	var got []string
+	for _, e := range w.events() {
+		if e.Payload["childId"] == kid+"~2" {
+			call := e.Payload["callId"]
+			if p, ok := e.Payload["parentCallId"]; ok {
+				call = p
+			}
+			got = append(got, e.Type+" "+call.(string))
+		}
+	}
+	want := []string{evChildStarted + " call_1", evChildToolCalled + " call_1", evChildToolCompleted + " call_1", evChildEnded + " call_1"}
+	if !slices.Equal(got, want) {
+		t.Errorf("the woken round\n%v\nwant\n%v", got, want)
+	}
+	if len(w.openCalls()) != 0 {
+		t.Errorf("open %v", w.openCalls())
+	}
+}

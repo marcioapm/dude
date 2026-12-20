@@ -38,11 +38,14 @@ import (
 // it and is held until then; parallel subagents are told apart by that
 // session id. Subagents always run in the background on 2.x: the parent's
 // call completes at once, and the child ends on its own status, not with
-// the call (parentCallEnded). A later subagent call naming the same
-// session reuses the child: a new round of it, a child of its own under
-// that call (oc2Round). A child's permission ask is an ordinary
-// session/request_permission of the Run's session, which lux answers
-// itself and records as acp.permission, the child named in
+// the call (parentCallEnded). A child that ended and runs again is a new
+// round of it, a child of its own (oc2Round): while a subagent call (the
+// Run's or a child's) is open, one naming its session taking it up again,
+// held until that call's completion binds it; with none open, the child
+// woken by its own background work's end (subagent-completion.ts), carried
+// on at once under the call that started it. A child's permission ask is
+// an ordinary session/request_permission of the Run's session, which lux
+// answers itself and records as acp.permission, the child named in
 // toolCall._meta["opencode/child-session"].
 
 // oc2State is what the translator keeps of OpenCode 2 between batches, in
@@ -132,15 +135,28 @@ func (t *translator) opencode2Event(ctx context.Context, tx pgx.Tx, s *Syncer, r
 	}
 	t.oc2ChildActive(s)
 	c := t.oc2Known(e.ChildSessionID)
+	woken := false
 	if c.Ended && e.Type == "status" && e.Status == "running" {
-		// Taken up again by a later subagent call: a new round, held
-		// until that call's completion says which it is.
+		was := c
 		c = t.oc2Round(c)
+		if !t.oc2TaskCallOpen() {
+			// Woken by its own background work's end (OpenCode's
+			// subagent-completion.ts), with no call taking it up: it
+			// carries on under the call that started it.
+			c.CallID, c.Created, woken = was.CallID, true, true
+		}
+		// Otherwise taken up again by a later subagent call: a new
+		// round, held until that call's completion says which it is.
 	}
 	c.Title = cmp.Or(c.Title, e.Title)
 	if c.ParentChildID == "" && e.ParentSessionID != "" && e.ParentSessionID != e.RootSessionID {
 		if p := t.oc2Child(e.ParentSessionID); p != nil {
 			c.ParentChildID = p.ID
+		}
+	}
+	if woken {
+		if err := t.startChild(ctx, tx, s, c); err != nil {
+			return err
 		}
 	}
 	if e.Type == "status" {
