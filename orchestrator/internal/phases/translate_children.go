@@ -56,6 +56,8 @@ type childState struct {
 	Msg     string            `json:"msg,omitempty"`
 	MsgCut  bool              `json:"msgCut,omitempty"`
 	Held    []json.RawMessage `json:"held,omitempty"`
+	// How many updates past the held bounds were dropped.
+	HeldDropped int `json:"heldDropped,omitempty"`
 	// Its calls' tool names from their announcements, which alone name them.
 	Names map[string]string `json:"names,omitempty"`
 }

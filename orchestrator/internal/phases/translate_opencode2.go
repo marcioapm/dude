@@ -91,6 +91,10 @@ const oc2InputLimit = 300
 // yet; OpenCode says the call a moment after the child's creation.
 const oc2HeldLimit = 64
 
+// oc2HeldBytes bounds them by size too: a child's update (a long output)
+// can be large, and they are kept in harness_state until played.
+const oc2HeldBytes = 256 << 10
+
 // oc2MessageLimit bounds the text kept per child while its message streams.
 const oc2MessageLimit = 2 * childTextLimit
 
@@ -164,8 +168,15 @@ func (t *translator) opencode2Event(ctx context.Context, tx pgx.Tx, s *Syncer, r
 	}
 	if !c.Started && !c.Ended {
 		// Its call is not known yet: played once it is (oc2Bind).
-		if len(c.Held) < oc2HeldLimit {
+		// Past the bounds the later ones are dropped, and counted.
+		held := 0
+		for _, h := range c.Held {
+			held += len(h)
+		}
+		if len(c.Held) < oc2HeldLimit && held+len(raw) <= oc2HeldBytes {
 			c.Held = append(c.Held, json.RawMessage(raw))
+		} else {
+			c.HeldDropped++
 		}
 		return nil
 	}
@@ -227,7 +238,7 @@ func (t *translator) oc2Status(ctx context.Context, tx pgx.Tx, s *Syncer, c *chi
 		if !c.Started {
 			// Never tied to a call (its subagent call failed): nothing
 			// was recorded of it, and nothing is now.
-			c.Ended = true
+			c.Ended, c.Held = true, nil
 			return nil
 		}
 		return t.endChild(ctx, tx, s, c, e.Status, summary, nil, 0)
@@ -577,7 +588,7 @@ func (t *translator) oc2ProcessStarted(ctx context.Context, tx pgx.Tx, s *Syncer
 			continue
 		}
 		if !c.Started {
-			c.Ended = true
+			c.Ended, c.Held = true, nil
 			continue
 		}
 		if err := t.endChild(ctx, tx, s, c, "interrupted", "", nil, 0); err != nil {

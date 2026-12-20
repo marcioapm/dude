@@ -846,3 +846,33 @@ func TestAnOpenCode2ChildWokenByItsOwnSubagentCarriesOnUnderItsCall(t *testing.T
 		t.Errorf("open %v", w.openCalls())
 	}
 }
+
+// A child never bound to a call keeps none of its held updates once it
+// ended (its own end, or a resume's); held updates are capped by bytes.
+func TestHeldUpdatesOfAnOpenCode2ChildAreBounded(t *testing.T) {
+	w := newHarnessWorld(t)
+	w.feed(oc2Records(oneRec(map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}}),
+		oneRec(oc2Status("ses_a", oc2Root, "A", "created")), oneRec(oc2Say("ses_a", oc2Root, "A", "m", "x")),
+		oneRec(oc2Status("ses_a", oc2Root, "A", "failed")),
+		oneRec(oc2Status("ses_b", oc2Root, "B", "created")), oneRec(oc2Say("ses_b", oc2Root, "B", "m", "y")))...)
+	w.feedAt(2, map[string]any{"type": "lux.session", "data": map[string]any{"sessionId": oc2Root}})
+	for _, id := range []string{"ses_a", "ses_b"} {
+		if c := w.tr.child(id); c == nil || !c.Ended || len(c.Held) != 0 {
+			t.Errorf("%s: %+v", id, c)
+		}
+	}
+	big := strings.Repeat("z", 100<<10)
+	var recs []map[string]any
+	for i := range 5 {
+		recs = append(recs, oc2Say("ses_c", oc2Root, "C", fmt.Sprint("m", i), big))
+	}
+	w.feedAt(2, recs...)
+	c := w.tr.child("ses_c")
+	n := 0
+	for _, h := range c.Held {
+		n += len(h)
+	}
+	if n > oc2HeldBytes || len(c.Held) == 0 || c.HeldDropped == 0 {
+		t.Errorf("held %d updates, %d bytes, %d dropped", len(c.Held), n, c.HeldDropped)
+	}
+}
