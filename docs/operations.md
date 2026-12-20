@@ -277,10 +277,14 @@ and Codex's hosted search tool run server-side, through the LLM proxy, so
 egress never sees them. Codex has `web_search = "live"` pinned on every
 Run, in `config.toml` and as `-c`; a tier's `-c web_search` replaces it,
 except on a brainstorm that may reach any host, where it stays live.
-OpenCode gets `OPENCODE_ENABLE_EXA=1`, and its websearch tool calls Exa's
-MCP server (`https://mcp.exa.ai/mcp`) from the container: Exa, a third
-party, sees every query. That is why `mcp.exa.ai` is on every OpenCode
-Run's list, recorded in `runs.network` with the rest.
+OpenCode gets `OPENCODE_ENABLE_EXA=1` (1.x) and `"websearch":{"provider":"exa"}`
+in its inline config (2.x, which ignores the variable), and its websearch
+tool calls Exa's keyless MCP server (`https://mcp.exa.ai/mcp`) from the
+container: Exa, a third party, sees every query. That is why `mcp.exa.ai`
+is on every OpenCode Run's list, recorded in `runs.network` with the rest.
+A role without native web search gets neither, and `"websearch": false`,
+which removes OpenCode 2's tool (with no provider chosen it would ask a
+form nothing can answer).
 
 **Brainstorm sessions** (Organisation settings → Network, owners and
 admins, off by default; `organizations.brainstorm_anywhere`, migration 109):
@@ -1095,6 +1099,21 @@ its model:
   `models.opencode.ai` at start, which egress refuses and which nothing
   needs, since the image's file and the Run's inline config declare every
   model the Run uses.
+
+Both OpenCode generations are supported on the same `opencode` adapter
+(lux v0.1.65 asks the CLI's `--version` and passes `--port`/`--hostname`
+only below 2). What dude records is the same either way: tool names are
+1.x's (2.x's `shell` is `bash`, `subagent` is `task`), and a subagent is a
+child of the call that started it (`agent.child.*`, `runs.children`).
+1.x says its children through lux's `opencode.*` records from its event
+bus; 2.x through ACP (`acp.opencode/session/child_update`), and its
+subagents always run in the background: the call returns at once, the
+child ends on its own status, and when it ends after the turn, OpenCode
+wakes the Run's session itself (no busy, no turn end). dude holds the
+turn's end while a 2.x child runs, and until the Run's agent has then been
+quiet for a minute (`phases.oc2SettleQuiet`). On 2.x a child's model,
+cost, tokens and compactions are not reported, and are left out; a steer
+has no read receipt (lux's `receipt: false`).
 
 Provider definitions are not secret and belong to the image. An agent image
 sets `OPENCODE_CONFIG` to a config file baked into it whose providers read

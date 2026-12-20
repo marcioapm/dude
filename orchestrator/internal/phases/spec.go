@@ -468,13 +468,17 @@ func buildSpec(c AgentConfig, in specInput) lux.Spec {
 			spec.Labels["dude.harness"] = in.Harness
 			spec.Workload.Adapter = in.Harness
 		} else if fakeagent.Subagents(in.Model) {
-			// lux relays a child session only from OpenCode's bus, which its
-			// opencode adapter starts (--port) and its acp adapter does not.
+			// lux relays a 1.x child session only from OpenCode's bus,
+			// which its opencode adapter starts (--port) and its acp
+			// adapter does not. (2.x has no --port and no bus: its children
+			// come over ACP, translate_opencode2.go.)
 			spec.Workload.Adapter = harnessOpenCode
 		}
 		spec.Workload.Command = []string{"lux-fake"}
 		if fakeagent.Subagents(in.Model) && spec.Workload.Adapter == harnessOpenCode {
-			// lux adds OpenCode's --port only to a command that says acp.
+			// lux adds OpenCode's --port only to a command that says acp,
+			// and only when the CLI's --version is below 2 (lux v0.1.65's
+			// version switch: 2.x refuses --port and runs its own server).
 			spec.Workload.Command = []string{"lux-fake", "acp"}
 		}
 		spec.Workload.Prompt = fakeagent.Script(step, in.Model, in.RunID)
@@ -1076,6 +1080,9 @@ func (s *Syncer) logIgnoredOptions(r phaseRun, in specInput) {
 // OpenCode v1.18.21's ACP bridge drops subagent permission asks, hanging the
 // parent's task call. Runs are unattended; the user "*" rule overrides
 // OpenCode's built-in asks so neither parent nor subagent waits for approval.
+// OpenCode 2 migrates the 1.x permission map into its own rules; a child's
+// ask that still comes is a session/request_permission of the Run's
+// session, which lux answers allow-once (translate_opencode2.go).
 var openCodePermissions = map[string]any{"*": "allow"}
 
 // openCodeConfig is a Run's model and its tier's settings as OpenCode

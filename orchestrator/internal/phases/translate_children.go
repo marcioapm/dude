@@ -17,9 +17,9 @@ import (
 // Child sessions: a subagent the Run's agent started from one of its tool
 // calls (docs/design/agent-tools.md, "Child sessions"). Each harness says
 // so its own way (translate_claude.go, translate_codex.go,
-// translate_opencode.go); what is recorded is the same: agent.child.*
-// events nested under the parent's call, and runs.children for the stall
-// detector.
+// translate_opencode.go for OpenCode 1.x, translate_opencode2.go for 2.x);
+// what is recorded is the same: agent.child.* events nested under the
+// parent's call, and runs.children for the stall detector.
 
 // childState is one child as the translator knows it, kept in
 // harness_state between batches.

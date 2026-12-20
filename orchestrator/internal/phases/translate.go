@@ -1323,8 +1323,10 @@ func (t *translator) settleClone(ctx context.Context, tx pgx.Tx, s *Syncer, repo
 // agentEvent translates the agent's own protocol messages: ACP (OpenCode
 // and the scripted agent), Claude Code's stream-json (claude.*,
 // translate_claude.go), Codex's app-server (codex.*, translate_codex.go)
-// and OpenCode's child sessions (opencode.*, translate_opencode.go). An
-// unknown event type is ignored rather than guessed at.
+// and OpenCode's child sessions: 1.x's from its event bus (opencode.*
+// records, translate_opencode.go), 2.x's over ACP itself
+// (acp.opencode/session/child_update, translate_opencode2.go). An unknown
+// event type is ignored rather than guessed at.
 func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux.Frame) error {
 	if strings.HasPrefix(f.Event.Type, "lux.") {
 		var d map[string]any
