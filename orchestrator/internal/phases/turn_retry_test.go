@@ -80,3 +80,30 @@ func TestATurnRetryBacksOffExponentiallyOrAsAsked(t *testing.T) {
 		t.Errorf("no retries changes the reason")
 	}
 }
+
+// OpenCode 2's wording through lux (ACP's internal error, the provider's
+// message after it): a 429 or 5xx is retried, a refused key or an
+// overflowing prompt is not.
+func TestAnOpenCode2TransientTurnErrorIsRetried(t *testing.T) {
+	for _, err := range []string{
+		"session/prompt: Internal error: Rate limit exceeded (429) (-32603)",
+		"session/prompt: Internal error: Too Many Requests (-32603)",
+		"session/prompt: Internal error: Overloaded (-32603)",
+		"session/prompt: Internal error: Service Unavailable (-32603)",
+		"session/prompt: Internal error: Bad Gateway (-32603)",
+		"session/prompt: Internal error: status 503 (-32603)",
+	} {
+		if transient, _ := transientTurnError(err); !transient {
+			t.Errorf("%q: not retried", err)
+		}
+	}
+	for _, err := range []string{
+		"session/prompt: Authentication required: provider authentication required (-32000)",
+		"session/prompt: Internal error: prompt is too long: 212000 tokens > 200000 maximum (-32603)",
+		"session/prompt: Internal error: OpenCode prompt failed (-32603)",
+	} {
+		if transient, _ := transientTurnError(err); transient {
+			t.Errorf("%q: retried", err)
+		}
+	}
+}

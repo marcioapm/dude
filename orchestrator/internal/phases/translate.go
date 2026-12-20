@@ -1583,11 +1583,14 @@ func (t *translator) parkFailed(ctx context.Context, tx pgx.Tx, s *Syncer, reaso
 
 // turnFailure says why a turn failed, for a person. OpenCode answers a
 // model the proxy will not serve with a generic API error (-32603, "Cannot
-// connect to API"), which reads as a network fault; when the agent did
-// nothing at all, the model its tier requested is the likelier cause, and
-// both are named.
+// connect to API"), which reads as a network fault, and OpenCode 2 a key
+// the proxy refused with "Authentication required … (-32000)"; when the
+// agent did nothing at all, the model its tier requested is the likelier
+// cause, and both are named.
 func turnFailure(agentErr, tier, model string, produced bool) string {
-	if !produced && model != "" && (strings.Contains(agentErr, "-32603") || strings.Contains(agentErr, "APIError")) {
+	refused := strings.Contains(agentErr, "-32603") || strings.Contains(agentErr, "APIError") ||
+		strings.Contains(agentErr, "Authentication required") && strings.Contains(agentErr, "-32000")
+	if !produced && model != "" && refused {
 		on := fmt.Sprintf("model %q", model)
 		if tier != "" {
 			on = fmt.Sprintf("%s, which requested %q from the LLM proxy", tier, model)
