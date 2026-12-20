@@ -39,11 +39,11 @@ import (
 // session id. Subagents always run in the background on 2.x: the parent's
 // call completes at once, and the child ends on its own status, not with
 // the call (parentCallEnded). A child that ended and runs again is a new
-// round of it, a child of its own (oc2Round): while a subagent call (the
-// Run's or a child's) is open, one naming its session taking it up again,
-// held until that call's completion binds it; with none open, the child
-// woken by its own background work's end (subagent-completion.ts), carried
-// on at once under the call that started it. A child's permission ask is
+// round of it, a child of its own (oc2Round): while an open subagent call
+// (the Run's or a child's) names its session in its input (sessionID),
+// taken up again by that call, held until the call's completion binds it;
+// otherwise woken by its own background work's end (subagent-completion.ts),
+// carried on at once under the call that started it. A child's permission ask is
 // an ordinary session/request_permission of the Run's session, which lux
 // answers itself and records as acp.permission, the child named in
 // toolCall._meta["opencode/child-session"].
@@ -54,6 +54,11 @@ type oc2State struct {
 	// The Run's own open calls' tool names, by call id, from their
 	// announcements: OpenCode 2 names a tool (ACP's name) only there.
 	OC2Names map[string]string `json:"oc2Names,omitempty"`
+	// The session each of the Run's open subagent calls takes up again,
+	// by call id, from its input (rawInput.sessionID, said in its
+	// in_progress): a call naming none starts a new child. Kept and
+	// cleared as OC2Names is; a child's own are its Reuses.
+	OC2Reuses map[string]string `json:"oc2Reuses,omitempty"`
 	// Each OpenCode child session's current round, by session id: the id
 	// of the child recorded for it (the session id, or a later round's).
 	OC2Live map[string]string `json:"oc2Live,omitempty"`
@@ -143,14 +148,19 @@ func (t *translator) opencode2Event(ctx context.Context, tx pgx.Tx, s *Syncer, r
 	if c.Ended && e.Type == "status" && e.Status == "running" {
 		was := c
 		c = t.oc2Round(c)
-		if !t.oc2TaskCallOpen() {
+		if !t.oc2Reused(was.Session) {
 			// Woken by its own background work's end (OpenCode's
-			// subagent-completion.ts), with no call taking it up: it
-			// carries on under the call that started it.
+			// subagent-completion.ts), with no open call naming its
+			// session: it carries on under the call that started it,
+			// whatever other subagent calls are open. A call whose
+			// in_progress has not come yet names no session, and cannot
+			// be the one taking it up: OpenCode runs a reused session
+			// (subagent.ts, input.sessionID) only once the call's input
+			// is known, which ACP says in that in_progress first.
 			c.CallID, c.Created, woken = was.CallID, true, true
 		}
-		// Otherwise taken up again by a later subagent call: a new
-		// round, held until that call's completion says which it is.
+		// Otherwise taken up again by a later subagent call naming it: a
+		// new round, held until that call's completion binds it.
 	}
 	c.Title = cmp.Or(c.Title, e.Title)
 	if c.ParentChildID == "" && e.ParentSessionID != "" && e.ParentSessionID != e.RootSessionID {
@@ -286,6 +296,9 @@ func (t *translator) oc2Tool(ctx context.Context, tx pgx.Tx, s *Syncer, c *child
 	case "in_progress":
 		called := map[string]any{"tool": name, "callId": callID, "title": title}
 		oc2Input(called, u["rawInput"])
+		if name == "task" {
+			oc2Reuse(&c.Reuses, callID, u["rawInput"])
+		}
 		return t.callStarted(ctx, tx, s, c, called)
 	case "completed", "failed":
 		if _, open := c.Calls[callID]; !open {
@@ -309,6 +322,7 @@ func (t *translator) oc2Tool(ctx context.Context, tx pgx.Tx, s *Syncer, c *child
 			}
 		}
 		delete(c.Names, callID)
+		delete(c.Reuses, callID)
 		// A subagent the child started (depth 2): its call says which.
 		if err := t.oc2Bind(ctx, tx, s, u, callID, c); err != nil {
 			return err
@@ -453,8 +467,45 @@ func (t *translator) oc2Open() bool {
 	return false
 }
 
+// oc2Reused says an open subagent call, the Run's own or a running
+// child's, names session in its input: it takes that session up again.
+func (t *translator) oc2Reused(session string) bool {
+	for id, s := range t.OC2Reuses {
+		if s == session && t.openCalls[id] {
+			return true
+		}
+	}
+	for _, c := range t.Children {
+		if !c.V2 || c.Ended {
+			continue
+		}
+		for _, s := range c.Reuses {
+			if s == session {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// oc2Reuse keeps (or with an empty session, forgets) the session an open
+// subagent call names in its input, in reuses by call id.
+func oc2Reuse(reuses *map[string]string, callID string, in any) {
+	m, _ := in.(map[string]any)
+	session, _ := m["sessionID"].(string)
+	if session == "" || callID == "" {
+		return
+	}
+	if *reuses == nil {
+		*reuses = map[string]string{}
+	}
+	(*reuses)[callID] = session
+}
+
 // oc2TaskCallOpen says a subagent call is open, the Run's own or a
-// child's: its completion may still name a child.
+// child's: its completion may still name a child. A child created and not
+// yet bound may be any open call's (a new session is named by none's
+// input), so it holds while one is (oc2Open).
 func (t *translator) oc2TaskCallOpen() bool {
 	for id := range t.openCalls {
 		if t.seenCalls[id] == "task" || t.OC2Names[id] == "task" {

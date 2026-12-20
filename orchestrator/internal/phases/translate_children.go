@@ -60,6 +60,9 @@ type childState struct {
 	HeldDropped int `json:"heldDropped,omitempty"`
 	// Its calls' tool names from their announcements, which alone name them.
 	Names map[string]string `json:"names,omitempty"`
+	// The session each of its open subagent calls takes up again, by call
+	// id, from the call's input (rawInput.sessionID).
+	Reuses map[string]string `json:"reuses,omitempty"`
 }
 
 // Child kinds: a task tool's subagent (OpenCode, Claude Code) or a spawned

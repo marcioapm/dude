@@ -1140,6 +1140,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 		clear(t.openCalls)
 		clear(t.waitsOn)
 		clear(t.OC2Names)
+		clear(t.OC2Reuses)
 		prev := t.facts.touched
 		t.facts = childFacts{clear: true}
 		t.oc2KeepOpen(prev)
@@ -1173,6 +1174,7 @@ func (t *translator) activity(ctx context.Context, tx pgx.Tx, s *Syncer, activit
 			clear(t.openCalls)
 			clear(t.waitsOn)
 			clear(t.OC2Names)
+			clear(t.OC2Reuses)
 			t.oc2KeepOpen(nil)
 			return nil
 		}
@@ -1189,6 +1191,7 @@ func (t *translator) idle(ctx context.Context, tx pgx.Tx, s *Syncer) error {
 	clear(t.openCalls)
 	clear(t.waitsOn)
 	clear(t.OC2Names)
+	clear(t.OC2Reuses)
 	prev := t.facts.touched
 	t.facts = childFacts{clear: true}
 	t.oc2KeepOpen(prev)
@@ -1466,6 +1469,11 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 				t.PartialTools[callID] = result
 			}
 			t.openCalls[callID] = true
+			// An OpenCode 2 subagent call taking a session up again names
+			// it here (translate_opencode2.go, oc2Reused).
+			if t.acpToolName(u, callID) == "task" {
+				oc2Reuse(&t.OC2Reuses, callID, input)
+			}
 			return t.callStarted(ctx, tx, s, nil, map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "input": input, "title": title})
 		case "completed", "failed":
 			st := "completed"
@@ -1477,6 +1485,7 @@ func (t *translator) agentEvent(ctx context.Context, tx pgx.Tx, s *Syncer, f lux
 			// name it would have had.
 			payload := map[string]any{"tool": t.acpToolName(u, callID), "callId": callID, "status": st, "title": title}
 			delete(t.OC2Names, callID)
+			delete(t.OC2Reuses, callID)
 			maps.Copy(payload, toolResult(u))
 			// An OpenCode 2 subagent call's completion says which child
 			// session it started (translate_opencode2.go).

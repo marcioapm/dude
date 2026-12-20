@@ -851,6 +851,61 @@ func TestAnOpenCode2ChildWokenByItsOwnSubagentCarriesOnUnderItsCall(t *testing.T
 	}
 }
 
+// A child woken by its own subagent while another subagent call is open
+// (the Run's, for a new child B): that call names no session in its
+// input, so it is not the one taking the child up; the woken round
+// carries on under its own call and is recorded, not held and dropped.
+// Cut 1 is B's call announced only (no input yet), 2 with its input,
+// naming no session.
+func TestAWokenChildCarriesOnWhileAnotherSubagentCallIsOpen(t *testing.T) {
+	for _, cut := range []int{1, 2} {
+		t.Run(fmt.Sprint(cut), func(t *testing.T) { wokenBesideAnOpenCall(t, cut) })
+	}
+}
+
+func wokenBesideAnOpenCall(t *testing.T, cut int) {
+	w := newHarnessWorld(t)
+	const kid, grand = "ses_kid", "ses_grand"
+	sub := kid + ":inner"
+	b := oc2Subagent("call_b", "ses_b", "B", "general", nil)
+	w.feed(oc2Records(oneRec(activity("busy")), oc2Subagent("call_1", kid, "Outer", "general", nil),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call", "toolCallId": sub, "name": "subagent",
+			"title": "Outer: subagent", "kind": "think", "status": "pending", "rawInput": map[string]any{}})),
+		oneRec(oc2Status(grand, kid, "Inner", "created")),
+		oneRec(oc2Update(kid, oc2Root, "Outer", map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": sub, "status": "completed",
+			"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": grand, "status": "running"}}})),
+		oneRec(oc2Status(grand, kid, "Inner", "running")),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
+		b[:cut],
+		oneRec(oc2Status(grand, kid, "Inner", "completed")),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "running")),
+		oc2Shell(kid, oc2Root, "Outer", "s2", "echo woken", "woken\n"),
+		oneRec(oc2Say(kid, oc2Root, "Outer", "k2", "woken")),
+		oneRec(oc2Status(kid, oc2Root, "Outer", "completed")),
+		b[cut:])...)
+	var got []string
+	for _, e := range w.events() {
+		if e.Payload["childId"] == kid+"~2" {
+			call := e.Payload["callId"]
+			if p, ok := e.Payload["parentCallId"]; ok {
+				call = p
+			}
+			got = append(got, e.Type+" "+call.(string))
+		}
+	}
+	want := []string{evChildStarted + " call_1", evChildToolCalled + " call_1", evChildToolCompleted + " call_1",
+		evChildMessage + " call_1", evChildEnded + " call_1"}
+	if !slices.Equal(got, want) {
+		t.Errorf("the woken round\n%v\nwant\n%v", got, want)
+	}
+	if c := w.tr.child("ses_b"); c == nil || c.CallID != "call_b" || !c.Started {
+		t.Errorf("B %+v", c)
+	}
+	if !w.tr.OC2Owed {
+		t.Error("the woken round's end owes no woken loop")
+	}
+}
+
 // A child never bound to a call keeps none of its held updates once it
 // ended (its own end, or a resume's); held updates are capped by bytes.
 func TestHeldUpdatesOfAnOpenCode2ChildAreBounded(t *testing.T) {
