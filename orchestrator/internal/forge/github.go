@@ -1764,7 +1764,8 @@ func AlreadyRunning(err error) bool {
 }
 
 // RequestReviewers asks people, and teams named "org/slug", for a review
-// on a pull request.
+// on a pull request. GitHub accepts one whose request is still pending
+// (PendingReviewers) and does nothing: no event, no webhook.
 func (g *GitHub) RequestReviewers(ctx context.Context, slug string, number int, logins []string) error {
 	users, teams := reviewerSlugs(slug, logins)
 	return g.do(ctx, "POST", fmt.Sprintf("/repos/%s/pulls/%d/requested_reviewers", slug, number),

@@ -39,7 +39,7 @@ type Pull struct {
 	MergeSHA *string
 	// Who opened it: OpenAs for the creating token, else the poster.
 	Author string
-	// Logins asked for a review.
+	// Logins, and teams as "org/slug", asked for a review.
 	Requested []string
 	Comments  []Comment
 	// Line comments, in review threads: a reply names the comment it
@@ -164,6 +164,11 @@ type Server struct {
 	Intercept func(r *http.Request) int
 	// Every review request received, refused or not, in order.
 	ReviewRequests []ReviewRequest
+	// Every request taken back (DELETE requested_reviewers), in order.
+	ReviewRemovals []ReviewRequest
+	// The review_requested events GitHub sent, in order: one per reviewer
+	// newly requested, none for one whose request was still pending.
+	ReviewRequestedEvents []ReviewRequestedEvent
 	// When set, review requests are refused with this status.
 	ReviewRequestStatus int
 	// A user's GitHub type ("User", "Bot") when its login does not say.
@@ -311,8 +316,54 @@ func (s *Server) Branch(branch, from, message string) string {
 type ReviewRequest struct {
 	Number int
 	Logins []string
+	// Teams asked, by slug (team_reviewers).
+	Teams []string
 	// The request's Authorization header.
 	Auth string
+}
+
+// ReviewRequestedEvent is GitHub telling a reviewer (a login, or a team's
+// "org/slug") they are asked: the timeline's event, and the webhook.
+type ReviewRequestedEvent struct {
+	Number   int
+	Reviewer string
+	At       time.Time
+}
+
+// request asks reviewer on p, as GitHub does: one already asked, whatever
+// the case, stays asked and hears nothing. The caller holds s.mu.
+func (s *Server) request(p *Pull, reviewer string) {
+	if slices.ContainsFunc(p.Requested, func(l string) bool { return strings.EqualFold(l, reviewer) }) {
+		return
+	}
+	p.Requested = append(p.Requested, reviewer)
+	s.ReviewRequestedEvents = append(s.ReviewRequestedEvents, ReviewRequestedEvent{Number: p.Number, Reviewer: reviewer,
+		At: time.Now().UTC().Truncate(time.Second)})
+}
+
+// team is a team of the repository's owner as Requested names it.
+func (s *Server) team(slug string) string {
+	owner, _, _ := strings.Cut(s.Slug, "/")
+	return owner + "/" + slug
+}
+
+// reviewRequestedEvents answers the timeline query for them.
+func (s *Server) reviewRequestedEvents(number int) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nodes := []any{}
+	for _, e := range s.ReviewRequestedEvents {
+		if e.Number != number {
+			continue
+		}
+		who := map[string]string{"login": e.Reviewer}
+		if strings.Contains(e.Reviewer, "/") {
+			who = map[string]string{"combinedSlug": e.Reviewer}
+		}
+		nodes = append(nodes, map[string]any{"createdAt": e.At.Format(time.RFC3339), "requestedReviewer": who})
+	}
+	return map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+		"timelineItems": map[string]any{"nodes": nodes}}}}}
 }
 
 // The magnitudes of the ids GitHub hands out today, so every test runs
@@ -658,7 +709,7 @@ func (s *Server) ReviewSaying(number int, login, verdict, body string) {
 func (s *Server) RequestReview(number int, login string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pulls[number].Requested = append(s.pulls[number].Requested, login)
+	s.request(s.pulls[number], login)
 }
 
 // SetChecks sets the combined status of every commit: "success", "failure",
@@ -1046,12 +1097,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+prefix+"/pulls/{n}/requested_reviewers", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Reviewers []string `json:"reviewers"`
+			Teams     []string `json:"team_reviewers"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if p := s.number(w, r); p != nil {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			s.ReviewRequests = append(s.ReviewRequests, ReviewRequest{Number: p.Number, Logins: in.Reviewers,
+			s.ReviewRequests = append(s.ReviewRequests, ReviewRequest{Number: p.Number, Logins: in.Reviewers, Teams: in.Teams,
 				Auth: r.Header.Get("Authorization")})
 			if s.ReviewRequestStatus != 0 {
 				fail(w, s.ReviewRequestStatus, "Validation Failed")
@@ -1068,12 +1120,40 @@ func (s *Server) Handler() http.Handler {
 					return
 				}
 			}
-			for _, l := range in.Reviewers {
-				if !slices.Contains(p.Requested, l) {
-					p.Requested = append(p.Requested, l)
+			for _, t := range in.Teams {
+				if s.Permissions[s.team(t)] == "none" {
+					fail(w, 422, "Reviews may only be requested from collaborators. One or more of the users or teams you specified is not a collaborator of the "+s.Slug+" repository.")
+					return
 				}
 			}
+			for _, l := range in.Reviewers {
+				s.request(p, l)
+			}
+			for _, t := range in.Teams {
+				s.request(p, s.team(t))
+			}
 			write(w, 201, s.pullJSON(p))
+		}
+	})
+	mux.HandleFunc("DELETE "+prefix+"/pulls/{n}/requested_reviewers", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Reviewers []string `json:"reviewers"`
+			Teams     []string `json:"team_reviewers"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if p := s.number(w, r); p != nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.ReviewRemovals = append(s.ReviewRemovals, ReviewRequest{Number: p.Number, Logins: in.Reviewers, Teams: in.Teams,
+				Auth: r.Header.Get("Authorization")})
+			gone := slices.Clone(in.Reviewers)
+			for _, t := range in.Teams {
+				gone = append(gone, s.team(t))
+			}
+			p.Requested = slices.DeleteFunc(p.Requested, func(l string) bool {
+				return slices.ContainsFunc(gone, func(g string) bool { return strings.EqualFold(g, l) })
+			})
+			write(w, 200, s.pullJSON(p))
 		}
 	})
 	mux.HandleFunc("POST "+prefix+"/check-runs/{id}/rerequest", func(w http.ResponseWriter, r *http.Request) {
@@ -1242,8 +1322,12 @@ func (s *Server) openPull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pullJSON(p *Pull) map[string]any {
-	requested := []any{}
+	requested, teams := []any{}, []any{}
 	for _, l := range p.Requested {
+		if _, slug, ok := strings.Cut(l, "/"); ok {
+			teams = append(teams, map[string]string{"slug": slug})
+			continue
+		}
 		requested = append(requested, map[string]string{"login": l})
 	}
 	var mergeable any = true
@@ -1279,7 +1363,7 @@ func (s *Server) pullJSON(p *Pull) map[string]any {
 		"merge_commit_sha": p.MergeSHA,
 		"head":             map[string]any{"sha": head, "ref": p.Head, "repo": map[string]string{"full_name": headRepo}},
 		"base":             map[string]any{"ref": p.Base, "repo": map[string]string{"full_name": s.Slug}},
-		"mergeable":        mergeable, "mergeable_state": state, "requested_reviewers": requested,
+		"mergeable":        mergeable, "mergeable_state": state, "requested_reviewers": requested, "requested_teams": teams,
 		"user": s.userJSON(p.Author), "labels": labelsJSON(p.Labels),
 	}
 }
@@ -1366,6 +1450,10 @@ func Graphql(servers ...*Server) http.HandlerFunc {
 			s.mu.Unlock()
 			if strings.Contains(in.Query, "totalCount") {
 				write(w, 200, s.threadsRead(in.Variables.Number))
+				return
+			}
+			if strings.Contains(in.Query, "REVIEW_REQUESTED_EVENT") {
+				write(w, 200, s.reviewRequestedEvents(in.Variables.Number))
 				return
 			}
 			if strings.Contains(in.Query, "suggestedReviewers") {

@@ -83,6 +83,6 @@ Writing agents (implementer, fixer, simplifier, conductor) can bring the base in
 - `pull_requests` lists the task's pull requests: state, head, checks, reviews, unresolved threads and people's feedback, as dude last read them.
 - `refresh_pull_requests` reads them from GitHub now. Each pull request it reads is one of the task's 60 GitHub reads an hour.
 - `reply_on_pull_request` answers a comment as dude's GitHub login. `resolve_thread` resolves a review thread once its request is done.
-- The conductor can also `request_review` (repository collaborators only), `mark_ready` a draft (only when you agreed it is ready) and `rerun_failed_checks`, and write its own section of a description dude opened (`pull_request_note`), say a benchmark's line a criterion asks for there; your own text in the description is never touched.
+- The conductor can also `request_review` (repository collaborators only; one already asked is named as such, since GitHub does not notify them again), `mark_ready` a draft (only when you agreed it is ready) and `rerun_failed_checks`, and write its own section of a description dude opened (`pull_request_note`), say a benchmark's line a criterion asks for there; your own text in the description is never touched.
 
 No agent can merge a pull request or press **Update branch**.

@@ -48,6 +48,8 @@
 
 {{- define "refusals/delivery/pr-actions/may-not-review-not-collaborators-on"}}%s may not review %s: not collaborators on it{{end}}
 
+{{- define "refusals/delivery/pr-actions/pending-reviewers-unread"}}dude could not read who is already asked to review %s#%d (%v): nobody was asked. Ask again in a moment{{end}}
+
 {{- define "refusals/delivery/pr-actions/not-review-thread"}}%s is not a review thread of %s#%d{{end}}
 
 {{- define "refusals/delivery/pr-actions/not-thread-in-your-feedback-you"}}%s is not a thread in your feedback: you resolve only those{{end}}

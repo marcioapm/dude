@@ -327,13 +327,99 @@ const maxReviewLogins = 10
 
 // PRActionDone is what GitHub did.
 type PRActionDone struct {
+	// request_review: whom GitHub was asked to notify now, and who may not
+	// review; Already: those whose request was pending, not notified.
 	Asked, Refused []string
+	Already        []AlreadyAsked
+	// GitHub's own words when it refused some of them.
+	Why string
 	// Rerun: failed checks GitHub was asked to run again; Running: those
 	// whose workflow run GitHub said was already running.
 	Rerun, Running int
 	Thread         string
 	// pull_request_note: the description as GitHub has it now.
 	Body string
+}
+
+// AlreadyAsked is a reviewer whose request was pending when they were to be
+// asked, and since when (nil when GitHub did not say).
+type AlreadyAsked struct {
+	Login   string     `json:"login"`
+	AskedAt *time.Time `json:"askedAt,omitempty"`
+}
+
+// ReviewAlreadyAsked is request_review's word on them to the agent.
+const ReviewAlreadyAsked = "alreadyAsked were not asked now: their request is still pending, no review since, and GitHub does not notify an already-asked reviewer again"
+
+// requestReview asks for the reviews and says what became of each login:
+// GitHub answers a request for a reviewer already asked as it does any
+// other, so who is pending is read first.
+func requestReview(ctx context.Context, gh *forge.GitHub, c PRActionCheck) (PRActionDone, error) {
+	var done PRActionDone
+	pending, err := gh.PendingReviewers(ctx, c.slug, c.number)
+	if err != nil {
+		return done, refusef(rPendingReviewersUnread, c.repo, c.number, err)
+	}
+	named, already := forge.SplitPending(c.logins, pending)
+	// Collaborators only: GitHub refuses a review request of anyone else,
+	// and asking first says who. It has no such read for a team: only the
+	// repository owner's can review, and the request says if one may not.
+	owner, _, _ := strings.Cut(c.slug, "/")
+	var ask []string
+	for _, l := range named {
+		org, _, team := strings.Cut(l, "/")
+		may := team && strings.EqualFold(org, owner)
+		if !team {
+			perm, err := gh.Permission(ctx, c.slug, l)
+			if err != nil {
+				return done, ghRefusal(err)
+			}
+			may = perm != "none" && perm != ""
+		}
+		if may {
+			ask = append(ask, l)
+		} else {
+			done.Refused = append(done.Refused, l)
+		}
+	}
+	if len(ask)+len(already) == 0 {
+		return done, refusef(rMayNotReviewNotCollaboratorsOn, strings.Join(done.Refused, ", "), c.slug)
+	}
+	if len(ask) > 0 {
+		asked, refused, why, err := requestEach(ctx, gh, c.slug, c.number, ask, func(context.Context) error { return nil })
+		if err != nil {
+			return done, err
+		}
+		done.Asked, done.Refused, done.Why = asked, append(done.Refused, refused...), why
+		if len(asked)+len(already) == 0 {
+			return done, refusef(rGithubDidNotDo, why)
+		}
+	}
+	if len(already) > 0 {
+		// Best effort: when they were asked is a help, not the answer.
+		at, _ := gh.ReviewRequestedAt(ctx, c.slug, c.number)
+		for _, l := range already {
+			a := AlreadyAsked{Login: l}
+			if t, ok := at[strings.ToLower(l)]; ok {
+				a.AskedAt = &t
+			}
+			done.Already = append(done.Already, a)
+		}
+	}
+	return done, nil
+}
+
+// reviewPayload is request_review's outcome, for its event and its answer.
+func (c PRActionCheck) reviewPayload(done PRActionDone) map[string]any {
+	payload := map[string]any{"action": c.action, "repo": c.repo, "number": c.number, "head": c.head,
+		"logins": db.NonNil(done.Asked), "refused": db.NonNil(done.Refused)}
+	if len(done.Already) > 0 {
+		payload["alreadyAsked"] = done.Already
+	}
+	if done.Why != "" {
+		payload["error"] = done.Why
+	}
+	return payload
 }
 
 // DoPRAction does it on GitHub, with no transaction open. A refusal of
@@ -346,25 +432,7 @@ func DoPRAction(ctx context.Context, gh *forge.GitHub, c PRActionCheck) (PRActio
 	}
 	switch c.action {
 	case ActionRequestReview:
-		// Collaborators only: GitHub refuses a review request of anyone
-		// else, and asking first says who.
-		for _, l := range c.logins {
-			perm, err := gh.Permission(ctx, c.slug, l)
-			if err != nil {
-				return done, ghRefusal(err)
-			}
-			if perm == "none" || perm == "" {
-				done.Refused = append(done.Refused, l)
-				continue
-			}
-			done.Asked = append(done.Asked, l)
-		}
-		if len(done.Asked) == 0 {
-			return done, refusef(rMayNotReviewNotCollaboratorsOn, strings.Join(done.Refused, ", "), c.slug)
-		}
-		if err := gh.RequestReviewers(ctx, c.slug, c.number, done.Asked); err != nil {
-			return done, ghRefusal(err)
-		}
+		return requestReview(ctx, gh, c)
 	case ActionResolveThread:
 		var t *forge.ReviewThread
 		var err error
@@ -456,7 +524,7 @@ func RecordPRActionTx(ctx context.Context, tx pgx.Tx, c PRActionCheck, done PRAc
 	}
 	switch c.action {
 	case ActionRequestReview:
-		payload["logins"], payload["refused"] = done.Asked, db.NonNil(done.Refused)
+		payload = c.reviewPayload(done)
 	case ActionResolveThread:
 		payload["thread"] = done.Thread
 	case ActionRerunChecks:
@@ -479,5 +547,9 @@ func RecordPRActionTx(ctx context.Context, tx pgx.Tx, c PRActionCheck, done PRAc
 	_, err := ledger.Append(ctx, tx, ledger.Event{Type: EvPullRequestAction, OrganizationID: c.ref.Org, ProjectID: c.ref.ProjectID,
 		TaskID: c.ref.TaskID, RunID: c.ref.RunID, ActorType: ledger.ActorAgent, ActorID: c.ref.RunID,
 		Source: ledger.SourceOrchestrator, CorrelationID: c.ref.TaskID, CausationID: c.answerID, Payload: payload})
+	if len(done.Already) > 0 {
+		// The agent's alone, not the record's.
+		payload["note"] = ReviewAlreadyAsked
+	}
 	return payload, err
 }

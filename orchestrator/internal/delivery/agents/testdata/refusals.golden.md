@@ -2022,3 +2022,7 @@ escalation is for a wait that re-checks the escalation you hold now: this task's
 
 a re-check wait (escalation: true) waits for all its Runs: leave wake as all
 
+## refusals/delivery/pr-actions/pending-reviewers-unread
+
+dude could not read who is already asked to review %s#%d (%v): nobody was asked. Ask again in a moment
+

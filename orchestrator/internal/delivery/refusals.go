@@ -137,6 +137,7 @@ const (
 	rInfraReadAgain                         = "the failed checks on %s#%d were run again while dude read the log: nothing was re-run. Read the head's reruns again (limits), then ask again"
 	rNoPullRequestAction                    = "no pull request action %q"
 	rMayNotReviewNotCollaboratorsOn         = "%s may not review %s: not collaborators on it"
+	rPendingReviewersUnread                 = "dude could not read who is already asked to review %s#%d (%v): nobody was asked. Ask again in a moment"
 	rNotReviewThread                        = "%s is not a review thread of %s#%d"
 	rNotThreadInYourFeedbackYou             = "%s is not a thread in your feedback: you resolve only those"
 	rGithubReRunFailedChecksOn              = "GitHub's re-run of the failed checks on %s#%d may or may not have happened (%v); this head is not run again automatically"

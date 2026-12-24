@@ -1,6 +1,6 @@
 # request_review
 
-Ask people for a review of one of your task's pull requests, on GitHub, as dude. Only the repository's collaborators: anyone else is refused and named. Refused for another task's pull request.
+Ask people for a review of one of your task's pull requests, on GitHub, as dude. Only the repository's collaborators: anyone else is refused and named. The result says who was asked now (logins), who was already asked and has not reviewed since (alreadyAsked, with when), and who was refused: GitHub does not notify an already-asked reviewer again, so nothing new started for them. Refused for another task's pull request.
 
 ```json
 {
@@ -18,7 +18,7 @@ Ask people for a review of one of your task's pull requests, on GitHub, as dude.
       "items": {
         "type": "string"
       },
-      "description": "GitHub logins to ask for a review; collaborators on the repository only"
+      "description": "GitHub logins to ask for a review, collaborators on the repository only; a team of the repository's owner as org/slug"
     }
   },
   "required": [

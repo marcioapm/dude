@@ -164,6 +164,17 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
           : system(`asked to close ${pr} with the task; GitHub did not close it`, p.error ? str(p.error) : undefined);
         return { ...line, actorId: e.actor.id };
       }
+      // An agent's request: who was asked, and who was not and why.
+      if (p.action === "request_review") {
+        const names = (v: unknown) => (Array.isArray(v) ? v : []).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
+        const [asked, already, refused] = [names(p.logins), names(p.alreadyAsked), names(p.refused)];
+        const parts = [
+          asked ? `asked ${asked} to review ${pr}` : "",
+          already ? `did not ask ${already} again: already asked to review ${pr}` : "",
+          refused ? `could not ask ${refused} to review ${pr}` : "",
+        ].filter(Boolean);
+        return parts.length ? { ...system(parts.join("; "), p.error ? str(p.error) : undefined), actorId: e.actor.id } : null;
+      }
       // The base by name, in mono where it is shown.
       const base: Words = p.base ? [{ mono: str(p.base) }] : ["its base"];
       const target = p.number ? pr : `the branch in ${str(p.repo)}`;
