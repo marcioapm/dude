@@ -162,6 +162,10 @@ type Server struct {
 	// it, without the fake's lock: it may block (a slow GitHub), or return
 	// a status to fail the request with (0 answers it as usual).
 	Intercept func(r *http.Request) int
+	// FailAfter, when set, is asked likewise, but the fake does what the
+	// request asks before it answers with the status: the work is done and
+	// its answer lost.
+	FailAfter func(r *http.Request) int
 	// Every review request received, refused or not, in order.
 	ReviewRequests []ReviewRequest
 	// Every request taken back (DELETE requested_reviewers), in order.
@@ -1248,11 +1252,18 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.logRequest(r)
 		s.mu.Lock()
-		intercept := s.Intercept
+		intercept, failAfter := s.Intercept, s.FailAfter
 		s.rateHeaders(w, "core")
 		s.mu.Unlock()
 		if intercept != nil {
 			if status := intercept(r); status != 0 {
+				fail(w, status, http.StatusText(status))
+				return
+			}
+		}
+		if failAfter != nil {
+			if status := failAfter(r); status != 0 {
+				mux.ServeHTTP(unheard{}, r)
 				fail(w, status, http.StatusText(status))
 				return
 			}
@@ -1270,6 +1281,13 @@ func tooLong(w http.ResponseWriter, body string) bool {
 	fail(w, 422, "Validation Failed: body is too long (maximum is 65536 characters)")
 	return true
 }
+
+// unheard is an answer nobody gets (FailAfter).
+type unheard struct{}
+
+func (unheard) Header() http.Header         { return http.Header{} }
+func (unheard) Write(b []byte) (int, error) { return len(b), nil }
+func (unheard) WriteHeader(int)             {}
 
 func (s *Server) openPull(w http.ResponseWriter, r *http.Request) {
 	var in struct {

@@ -367,19 +367,18 @@ func requestReview(ctx context.Context, gh *forge.GitHub, c PRActionCheck) (PRAc
 	}
 	named, already := forge.SplitPending(c.logins, pending)
 	if c.again {
-		// Checked as the new ones are: a request that could not be made
-		// again is not taken back.
+		// Checked as the new ones are: the request of one who may no longer
+		// review is not taken back.
 		named, already = append(named, already...), nil
 	}
 	// Collaborators only: GitHub refuses a review request of anyone else,
 	// and asking first says who. It has no such read for a team: only the
-	// repository owner's can review, and the request says if one may not.
-	owner, _, _ := strings.Cut(c.slug, "/")
+	// request says if one may not, and so one asked again can be lost
+	// (askAgain).
 	var ask []string
 	for _, l := range named {
-		org, _, team := strings.Cut(l, "/")
-		may := team && strings.EqualFold(org, owner)
-		if !team {
+		may := !forge.OthersTeam(c.slug, l)
+		if !strings.Contains(l, "/") {
 			perm, err := gh.Permission(ctx, c.slug, l)
 			if err != nil {
 				return done, ghRefusal(err)
@@ -398,94 +397,149 @@ func requestReview(ctx context.Context, gh *forge.GitHub, c PRActionCheck) (PRAc
 		return done, refusef(rMayNotReviewNotCollaboratorsOn, strings.Join(done.Refused, ", "), c.slug)
 	}
 	if len(ask) > 0 {
-		asked, refused, why, err := requestEach(ctx, gh, c.slug, c.number, ask, func(context.Context) error { return nil })
+		asked, not, err := requestEach(ctx, gh, c.slug, c.number, ask, func(context.Context) error { return nil })
 		if err != nil {
 			return done, err
 		}
-		done.Asked, done.Refused, done.Why = asked, append(done.Refused, refused...), why
+		done.Asked = asked
+		for _, n := range not {
+			done.Refused = append(done.Refused, n.login)
+			done.Why = n.err.Error()
+			if !invalidRequest(n.err) {
+				// GitHub is failing: no time to take a request back.
+				already, again = append(already, again...), nil
+			}
+		}
 		if len(asked)+len(again)+len(already) == 0 {
-			return done, refusef(rGithubDidNotDo, why)
+			return done, refusef(rGithubDidNotDo, done.Why)
 		}
 	}
+	done.stands(already)
 	if len(again) > 0 {
-		stand, err := askAgain(ctx, gh, c, again, &done)
-		if err != nil {
+		if err := askAgain(ctx, gh, c, again, &done); err != nil {
 			return done, err
 		}
-		already = append(already, stand...)
 	}
-	if len(already) > 0 {
+	if len(done.Already) > 0 {
 		// Best effort: when they were asked is a help, not the answer.
 		at, _ := gh.ReviewRequestedAt(ctx, c.slug, c.number)
-		for _, l := range already {
-			a := AlreadyAsked{Login: l}
-			if t, ok := at[strings.ToLower(l)]; ok {
-				a.AskedAt = &t
+		for i, a := range done.Already {
+			if t, ok := at[strings.ToLower(a.Login)]; ok {
+				done.Already[i].AskedAt = &t
 			}
-			done.Already = append(done.Already, a)
 		}
 	}
 	return done, nil
 }
 
+// stands records logins as already asked, their request left pending.
+func (d *PRActionDone) stands(logins []string) {
+	for _, l := range logins {
+		d.Already = append(d.Already, AlreadyAsked{Login: l})
+	}
+}
+
+// askAgainTimeout bounds askAgain's calls to GitHub together: the caller's
+// going away does not end them.
+var askAgainTimeout = time.Minute
+
 // askAgain takes the pending requests of logins back and makes them anew:
-// GitHub notifies a reviewer only of a new one. It returns those whose
-// request GitHub would not take back, which stands. A request taken back
-// and not made again is a Refusal, never a success, and is recorded.
-func askAgain(ctx context.Context, gh *forge.GitHub, c PRActionCheck, logins []string, done *PRActionDone) (stand []string, err error) {
+// GitHub notifies a reviewer only of a new one. One GitHub would not take
+// back stands (done.Already). One taken back and not made again, or that
+// dude cannot tell of, is a Refusal, never a success, and is recorded.
+func askAgain(ctx context.Context, gh *forge.GitHub, c PRActionCheck, logins []string, done *PRActionDone) error {
 	// Seen through though the caller goes away: between the two calls
 	// nobody is asked.
-	ctx = context.WithoutCancel(ctx)
-	refuse := func(key string, logins []string, msg, why string) error {
-		done.Why = why
-		payload := c.reviewPayload(*done)
-		payload[key] = logins
-		text := fmt.Sprintf(msg, strings.Join(logins, ", "), c.repo, c.number, why)
-		if len(done.Asked) > 0 {
-			text += ". Asked in this call: " + strings.Join(done.Asked, ", ")
-		}
-		return Refusal{Msg: text, Event: &RefusalEvent{Type: EvPullRequestAction, Payload: payload}}
-	}
-	if derr := gh.RemoveReviewers(ctx, c.slug, c.number, logins); derr != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askAgainTimeout)
+	defer cancel()
+	if err := gh.RemoveReviewers(ctx, c.slug, c.number, logins); err != nil {
 		// A failure may still have taken them back: who is pending says.
-		pending, err := gh.PendingReviewers(ctx, c.slug, c.number)
-		if err != nil {
-			return nil, refuse("requestUnknown", logins, rReviewRequestUnknown, derr.Error())
+		pending, rerr := gh.PendingReviewers(ctx, c.slug, c.number)
+		if rerr != nil {
+			return againRefusal(c, done, "requestUnknown", logins, err, againText(c, rReviewRequestUnknown, logins, err))
 		}
+		var stand []string
 		if logins, stand = forge.SplitPending(logins, pending); len(stand) > 0 {
-			done.Why = derr.Error()
+			done.stands(stand)
+			done.Why = err.Error()
 		}
 		if len(logins) == 0 {
-			return stand, nil
+			return nil
 		}
 	}
-	asked := logins
-	var gone []string
-	var why string
-	if gh.RequestReviewers(ctx, c.slug, c.number, logins) != nil {
-		// Once more, each alone: one GitHub will not ask fails them all.
-		asked = nil
-		for _, l := range logins {
-			if err := gh.RequestReviewers(ctx, c.slug, c.number, []string{l}); err != nil {
-				gone, why = append(gone, l), err.Error()
-			} else {
-				asked = append(asked, l)
-			}
-		}
+	err := gh.RequestReviewers(ctx, c.slug, c.number, logins)
+	if err != nil && !invalidRequest(err) {
+		err = gh.RequestReviewers(ctx, c.slug, c.number, logins)
 	}
-	if len(gone) > 0 {
+	asked, not, _ := splitRefused(ctx, gh, c.slug, c.number, logins, err, func(context.Context) error { return nil })
+	var left []string
+	for _, n := range not {
+		left = append(left, n.login)
+	}
+	var unread error
+	if len(left) > 0 {
 		// Likewise, a failed request may have been made.
-		if pending, err := gh.PendingReviewers(ctx, c.slug, c.number); err == nil {
-			var made []string
-			gone, made = forge.SplitPending(gone, pending)
+		var pending, made []string
+		if pending, unread = gh.PendingReviewers(ctx, c.slug, c.number); unread == nil {
+			left, made = forge.SplitPending(left, pending)
 			asked = append(asked, made...)
 		}
 	}
 	done.Again, done.Asked = asked, append(slices.Clone(done.Asked), asked...)
-	if len(gone) > 0 {
-		return nil, refuse("noLongerRequested", gone, rReviewNoLongerRequested, why)
+	if len(left) == 0 {
+		return nil
 	}
-	return stand, nil
+	last := not[len(not)-1].err
+	if unread != nil {
+		return againRefusal(c, done, "requestUnknown", left, last, againText(c, rReviewRequestUnknown, left, last))
+	}
+	// Refused is not worth another call; a failure is.
+	var text []string
+	for _, refused := range []bool{true, false} {
+		var gone []string
+		var why error
+		for _, n := range not {
+			if slices.Contains(left, n.login) && forge.Refused(n.err) == refused {
+				gone, why = append(gone, n.login), n.err
+			}
+		}
+		if len(gone) > 0 {
+			msg := rReviewNoLongerRequested
+			if refused {
+				msg = rReviewRequestNotTaken
+			}
+			text = append(text, againText(c, msg, gone, why))
+		}
+	}
+	return againRefusal(c, done, "noLongerRequested", left, last, strings.Join(text, ". "))
+}
+
+// againText is msg, a refusal of askAgain's, about logins: err is GitHub's
+// answer for them.
+func againText(c PRActionCheck, msg string, logins []string, err error) string {
+	return fmt.Sprintf(msg, strings.Join(logins, ", "), c.repo, c.number, err)
+}
+
+// againRefusal is a request taken back and not known to be made again: key
+// names logins in its event, and text, which names them, goes on to what
+// became of every other login of the call.
+func againRefusal(c PRActionCheck, done *PRActionDone, key string, logins []string, why error, text string) error {
+	done.Why = why.Error()
+	payload := c.reviewPayload(*done)
+	payload[key] = logins
+	var already []string
+	for _, a := range done.Already {
+		already = append(already, a.Login)
+	}
+	for _, of := range []struct {
+		said   string
+		logins []string
+	}{{"Asked in this call", done.Asked}, {"Refused, not asked", done.Refused}, {"Not asked again, their earlier request still pending", already}} {
+		if len(of.logins) > 0 {
+			text += ". " + of.said + ": " + strings.Join(of.logins, ", ")
+		}
+	}
+	return Refusal{Msg: text, Event: &RefusalEvent{Type: EvPullRequestAction, Payload: payload}}
 }
 
 // reviewPayload is request_review's outcome, for its event and its answer.

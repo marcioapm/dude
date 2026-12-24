@@ -315,16 +315,25 @@ func (g *GitHub) ReviewRequestedAt(ctx context.Context, slug string, number int)
 // team (one saved in the settings, from another repository) is left out,
 // rather than asking a same-named team here or failing the whole request.
 func reviewerSlugs(slug string, logins []string) (users, teams []string) {
-	owner, _, _ := strings.Cut(slug, "/")
 	users, teams = []string{}, []string{}
 	for _, l := range logins {
-		if org, team, ok := strings.Cut(l, "/"); ok {
-			if strings.EqualFold(org, owner) {
-				teams = append(teams, team)
-			}
+		if OthersTeam(slug, l) {
+			continue
+		}
+		if _, team, ok := strings.Cut(l, "/"); ok {
+			teams = append(teams, team)
 		} else {
 			users = append(users, l)
 		}
 	}
 	return users, teams
+}
+
+// OthersTeam says login is a team ("org/slug") of another owner than the
+// repository slug's, which cannot review there: RequestReviewers leaves it
+// out without a word, so who asks names it as refused.
+func OthersTeam(slug, login string) bool {
+	owner, _, _ := strings.Cut(slug, "/")
+	org, _, team := strings.Cut(login, "/")
+	return team && !strings.EqualFold(org, owner)
 }

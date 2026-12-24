@@ -254,8 +254,258 @@ func TestRequestReviewAgainSaysWhenItCannotTell(t *testing.T) {
 			return 0
 		}
 	})
-	w.refused(task, "request_review", `{"pr":"1","logins":["ana"],"again":true}`, "may no longer be requested")
+	w.refused(task, "request_review", `{"pr":"1","logins":["ana"],"again":true}`, "cannot tell whether ana is still requested")
 	if got := w.lastReviewAction(task, "requestUnknown"); got != `["ana"]` {
 		t.Errorf("recorded unknown %s", got)
+	}
+}
+
+// answering has f answer GitHub's requested_reviewers calls: method, and
+// which of that method's calls it is, from 1. 0 answers as usual.
+func (w *world) answering(f func(method string, n int64) int) {
+	var deletes, posts atomic.Int64
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = func(r *http.Request) int {
+			if !strings.HasSuffix(r.URL.Path, "/requested_reviewers") {
+				return 0
+			}
+			if r.Method == "DELETE" {
+				return f(r.Method, deletes.Add(1))
+			}
+			return f(r.Method, posts.Add(1))
+		}
+	})
+}
+
+// takenBack removes login's pending request on GitHub.
+func (w *world) takenBack(login string) {
+	p := w.gh.Pull(1)
+	w.gh.Set(func(*fakegithub.Server) {
+		p.Requested = slices.DeleteFunc(p.Requested, func(l string) bool { return l == login })
+	})
+}
+
+// reviewRefusal is what the conductor's refused call was told.
+func (w *world) reviewRefusal(task, args string) string {
+	w.t.Helper()
+	status, out := w.as(task, "request_review", args)
+	if status != 422 {
+		w.t.Fatalf("%s: %d %v, want refused", args, status, out)
+	}
+	msg, _ := out["error"].(string)
+	return msg
+}
+
+func says(t *testing.T, msg string, want ...string) {
+	t.Helper()
+	for _, s := range want {
+		if !strings.Contains(msg, s) {
+			t.Errorf("refused with %q, want it to say %q", msg, s)
+		}
+	}
+}
+
+// GitHub fails the new reviewer's request (anything but a 422): the
+// pending one is not taken back in the same call.
+func TestRequestReviewAgainTakesNothingBackWhileGitHubFails(t *testing.T) {
+	for _, status := range []int{502, 429, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			w, task := requesting(t, "ana")
+			w.answering(func(method string, _ int64) int {
+				if method == "POST" {
+					return status
+				}
+				return 0
+			})
+			out := w.must(task, "request_review", `{"pr":"1","logins":["ana","bo"],"again":true}`)
+			if already, _ := alreadyAsked(out); !slices.Equal(already, []string{"ana"}) || !slices.Equal(strs(out["refused"]), []string{"bo"}) || out["error"] == nil {
+				t.Errorf("answered %v", out)
+			}
+			if got := w.gh.Pull(1).Requested; len(w.removals()) != 0 || !slices.Equal(got, []string{"ana"}) {
+				t.Errorf("%d removals, requested on GitHub: %v", len(w.removals()), got)
+			}
+		})
+	}
+}
+
+// Every login of a call that lost one is accounted for, in what the agent
+// is told and in the event: asked, refused, and still pending.
+func TestRequestReviewAgainRefusalNamesEveryLogin(t *testing.T) {
+	for _, unread := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unread=%v", unread), func(t *testing.T) {
+			w, task := requesting(t, "ana", "cy")
+			w.gh.Set(func(s *fakegithub.Server) { s.Permissions["stranger"] = "none" })
+			var down atomic.Bool
+			w.answering(func(method string, n int64) int {
+				switch {
+				case method == "DELETE":
+					w.takenBack("ana")
+					return 502
+				case n > 1: // bo's request goes through; ana's fail.
+					down.Store(unread)
+					return 502
+				}
+				return 0
+			})
+			w.unreadable(&down)
+			msg := w.reviewRefusal(task, `{"pr":"1","logins":["ana","bo","cy","stranger"],"again":true}`)
+			key, lost := "noLongerRequested", "ana is no longer requested"
+			if unread {
+				key, lost = "requestUnknown", "cannot tell whether ana is still requested"
+			}
+			says(t, msg, lost, "Refused, not asked: stranger", "still pending: cy")
+			for path, want := range map[string]string{key: `["ana"]`, "logins": `["bo"]`, "refused": `["stranger"]`, "alreadyAsked,0,login": `"cy"`} {
+				if got := w.lastReviewAction(task, path); got != want {
+					t.Errorf("recorded %s %s, want %s", path, got, want)
+				}
+			}
+		})
+	}
+}
+
+// unreadable has GitHub fail to answer for the pull request while down.
+func (w *world) unreadable(down *atomic.Bool) {
+	w.gh.Set(func(s *fakegithub.Server) {
+		before := s.Intercept
+		s.Intercept = func(r *http.Request) int {
+			if down.Load() && r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/1") {
+				return 502
+			}
+			return before(r)
+		}
+	})
+}
+
+// The new requests fail and GitHub cannot be read after: one of them may
+// have been made, so nobody is said to be no longer requested.
+func TestRequestReviewAgainCannotTellAfterTheAddFails(t *testing.T) {
+	w, task := requesting(t, "ana")
+	var down atomic.Bool
+	w.answering(func(method string, _ int64) int {
+		if method == "POST" {
+			down.Store(true)
+			return 502
+		}
+		return 0
+	})
+	w.unreadable(&down)
+	msg := w.reviewRefusal(task, `{"pr":"1","logins":["ana"],"again":true}`)
+	says(t, msg, "cannot tell whether ana is still requested")
+	if strings.Contains(msg, "no longer requested") {
+		t.Errorf("refused with %q", msg)
+	}
+	if unknown, gone := w.lastReviewAction(task, "requestUnknown"), w.lastReviewAction(task, "noLongerRequested"); unknown != `["ana"]` || gone != "" {
+		t.Errorf("recorded unknown %s, no longer requested %s", unknown, gone)
+	}
+}
+
+// GitHub refuses the new request (a team that may no longer review): asked
+// once, and the agent is not told to call again.
+func TestRequestReviewAgainRefusedIsNotWorthRepeating(t *testing.T) {
+	w, task := requesting(t, "acme/ghosts")
+	w.gh.Set(func(s *fakegithub.Server) { s.Permissions["acme/ghosts"] = "none" })
+	msg := w.reviewRefusal(task, `{"pr":"1","logins":["acme/ghosts"],"again":true}`)
+	says(t, msg, "acme/ghosts is no longer requested", "will not take a new one", "Do not call request_review for them again")
+	if n := len(w.reviewRequests()); n != 1 {
+		t.Errorf("%d requests, want 1", n)
+	}
+}
+
+// GitHub fails the new request, not refusing it: the whole list is
+// repeated, once, and not split.
+func TestRequestReviewAgainRepeatsTheWholeListOnce(t *testing.T) {
+	w, task := requesting(t, "ana", "bo", "cy")
+	posts := w.failingReviews("POST", 99)
+	w.refused(task, "request_review", `{"pr":"1","logins":["ana","bo","cy"],"again":true}`, "ana, bo, cy is no longer requested")
+	if n := posts.Load(); n != 2 {
+		t.Errorf("%d requests, want 2", n)
+	}
+}
+
+// One of two GitHub refuses at the new request: the other is asked, and
+// the refusal says so.
+func TestRequestReviewAgainOneRefusedCostsOnlyThatOne(t *testing.T) {
+	w, task := requesting(t, "acme/ghosts", "ana")
+	w.gh.Set(func(s *fakegithub.Server) { s.Permissions["acme/ghosts"] = "none" })
+	msg := w.reviewRefusal(task, `{"pr":"1","logins":["acme/ghosts","ana"],"again":true}`)
+	says(t, msg, "acme/ghosts is no longer requested")
+	if got := w.gh.Pull(1).Requested; !slices.Equal(got, []string{"ana"}) {
+		t.Errorf("requested on GitHub: %v", got)
+	}
+	if again, gone := w.lastReviewAction(task, "askedAgain"), w.lastReviewAction(task, "noLongerRequested"); again != `["ana"]` || gone != `["acme/ghosts"]` {
+		t.Errorf("recorded asked again %s, no longer requested %s", again, gone)
+	}
+}
+
+// Whom the call did ask is named in a refusal over another.
+func TestRequestReviewAgainRefusalNamesWhoWasAsked(t *testing.T) {
+	w, task := requesting(t, "ana")
+	w.answering(func(method string, n int64) int {
+		if method == "POST" && n > 1 {
+			return 502
+		}
+		return 0
+	})
+	says(t, w.reviewRefusal(task, `{"pr":"1","logins":["ana","bo"],"again":true}`), "ana is no longer requested", "Asked in this call: bo")
+}
+
+// GitHub makes the request and still answers 502, twice: the reviewer is
+// pending, so they were asked.
+func TestRequestReviewAgainMadeThoughGitHubAnswered502(t *testing.T) {
+	w, task := requesting(t, "ana")
+	var posts atomic.Int64
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.FailAfter = func(r *http.Request) int {
+			if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/requested_reviewers") {
+				posts.Add(1)
+				return 502
+			}
+			return 0
+		}
+	})
+	out := w.must(task, "request_review", `{"pr":"1","logins":["ana"],"again":true}`)
+	if !slices.Equal(strs(out["askedAgain"]), []string{"ana"}) || out["error"] != nil || posts.Load() != 2 {
+		t.Errorf("answered %v after %d requests", out, posts.Load())
+	}
+	if got := w.notified(); !slices.Equal(got, []string{"ana", "ana"}) {
+		t.Errorf("GitHub told %v", got)
+	}
+}
+
+// GitHub fails the withdrawal having taken back one of two: that one is
+// asked again, the other's request stands; and likewise when the new
+// request fails.
+func TestRequestReviewAgainWhenHalfWasTakenBack(t *testing.T) {
+	for _, adds := range []bool{true, false} {
+		t.Run(fmt.Sprintf("adds=%v", adds), func(t *testing.T) {
+			w, task := requesting(t, "ana", "bo")
+			w.answering(func(method string, _ int64) int {
+				if method == "DELETE" {
+					w.takenBack("ana")
+					return 502
+				}
+				if !adds {
+					return 502
+				}
+				return 0
+			})
+			const args = `{"pr":"1","logins":["ana","bo"],"again":true}`
+			want := []string{"bo"}
+			if adds {
+				out := w.must(task, "request_review", args)
+				if already, _ := alreadyAsked(out); !slices.Equal(strs(out["askedAgain"]), []string{"ana"}) || !slices.Equal(already, []string{"bo"}) {
+					t.Errorf("answered %v", out)
+				}
+				want = []string{"bo", "ana"}
+			} else {
+				says(t, w.reviewRefusal(task, args), "ana is no longer requested", "still pending: bo")
+			}
+			if got := w.gh.Pull(1).Requested; !slices.Equal(got, want) {
+				t.Errorf("requested on GitHub: %v, want %v", got, want)
+			}
+			if got := w.lastReviewAction(task, "alreadyAsked,0,login"); got != `"bo"` {
+				t.Errorf("recorded already asked %s", got)
+			}
+		})
 	}
 }
