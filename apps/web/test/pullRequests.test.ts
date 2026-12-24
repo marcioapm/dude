@@ -136,6 +136,13 @@ describe("activity", () => {
     expect(line({ logins: [], refused: [], requestUnknown: ["ana"] })?.text).toBe("could not tell whether ana is still asked to review #41");
   });
 
+  test("a person asking for reviews, one of them asked already", () => {
+    expect(pullRequestActivity(event("pull_request.action", { action: "reviewers", logins: ["bo"], alreadyAsked: [{ login: "ana" }] }, "per_ana"), false))
+      .toMatchObject({ actorId: "per_ana", text: "asked bo to review #41; did not ask ana again: already asked to review #41" });
+    expect(pullRequestActivity(event("pull_request.action", { action: "reviewers", logins: ["ana", "bo"] }, "per_ana"), false)?.text)
+      .toBe("asked ana and bo to review #41");
+  });
+
   test("a change dude opened no pull request for, past a close a person went on without, is dude's line", () => {
     const text = "opened no pull request for the fix's change in web: #41 there was closed, and a person chose to go on without it";
     const line = pullRequestActivity(event("pull_request.action", { action: "not-opened", head: "abc" }), false);

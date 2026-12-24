@@ -392,10 +392,29 @@ func (s *Server) pullRequestAction(w http.ResponseWriter, r *http.Request, org s
 		if len(body.Logins) == 0 {
 			return fail(http.StatusBadRequest, "bad_request", "logins: whom to ask for a review")
 		}
-		if err := gh.RequestReviewers(r.Context(), slug, pr.Number, body.Logins); err != nil {
-			return forgeRefusal(err, "GitHub would not request the review")
+		// GitHub takes a request for someone already asked and tells them
+		// nothing: they are named apart, not as asked.
+		pending, err := gh.PendingReviewers(r.Context(), slug, pr.Number)
+		if err != nil {
+			if err := forgeFailure(err, "Reading who is already asked"); err != nil {
+				return err
+			}
+			return forgeRefusal(err, "GitHub would not say who is already asked")
 		}
-		out["logins"] = body.Logins
+		ask, already := forge.SplitPending(body.Logins, pending)
+		if len(ask) > 0 {
+			if err := gh.RequestReviewers(r.Context(), slug, pr.Number, ask); err != nil {
+				return forgeRefusal(err, "GitHub would not request the review")
+			}
+		}
+		out["logins"] = db.NonNil(ask)
+		if len(already) > 0 {
+			named := []delivery.AlreadyAsked{}
+			for _, l := range already {
+				named = append(named, delivery.AlreadyAsked{Login: l})
+			}
+			out["alreadyAsked"] = named
+		}
 	}
 	// Who did it, for the task's activity: GitHub will say only that it
 	// happened, as the token's owner.

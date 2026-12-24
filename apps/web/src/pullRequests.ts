@@ -164,8 +164,8 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
           : system(`asked to close ${pr} with the task; GitHub did not close it`, p.error ? str(p.error) : undefined);
         return { ...line, actorId: e.actor.id };
       }
-      // An agent's request: who was asked, and who was not and why.
-      if (p.action === "request_review") {
+      // An agent's request, or a person's: who was asked, and who was not and why.
+      if (p.action === "request_review" || p.action === "reviewers") {
         const names = (v: unknown) => (Array.isArray(v) ? v : []).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
         const again = names(p.askedAgain);
         const asked = names(Array.isArray(p.logins) && Array.isArray(p.askedAgain)
@@ -192,7 +192,6 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
         merge: [`merged ${pr}${p.method ? ` (${str(p.method)})` : ""}`],
         "update-branch": [`updated ${pr}'s branch`],
         "rerun-failed": [`re-ran ${plural(Number(p.rerun ?? 0), "failed check")} on ${pr}`],
-        reviewers: [`asked ${Array.isArray(p.logins) ? (p.logins as string[]).join(" and ") : "someone"} to review ${pr}`],
         "resolve-conflicts": [p.status === "queued" ? `queued conflict resolution for ${pr}; the next capable writer will integrate the base` : `asked dude to resolve the conflicts on ${pr}`],
         "base-sync-writing": [`writer ${str(p.runId)} is integrating `, ...base, ` in ${str(p.repo)}; the merge is reviewed like any other fix`],
         "merge-base": ["merged ", ...base, ` into ${target} on GitHub; tested again if it touched the task's files`],

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -242,7 +243,7 @@ func TestPullRequestActionsOnAMergedPullRequestRefuseANonOwnerFirst(t *testing.T
 func TestPullRequestActionsAllowTheOwnerAndAnAdmin(t *testing.T) {
 	w := newPRActionWorld(t)
 	for i, person := range []string{"per_owner", "per_admin"} {
-		if code, errCode, msg := w.act(person, "reviewers", `{"logins":["cy"]}`); code != http.StatusOK {
+		if code, errCode, msg := w.act(person, "reviewers", fmt.Sprintf(`{"logins":["cy%d"]}`, i)); code != http.StatusOK {
 			t.Fatalf("%s: %d %s %s", person, code, errCode, msg)
 		}
 		if asked := w.githubActed("reviewers"); asked != i+1 {
@@ -388,5 +389,49 @@ func TestUpdateBranchRefusedIsNotRetried(t *testing.T) {
 		"GitHub would not update the branch: merge conflict between base and head")
 	if n := w.githubActed("update-branch"); n != 1 {
 		t.Errorf("GitHub asked %d times, want 1", n)
+	}
+}
+
+// A person asking someone whose request is still pending, whatever the
+// case: GitHub would do nothing, so the answer and the record name them as
+// already asked, and only the new one is asked.
+func TestAPersonsReviewRequestSaysWhoWasAlreadyAsked(t *testing.T) {
+	w := newPRActionWorld(t)
+	w.gh.RequestReview(1, "cy")
+	if code, errCode, msg := w.act("per_owner", "reviewers", `{"logins":["CY","ana"]}`); code != http.StatusOK {
+		t.Fatalf("%d %s %s", code, errCode, msg)
+	}
+	var logins, already string
+	if err := w.owner.QueryRow(context.Background(), `SELECT payload->>'logins', COALESCE(payload->>'alreadyAsked', '') FROM events
+		WHERE task_id = 'task_pr' AND event_type = 'pull_request.action'`).Scan(&logins, &already); err != nil {
+		t.Fatal(err)
+	}
+	if logins != `["ana"]` || already != `[{"login": "cy"}]` {
+		t.Errorf("recorded asked %s, already asked %s", logins, already)
+	}
+	if code, _, _ := w.act("per_owner", "reviewers", `{"logins":["cy"]}`); code != http.StatusOK {
+		t.Errorf("only cy: %d", code)
+	}
+	if n := w.githubActed("reviewers"); n != 1 {
+		t.Errorf("GitHub was asked %d times, want once, for ana", n)
+	}
+}
+
+// Who is pending cannot be read: nobody is asked, and nothing is recorded.
+func TestAPersonsReviewRequestFailsWhenPendingCannotBeRead(t *testing.T) {
+	w := newPRActionWorld(t)
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = func(r *http.Request) int {
+			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/1") {
+				return http.StatusBadGateway
+			}
+			return 0
+		}
+	})
+	if code, errCode, _ := w.act("per_owner", "reviewers", `{"logins":["ana"]}`); code != http.StatusBadGateway || errCode != "github_unavailable" {
+		t.Errorf("%d %s, want 502 github_unavailable", code, errCode)
+	}
+	if n := w.githubActed("reviewers") + w.actions(); n != 0 {
+		t.Errorf("%d requests and records", n)
 	}
 }
