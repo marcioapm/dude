@@ -129,6 +129,11 @@ describe("activity", () => {
       .toBe("did not ask ana again: already asked to review #41");
     expect(line({ logins: ["bo"], refused: ["cy"], alreadyAsked: [{ login: "ana" }], error: "github 422" }))
       .toMatchObject({ text: "asked bo to review #41; did not ask ana again: already asked to review #41; could not ask cy to review #41", quote: "github 422" });
+    expect(line({ logins: ["bo", "ana"], askedAgain: ["ana"], refused: [] })?.text)
+      .toBe("asked bo to review #41; asked ana to review #41 again, withdrawing the pending request first");
+    expect(line({ logins: [], refused: [], noLongerRequested: ["ana"], error: "github 502" }))
+      .toMatchObject({ text: "withdrew the request for ana to review #41 and could not make it again: no longer requested", quote: "github 502" });
+    expect(line({ logins: [], refused: [], requestUnknown: ["ana"] })?.text).toBe("could not tell whether ana is still asked to review #41");
   });
 
   test("a change dude opened no pull request for, past a close a person went on without, is dude's line", () => {

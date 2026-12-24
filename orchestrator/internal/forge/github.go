@@ -1772,6 +1772,14 @@ func (g *GitHub) RequestReviewers(ctx context.Context, slug string, number int, 
 		map[string]any{"reviewers": users, "team_reviewers": teams}, nil)
 }
 
+// RemoveReviewers takes back pending review requests, named as for
+// RequestReviewers.
+func (g *GitHub) RemoveReviewers(ctx context.Context, slug string, number int, logins []string) error {
+	users, teams := reviewerSlugs(slug, logins)
+	return g.do(ctx, "DELETE", fmt.Sprintf("/repos/%s/pulls/%d/requested_reviewers", slug, number),
+		map[string]any{"reviewers": users, "team_reviewers": teams}, nil)
+}
+
 // truncate keeps the end of a log, where the failure usually is.
 func truncate(s string, limit int) string {
 	if limit <= 0 || len(s) <= limit {

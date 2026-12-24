@@ -167,9 +167,16 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
       // An agent's request: who was asked, and who was not and why.
       if (p.action === "request_review") {
         const names = (v: unknown) => (Array.isArray(v) ? v : []).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
-        const [asked, already, refused] = [names(p.logins), names(p.alreadyAsked), names(p.refused)];
+        const again = names(p.askedAgain);
+        const asked = names(Array.isArray(p.logins) && Array.isArray(p.askedAgain)
+          ? p.logins.filter((l) => !(p.askedAgain as unknown[]).includes(l)) : p.logins);
+        const [already, refused] = [names(p.alreadyAsked), names(p.refused)];
+        const [gone, unknown] = [names(p.noLongerRequested), names(p.requestUnknown)];
         const parts = [
           asked ? `asked ${asked} to review ${pr}` : "",
+          again ? `asked ${again} to review ${pr} again, withdrawing the pending request first` : "",
+          gone ? `withdrew the request for ${gone} to review ${pr} and could not make it again: no longer requested` : "",
+          unknown ? `could not tell whether ${unknown} is still asked to review ${pr}` : "",
           already ? `did not ask ${already} again: already asked to review ${pr}` : "",
           refused ? `could not ask ${refused} to review ${pr}` : "",
         ].filter(Boolean);
