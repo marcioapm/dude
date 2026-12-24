@@ -401,13 +401,27 @@ func (s *Server) pullRequestAction(w http.ResponseWriter, r *http.Request, org s
 			}
 			return forgeRefusal(err, "GitHub would not say who is already asked")
 		}
-		ask, already := forge.SplitPending(body.Logins, pending)
+		var refused, may []string
+		for _, l := range body.Logins {
+			if forge.OthersTeam(slug, l) {
+				refused = append(refused, l)
+			} else {
+				may = append(may, l)
+			}
+		}
+		if len(may) == 0 {
+			return fail(http.StatusConflict, "github_refused", "%s may not review %s: another owner's team", strings.Join(refused, ", "), slug)
+		}
+		ask, already := forge.SplitPending(may, pending)
 		if len(ask) > 0 {
 			if err := gh.RequestReviewers(r.Context(), slug, pr.Number, ask); err != nil {
 				return forgeRefusal(err, "GitHub would not request the review")
 			}
 		}
 		out["logins"] = db.NonNil(ask)
+		if len(refused) > 0 {
+			out["refused"] = refused
+		}
 		if len(already) > 0 {
 			named := []delivery.AlreadyAsked{}
 			for _, l := range already {

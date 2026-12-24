@@ -435,3 +435,27 @@ func TestAPersonsReviewRequestFailsWhenPendingCannotBeRead(t *testing.T) {
 		t.Errorf("%d requests and records", n)
 	}
 }
+
+// Another owner's team cannot review here, and GitHub is not even asked:
+// it is named as refused, never as asked; alone, the request is refused.
+func TestAPersonsReviewRequestRefusesAnotherOwnersTeam(t *testing.T) {
+	w := newPRActionWorld(t)
+	if code, errCode, msg := w.act("per_owner", "reviewers", `{"logins":["other/platform","ana"]}`); code != http.StatusOK {
+		t.Fatalf("%d %s %s", code, errCode, msg)
+	}
+	var logins, refused string
+	if err := w.owner.QueryRow(context.Background(), `SELECT payload->>'logins', COALESCE(payload->>'refused', '') FROM events
+		WHERE task_id = 'task_pr' AND event_type = 'pull_request.action'`).Scan(&logins, &refused); err != nil {
+		t.Fatal(err)
+	}
+	if logins != `["ana"]` || refused != `["other/platform"]` {
+		t.Errorf("recorded asked %s, refused %s", logins, refused)
+	}
+	if code, errCode, msg := w.act("per_owner", "reviewers", `{"logins":["other/platform"]}`); code != http.StatusConflict ||
+		errCode != "github_refused" || !strings.Contains(msg, "other/platform may not review acme/repo") {
+		t.Errorf("alone: %d %s %q", code, errCode, msg)
+	}
+	if n, acts := w.githubActed("reviewers"), w.actions(); n != 1 || acts != 1 {
+		t.Errorf("GitHub was asked %d times, %d recorded, want once, for ana", n, acts)
+	}
+}
