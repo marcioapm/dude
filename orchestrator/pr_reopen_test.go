@@ -678,6 +678,33 @@ func TestARefusalThatStaysEndsOnTheRecordedClose(t *testing.T) {
 
 // An approval first read by the sync that reads the close, or given while
 // closed: the conductor is told of it once, after the reopen.
+func TestAnApprovalWithTheCloseIsToldOnceAfterTheReopen(t *testing.T) {
+	w, task := conductedWait(t)
+	w.gh.Review(1, "bob", "APPROVED")
+	w.syncs(2)
+	if n := w.approvalWakes(task); n != 1 {
+		t.Fatalf("told %d times of the approval before the close", n)
+	}
+	w.gh.Review(1, "alice", "APPROVED")
+	w.gh.Close(1)
+	w.closedFor(task)
+	if n := w.approvalWakes(task); n != 1 {
+		t.Fatalf("told %d times within the grace, want bob's alone", n)
+	}
+	w.reopened(task)
+	w.syncs(3)
+	if n := w.approvalWakes(task); n != 2 {
+		t.Errorf("told %d times after the reopen, want bob's and alice's once each", n)
+	}
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.reviewed'
+		AND payload->'reviews' @> '[{"login":"alice"}]'`, task); n != 1 {
+		t.Errorf("alice's approval is in the activity %d times, want 1", n)
+	}
+	if n := w.count(`SELECT count(*) FROM pull_requests WHERE task_id = $1 AND reviews_json::text LIKE '%untold%'`, task); n != 0 {
+		t.Error("the approval is still stored as untold")
+	}
+}
+
 // Reopened and merged within the grace, read while the delivery's step still
 // sleeps: the fixer's push stays held until the step wakes and stops it.
 func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {

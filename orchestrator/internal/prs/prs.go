@@ -557,6 +557,14 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 				return err
 			}
 		}
+		if undecided && len(approvals) > 0 {
+			// Told to nobody while it may yet be reopened, and recorded
+			// above: stored as untold, they are new to the reopen's sync.
+			untold, _ := json.Marshal(untoldApprovals(status.Reviews, approvals))
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET reviews_json = $2::jsonb WHERE id = $1`, pr.ID, untold); err != nil {
+				return err
+			}
+		}
 		// Its end is the conductor's to close out, recorded here with the
 		// end itself: the workflow may be waiting on something else (a
 		// person's decision on a sibling closed), and hear of it never. A
@@ -942,6 +950,22 @@ func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []by
 		return nil, err
 	}
 	return slices.DeleteFunc(out, func(r forge.Review) bool { return strings.EqualFold(r.Login, self) }), nil
+}
+
+// untoldHead stands for the head of a stored approval nobody was told of: no
+// commit, so newApprovals finds the approval new when it is read again, and
+// newReviews, which the activity is written from, does not.
+const untoldHead = "untold"
+
+// untoldApprovals is reviews with each of approvals at untoldHead.
+func untoldApprovals(reviews, approvals []forge.Review) []forge.Review {
+	out := slices.Clone(reviews)
+	for i := range out {
+		if slices.ContainsFunc(approvals, func(a forge.Review) bool { return a.Login == out[i].Login }) {
+			out[i].Head = untoldHead
+		}
+	}
+	return out
 }
 
 // newReviews: the reviewers whose word changed since the last sync, for
