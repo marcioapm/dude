@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -17,7 +18,7 @@ import (
 // step it is at once a pull request exists. Every step that parks while the
 // delivery has one also waits on pr.ended (awaitEnded), and a step woken by
 // it first ends the loop when the recorded states say it is over (endable).
-// awaitPullRequest reads the end from pr.feedback.
+// awaitPullRequest is not wrapped: it reads the end itself, from either.
 //
 // Closed is not yet over: people close and reopen a pull request within
 // moments, to run its checks again. With every one closed and none merged,
@@ -82,24 +83,39 @@ func CloseUndecidedTx(ctx context.Context, tx pgx.Tx, workflowRunID string) (und
 	return undecided, err
 }
 
-// closeHeld (SQL, over workflow_runs w) is closeUndecided with the close's
-// signal still unread, as the grace keeps it: what waits for the delivery to
-// decide waits only while something will have it decide. With no signal
-// coming (lost with a crash), a held fixer would never finish and the
-// delivery would wait on it for good.
-const closeHeld = `(` + closeUndecided + ` AND EXISTS (SELECT 1 FROM workflow_signals s
-	WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL
-	  AND (s.name = '` + SignalPullRequestEnded + `' OR s.name = '` + SignalPRFeedback + `' AND s.payload->>'kind' = 'terminal')))`
+// endUnread (SQL, over workflow_runs w): pr.ended is in the delivery's
+// inbox, as the grace keeps it. What waits for the delivery to decide waits
+// only while this will have it decide: with no signal coming (lost with a
+// crash), a held fixer would never finish and the delivery would wait on it
+// for good. Not the terminal pr.feedback sent with it: only awaitPullRequest
+// reads that one, and a delivery gone on to other work never does.
+const endUnread = `EXISTS (SELECT 1 FROM workflow_signals s
+	WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL AND s.name = '` + SignalPullRequestEnded + `')`
+
+// closeHeld (SQL, over workflow_runs w) is closeUndecided, endUnread.
+const closeHeld = `(` + closeUndecided + ` AND ` + endUnread + `)`
+
+// pushHeld (SQL, over workflow_runs w): none of the delivery's pull requests
+// is open and it has yet to read so. Merged ones count: reopened and merged
+// within the grace, the writer is stopped only once the delivery's step,
+// asleep for the grace, wakes.
+const pushHeld = `(w.status IN ('running', 'waiting') AND ` + endUnread + `
+	AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id)
+	AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id
+		AND p.state IN ('open', 'draft')))`
 
 // closeHeldOn (SQL, over pull_requests pr) is closeHeld of the delivery pr is of.
 const closeHeldOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
 	AND w.state->'pullRequestIds' ? pr.id AND ` + closeHeld + `)`
 
 // HoldsPushTx says nothing may be pushed to the task's branch for now: its
-// delivery has yet to decide on its pull requests' close (closeHeld).
+// delivery has yet to decide on its pull requests' end (pushHeld). Released
+// by a reopen or as the delivery reads the end, so nothing that comes before
+// that reading may wait for what this holds: a step's wait for a writer is
+// a writerWait, and a publish is held before it is moving (ErrPublishHeld).
 func HoldsPushTx(ctx context.Context, tx pgx.Tx, taskID string) (held bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = $1 AND w.workflow_type = $2
-		AND `+closeHeld+`)`, taskID, WorkflowType).Scan(&held)
+		AND `+pushHeld+`)`, taskID, WorkflowType).Scan(&held)
 	return held, err
 }
 
@@ -108,7 +124,11 @@ func HoldsPushTx(ctx context.Context, tx pgx.Tx, taskID string) (held bool, err 
 func (w *steps) endable(step workflow.Step) workflow.Step {
 	return func(ctx context.Context, sc workflow.StepContext) (workflow.Result, error) {
 		if !prEnded(sc) {
-			return step(ctx, sc)
+			res, err := step(ctx, sc)
+			if errors.As(err, new(writerWait)) {
+				return w.endedForWriter(ctx, sc, res, err)
+			}
+			return res, err
 		}
 		st, err := load(sc)
 		if err != nil {
@@ -137,6 +157,36 @@ func (w *steps) endable(step workflow.Step) workflow.Step {
 		}
 		return step(ctx, sc)
 	}
+}
+
+// writerWait is a step's Wait for a live writer of the task branch. A step
+// a plain transition reached awaits no signal, so it never sees pr.ended,
+// which is what the writer's held push waits on (pushHeld).
+type writerWait struct{ workflow.Wait }
+
+func (e writerWait) Unwrap() error { return e.Wait }
+
+// endedForWriter goes on from a step's writerWait: with the writer's push
+// held, the delivery ends here (endedBeforeOpening) as it would the next
+// time it parked, for neither would ever go on.
+func (w *steps) endedForWriter(ctx context.Context, sc workflow.StepContext, res workflow.Result, wait error) (workflow.Result, error) {
+	st, err := load(sc)
+	if err != nil {
+		return workflow.Result{}, err
+	}
+	var held bool
+	if err := w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) (err error) {
+		held, err = HoldsPushTx(ctx, tx, st.TaskID)
+		return err
+	}); err != nil {
+		return workflow.Result{}, err
+	}
+	if held {
+		if end, ended, err := w.endedBeforeOpening(ctx, sc, st); ended || err != nil {
+			return end, err
+		}
+	}
+	return res, wait
 }
 
 // prEnded says whether the signals carry pr.ended.

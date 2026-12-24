@@ -363,12 +363,17 @@ func (s *Syncer) eventsRead(ctx context.Context, p publishRow, after int64) {
 // measurePublish checks a pushed publish against the task branch — each
 // pushed commit descends from its head, something was committed, and it
 // is within the project's limit — then reserves it with its moves, and
-// moves. Refused, with nothing moved, when any check fails or its
+// moves. It stays pushed, not reserved, while its pull request is closed
+// and may be reopened in a moment (delivery.ErrPublishHeld). Refused, with nothing moved, when any check fails or its
 // conductor or task can no longer publish.
 func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 	var target delivery.PublishTarget
 	var repos []delivery.Repository
+	var held bool
 	if err := s.DB.InOrg(ctx, p.Org, func(tx pgx.Tx) (err error) {
+		if held, err = delivery.HoldsPushTx(ctx, tx, p.TaskID); err != nil {
+			return err
+		}
 		if target, err = delivery.LoadPublishTarget(ctx, tx, p.of()); err != nil {
 			return err
 		}
@@ -379,6 +384,11 @@ func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 	}
 	if target.Refused != "" {
 		return s.refusePublish(ctx, p, target.Refused)
+	}
+	if held {
+		// ReservePublishTx would say so: GitHub is not asked meanwhile.
+		s.publishAt(ctx, p, askedEvery, false)
+		return nil
 	}
 	if !target.Settled {
 		// A step of the delivery is running: its heads may move.
@@ -493,6 +503,9 @@ func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 		return err
 	})
 	switch {
+	case errors.Is(err, delivery.ErrPublishHeld):
+		s.publishAt(ctx, p, askedEvery, false)
+		return nil
 	case errors.Is(err, delivery.ErrNotReserved):
 		// Measured against what is no longer the task's: again.
 		s.publishAt(ctx, p, time.Second, false)
@@ -592,20 +605,11 @@ func (s *Syncer) carryMove(ctx context.Context, p publishRow) error {
 	}
 	if len(pending) > 0 {
 		var why string
-		var held bool
 		if err := s.DB.InOrg(ctx, p.Org, func(tx pgx.Tx) (err error) {
-			if held, err = delivery.HoldsPushTx(ctx, tx, p.TaskID); err != nil || held {
-				return err
-			}
 			why, err = delivery.RecheckMovingTx(ctx, tx, p.of())
 			return err
 		}); err != nil {
 			return err
-		}
-		if held {
-			// Its pull request may be reopened in a moment, as finish waits.
-			s.publishAt(ctx, p, askedEvery, false)
-			return nil
 		}
 		for _, name := range pending {
 			m := p.Moves[name]

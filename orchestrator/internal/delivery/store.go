@@ -329,7 +329,7 @@ func createPhaseRunTx(ctx context.Context, tx pgx.Tx, org string, in PhaseRun) (
 				return "", err
 			}
 			if childWriter {
-				return "", workflow.Wait{After: time.Second, Why: "the child writer is working on this task"}
+				return "", writerWait{workflow.Wait{After: time.Second, Why: "the child writer is working on this task"}}
 			}
 		}
 	}

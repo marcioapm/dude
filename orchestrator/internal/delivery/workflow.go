@@ -633,7 +633,7 @@ func Workflow(s *Store, forges Forges) *workflow.Definition {
 		},
 	}
 	// A pull request's end reaches every step but the pull request wait,
-	// which reads it from pr.feedback. It is honoured before a legacy
+	// which reads it itself. It is honoured before a legacy
 	// row's conversion (endable outside legacy): a conversion that moves
 	// the row consumes the signals that woke it, pr.ended among them.
 	for name, step := range def.Steps {
@@ -2186,7 +2186,7 @@ func (w *steps) awaitPullRequest(ctx context.Context, sc workflow.StepContext) (
 	// consumed together, so one PR merging must not drop feedback on another
 	// that arrived with it.
 	var actionable []forge.ActionableFeedback
-	ended, readiness := false, false
+	ended, readiness := prEnded(sc), false
 	var stop *forge.Signal // a conflict, or CI stuck: a person's to see to
 	// A conflict another stop takes the place of waits its turn.
 	stopAt := func(next *forge.Signal) {
@@ -2404,6 +2404,11 @@ func (w *steps) prFix(ctx context.Context, sc workflow.StepContext) (workflow.Re
 	if err != nil {
 		return workflow.Result{}, err
 	}
+	// A plain transition leads here, so pr.ended is not among its signals:
+	// closed, the fix would wait below for a writer held until this ends.
+	if res, ended, err := w.closedBeforeOpening(ctx, sc, st); ended || err != nil {
+		return res, err
+	}
 	if res, diverted, err := w.reviewFirst(ctx, sc, st); diverted || err != nil {
 		return res, err
 	}
@@ -2427,7 +2432,7 @@ func (w *steps) prFix(ctx context.Context, sc workflow.StepContext) (workflow.Re
 					return err
 				}
 				if writer {
-					return workflow.Wait{After: time.Second, Why: "integration waits for the current writer"}
+					return writerWait{workflow.Wait{After: time.Second, Why: "integration waits for the current writer"}}
 				}
 				return nil
 			}); err != nil {

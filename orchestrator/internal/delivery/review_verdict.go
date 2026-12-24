@@ -1234,7 +1234,7 @@ func incompleteFindingsTx(ctx context.Context, tx pgx.Tx, st *State, repo, head 
 // due at the head GitHub shows; everything else is context for the next
 // round (PR 5), and wakes nobody here.
 func (w *steps) awaitReviewOnly(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, error) {
-	ended, rerun, recheck, checks := false, false, false, false
+	ended, rerun, recheck, checks := prEnded(sc), false, false, false
 	for _, sig := range sc.Signals {
 		if sig.Name != SignalPRFeedback {
 			continue

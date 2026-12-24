@@ -363,13 +363,7 @@ func TestAConductorsPublishWaitsOutTheCloseGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := e.publish()
-	e.until("the publish ready to move", func() bool {
-		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND status IN ('moving', 'published')`, id) == 1
-	})
-	for range 5 {
-		mustExec(t, e.owner, `UPDATE conductor_publishes SET next_attempt_at = now() WHERE id = $1`, id)
-		e.pump()
-	}
+	e.heldPushed(id)
 	if got := e.gh.SHA(e.branch); got != head {
 		t.Fatalf("the task branch moved to %s for a closed pull request", got)
 	}
@@ -429,3 +423,228 @@ func TestAConductorsWaitIsNotEndedWithinTheCloseGrace(t *testing.T) {
 		})
 	}
 }
+
+// heldPushed waits for lux's push of the publish, then carries it on several
+// times: it stays pushed, never reserved, and GitHub is not asked to compare.
+func (e *editing) heldPushed(id string) {
+	e.t.Helper()
+	e.until("the publish pushed", func() bool {
+		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND status NOT IN ('requested', 'asked')`, id) == 1
+	})
+	before := e.compares()
+	for range 5 {
+		mustExec(e.t, e.owner, `UPDATE conductor_publishes SET next_attempt_at = now() WHERE id = $1`, id)
+		e.pump()
+	}
+	if s := e.str(`SELECT status FROM conductor_publishes WHERE id = $1`, id); s != delivery.PublishPushed {
+		e.t.Fatalf("the held publish is %s, want pushed", s)
+	}
+	if n := e.compares() - before; n != 0 {
+		e.t.Errorf("GitHub was asked to compare %d times for a held publish", n)
+	}
+}
+
+func (w *world) compares() int {
+	n := 0
+	for _, r := range w.gh.Requests() {
+		if strings.Contains(r, "/compare/") {
+			n++
+		}
+	}
+	return n
+}
+
+// heldPublish is a conductor's publish held by the close of the pull request
+// it is for, whose head is reviewed; the task branch's head before it.
+func heldPublish(t *testing.T) (e *editing, id, before string) {
+	t.Helper()
+	e = conductedDirect(t)
+	e.current()
+	e.commit(map[string]string{"README.md": "# target\n\nthe conductor's fix\n"})
+	before = e.gh.SHA(e.branch)
+	e.gh.Close(1)
+	e.closedFor(e.task)
+	id = e.publish()
+	e.heldPushed(id)
+	return e, id, before
+}
+
+func TestAHeldPublishIsPublishedAfterTheReopen(t *testing.T) {
+	e, id, before := heldPublish(t)
+	e.reopened(e.task)
+	mustExec(t, e.owner, `UPDATE conductor_publishes SET next_attempt_at = now() WHERE id = $1`, id)
+	if status, why := e.published(id); status != delivery.PublishPublished {
+		t.Fatalf("reopened, the publish is %s: %s", status, why)
+	}
+	if e.gh.SHA(e.branch) == before {
+		t.Error("the task branch did not move")
+	}
+}
+
+func TestAHeldPublishIsRefusedWhenThePullRequestStaysClosed(t *testing.T) {
+	e, id, before := heldPublish(t)
+	e.closeGraceOver(e.task)
+	e.until("the task to end", func() bool { return e.taskStatus(e.task) == "aborted" })
+	mustExec(t, e.owner, `UPDATE conductor_publishes SET next_attempt_at = now() WHERE id = $1 AND status = 'pushed'`, id)
+	if status, _ := e.published(id); status != delivery.PublishRefused || e.gh.SHA(e.branch) != before {
+		t.Errorf("the publish is %s, the task branch at %s, want refused at %s", status, e.gh.SHA(e.branch), before)
+	}
+	e.assertEnded(e.task, "aborted")
+}
+
+// A person's Close and Stop are not held up by a held publish.
+func TestAPersonEndsATaskWithAHeldPublishAtOnce(t *testing.T) {
+	for how, body := range map[string]map[string]any{"close": {"resolution": "wont_do"}, "stop": {}} {
+		t.Run(how, func(t *testing.T) {
+			e, id, before := heldPublish(t)
+			if status, out := e.callAs(e.ownedBy(e.task, "Ana"), "/internal/tasks/"+e.task+"/"+how, body); status != 200 {
+				t.Fatalf("%s: %d %v", how, status, out)
+			}
+			if s := e.taskStatus(e.task); s != "aborted" {
+				t.Errorf("the task is %s", s)
+			}
+			if status, _ := e.published(id); status != delivery.PublishRefused || e.gh.SHA(e.branch) != before {
+				t.Errorf("the publish is %s, the task branch at %s, want refused at %s", status, e.gh.SHA(e.branch), before)
+			}
+		})
+	}
+}
+
+// Closed between the publish's comparison and its reservation: held there.
+func TestACloseBeforeTheReservationHoldsThePublish(t *testing.T) {
+	e, g, id := pausedAtCompare(t)
+	before := e.pullRequestRow("closed")
+	mustExec(t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
+	mustExec(t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
+	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
+		t.Fatal(err)
+	}
+	g.release()
+	e.until("the publish carried on", func() bool {
+		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND (status <> 'pushed' OR next_attempt_at IS NOT NULL)`, id) == 1
+	})
+	if s := e.str(`SELECT status FROM conductor_publishes WHERE id = $1`, id); s != delivery.PublishPushed || e.gh.SHA(e.branch) != before {
+		t.Fatalf("the publish is %s, want pushed", s)
+	}
+}
+
+// asItGoes runs do once, as the delivery is about to commit a move into step:
+// what happens then is met by a step a plain transition led to, which reads
+// no signal.
+func (w *world) asItGoes(step string, do func()) *bool {
+	w.t.Helper()
+	done := new(bool)
+	def := delivery.Workflow(w.store, forge.Resolver{DB: w.app})
+	def.BeforeCommit = func(_, _, next string) {
+		if next == step && !*done {
+			*done = true
+			do()
+		}
+	}
+	w.runtime = workflow.New(w.app, "watched", w.log)
+	w.runtime.Register(def)
+	w.apiServer.Workflow = w.runtime
+	return done
+}
+
+// writer inserts a live writer of the task's, as one whose push is held.
+func (w *world) writer(task string) string {
+	w.t.Helper()
+	id := "run_held_" + task
+	mustExec(w.t, w.owner, `INSERT INTO runs (id, organization_id, project_id, task_id, attempt, status, phase, role)
+		VALUES ($1, $2, $3, $4, 1, 'running', 'fix', 'implementer')`, id, w.org, w.project, task)
+	return id
+}
+
+// The integration of a moved base waits for a writer whose push the pull
+// request's end holds: the delivery ends all the same.
+func TestAnEndIsReadWhileTheIntegrationWaitsForAHeldWriter(t *testing.T) {
+	for _, end := range []string{"aborted", "done"} {
+		t.Run(end, func(t *testing.T) {
+			w := newWorld(t)
+			w.toolsWithSync()
+			task := w.reviewing()
+			var writer string
+			into := w.asItGoes("prFix", func() {
+				writer = w.writer(task)
+				if end == "done" {
+					w.gh.Merge(1)
+				} else {
+					w.gh.Close(1)
+				}
+				w.sync()
+			})
+			w.conflictOnFactory()
+			w.until("the integration to start", func() bool { w.sync(); return *into })
+			w.closeGraceOver(task)
+			w.until("the task to end", func() bool { w.lookAgain(task); return w.taskStatus(task) == end })
+			w.assertEnded(task, end)
+			if s := w.str(`SELECT status::text FROM runs WHERE id = $1`, writer); s != "aborted" {
+				t.Errorf("the held writer is %s", s)
+			}
+		})
+	}
+}
+
+// Closed as the delivery goes to its fix: no fixer starts within the grace;
+// reopened, the one fix does.
+func TestAFixDoesNotStartWithinTheCloseGrace(t *testing.T) {
+	w := newWorld(t)
+	task := w.reviewing()
+	into := w.asItGoes("prFix", func() { w.gh.Close(1); w.sync() })
+	w.gh.Comment(1, "alice", "Please rename the greeting.")
+	w.until("on its way to the fix", func() bool { w.sync(); return *into })
+	w.closedFor(task)
+	if n := w.fixes(task); n != 0 {
+		t.Fatalf("%d fixers for a closed pull request", n)
+	}
+	w.gh.Reopen(1)
+	w.until("the fix", func() bool { w.sync(); w.lookAgain(task); return w.fixes(task) == 1 })
+}
+
+// pullsAnswer has GitHub answer status to every read of the pull request.
+// GitHub refusing to say whether the pull request is still closed is asked
+// again, and once it says it is open the delivery goes on.
+// GitHub refusing for good: past its time the recorded close decides, and
+// the held fixer is stopped, never pushed.
+// An approval first read by the sync that reads the close, or given while
+// closed: the conductor is told of it once, after the reopen.
+// Reopened and merged within the grace, read while the delivery's step still
+// sleeps: the fixer's push stays held until the step wakes and stops it.
+func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {
+	w := newWorld(t)
+	w.hangFixers()
+	task := w.reviewing()
+	w.gh.Comment(1, "alice", "Please rename the greeting.")
+	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
+	luxID := w.runningFixerLuxID(task)
+	w.gh.Close(1)
+	w.closedFor(task)
+	w.lux.EndTurn(luxID)
+	w.until("the fixer's turn over", func() bool {
+		return w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND turn_done_at IS NOT NULL`, luxID) == 1
+	})
+	asleep := func() {
+		mustExec(t, w.owner, `UPDATE workflow_runs SET wake_at = now() + interval '1 hour', wait_until = now() + interval '1 hour' WHERE task_id = $1`, task)
+	}
+	asleep()
+	w.gh.Reopen(1)
+	w.gh.Merge(1)
+	w.sync()
+	w.wantPRState(task, "merged")
+	for range 6 {
+		w.pump()
+	}
+	if n := w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND push_request_id IS NOT NULL`, luxID); n != 0 {
+		t.Fatal("pushed for a merged pull request")
+	}
+	w.lookAgain(task)
+	w.until("the task to finish", func() bool { return w.taskStatus(task) == "done" })
+	w.assertEnded(task, "done")
+}
+
+// The close recorded and its signal lost, as by a crash between the two: the
+// fixer is not held for a decision nobody will make, and its end ends the task.
+// Two pull requests closed: the grace is counted from the last close.
+// Closed as the fix's round is done, then reopened: its reviewers are asked
+// again, as they would have been.
