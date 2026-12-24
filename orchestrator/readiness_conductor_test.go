@@ -124,7 +124,7 @@ func TestAnEndWakesTheConductorOnceToCloseOut(t *testing.T) {
 				} else {
 					w.gh.Close(1)
 				}
-				w.until(end.status, func() bool { w.sync(); return w.taskStatus(task) == end.status })
+				w.until(end.status, func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == end.status })
 				w.syncs(5)
 				want := 0
 				if conducted {
@@ -226,7 +226,7 @@ func TestAQuietDeliverysEndRecordsNoCloseOut(t *testing.T) {
 			} else {
 				w.gh.Close(1)
 			}
-			w.until(end.status, func() bool { w.sync(); return w.taskStatus(task) == end.status })
+			w.until(end.status, func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == end.status })
 			w.syncs(5)
 			if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND kind IN ('pr_merged', 'pr_closed')`, task); n != 0 {
 				t.Errorf("%d close-out reasons for a quiet conductor, want 0", n)

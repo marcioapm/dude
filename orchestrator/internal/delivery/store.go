@@ -1585,6 +1585,8 @@ const signOff = "---\n\nOpened by the dude factory."
 type PullRequestState struct {
 	forge.Status
 	ID, Repo, Slug string
+	// When dude recorded its last close; nil if it never was.
+	ClosedAt *time.Time
 }
 
 // PullRequestStates reads the pull requests as last synced.
@@ -1592,7 +1594,7 @@ func (s *Store) PullRequestStates(ctx context.Context, org string, prIDs []strin
 	var out []PullRequestState
 	err := s.DB.InOrg(ctx, org, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT pr.state::text, pr.checks::text, pr.review::text, pr.mergeable_state,
-				pr.unresolved_threads, pr.number, COALESCE(pr.head_sha, ''), r.name, r.url, pr.id
+				pr.unresolved_threads, pr.number, COALESCE(pr.head_sha, ''), r.name, r.url, pr.id, pr.closed_at
 			FROM pull_requests pr JOIN repositories r ON r.id = pr.repository_id
 			WHERE pr.id = ANY($1) ORDER BY pr.created_at, pr.id`, prIDs)
 		if err != nil {
@@ -1603,7 +1605,7 @@ func (s *Store) PullRequestStates(ctx context.Context, org string, prIDs []strin
 			var p PullRequestState
 			var url string
 			if err := rows.Scan(&p.State, &p.Checks, &p.Review, &p.Mergeable, &p.UnresolvedThreads, &p.Number,
-				&p.HeadSHA, &p.Repo, &url, &p.ID); err != nil {
+				&p.HeadSHA, &p.Repo, &url, &p.ID, &p.ClosedAt); err != nil {
 				return err
 			}
 			p.Slug = forge.SlugFromURL(url)

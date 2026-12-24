@@ -843,8 +843,9 @@ func prItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error) {
 	var head string
 	var checksJSON []byte
 	var polled *time.Time
-	if err := tx.QueryRow(ctx, `SELECT state::text, head_sha, checks::text, checks_json, last_polled_at FROM pull_requests WHERE id = $1`,
-		c.PR).Scan(&it.State, &head, &it.Checks, &checksJSON, &polled); err != nil {
+	var undecided bool
+	if err := tx.QueryRow(ctx, `SELECT state::text, head_sha, checks::text, checks_json, last_polled_at, `+closeUndecidedOn+`
+		FROM pull_requests pr WHERE id = $1`, c.PR).Scan(&it.State, &head, &it.Checks, &checksJSON, &polled, &undecided); err != nil {
 		return it, err
 	}
 	if polled != nil {
@@ -853,6 +854,9 @@ func prItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error) {
 	switch {
 	case it.State == forge.StateMerged:
 		it.rank = rankGood
+	case undecided:
+		// It may be reopened in a moment: not an end to tell yet.
+		it.rank = rankWaiting
 	case it.State == forge.StateClosed:
 		it.rank = rankBad
 	case head != c.Head:

@@ -250,7 +250,7 @@ func TestAMentionOnAnEndedPullRequestReachesTheConductor(t *testing.T) {
 			} else {
 				w.gh.Close(1)
 			}
-			w.until(end.status, func() bool { w.sync(); return w.taskStatus(task) == end.status })
+			w.until(end.status, func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == end.status })
 			id := w.gh.Comment(1, "alice", "@dude why this choice?")
 			comment := issueComment("created", id)
 			w.webhook("issue_comment", comment)
@@ -323,7 +323,7 @@ func TestAClosedPullRequestReopenedIsReadInFull(t *testing.T) {
 	w := conducting(t)
 	task := w.reviewing()
 	w.gh.Close(1)
-	w.until("aborted", func() bool { w.sync(); return w.taskStatus(task) == "aborted" })
+	w.until("aborted", func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == "aborted" })
 	head := w.gh.CommitOnTop(w.gh.Pull(1).Head, "later work")
 	w.gh.SetChecks("failure")
 	w.gh.Reopen(1)

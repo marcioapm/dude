@@ -592,11 +592,20 @@ func (s *Syncer) carryMove(ctx context.Context, p publishRow) error {
 	}
 	if len(pending) > 0 {
 		var why string
+		var held bool
 		if err := s.DB.InOrg(ctx, p.Org, func(tx pgx.Tx) (err error) {
+			if held, err = delivery.HoldsPushTx(ctx, tx, p.TaskID); err != nil || held {
+				return err
+			}
 			why, err = delivery.RecheckMovingTx(ctx, tx, p.of())
 			return err
 		}); err != nil {
 			return err
+		}
+		if held {
+			// Its pull request may be reopened in a moment, as finish waits.
+			s.publishAt(ctx, p, askedEvery, false)
+			return nil
 		}
 		for _, name := range pending {
 			m := p.Moves[name]

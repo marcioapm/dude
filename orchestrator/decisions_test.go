@@ -694,7 +694,11 @@ func TestAFinishedTasksConductorIsReadOnly(t *testing.T) {
 			} else {
 				w.gh.Close(1)
 			}
-			w.until("the task to end", func() bool { w.sync(); return w.taskStatus(task) == "done" || w.taskStatus(task) == "aborted" })
+			w.until("the task to end", func() bool {
+				w.sync()
+				w.closeGraceOver(task)
+				return w.taskStatus(task) == "done" || w.taskStatus(task) == "aborted"
+			})
 			if status, out := w.chat(task, "please change the greeting"); status != 201 || out["decider"] != "policy" {
 				t.Fatalf("chat: %d %v", status, out)
 			}

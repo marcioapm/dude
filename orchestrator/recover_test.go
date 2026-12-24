@@ -82,6 +82,7 @@ func (w *world) closePullRequestAndAwaitAbort(wi string) {
 	w.gh.Close(1)
 	w.until("the task to be aborted by the close", func() bool {
 		_, _ = w.prs.Reconcile(context.Background(), 0)
+		w.closeGraceOver(wi)
 		return w.taskStatus(wi) == "aborted"
 	})
 }

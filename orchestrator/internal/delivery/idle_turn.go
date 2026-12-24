@@ -58,7 +58,7 @@ var idleTurnPending = `(` + HoldsTurn + `
 	OR EXISTS (SELECT 1 FROM conductor_wakes cwk WHERE cwk.task_id = t.id AND cwk.delivered_at IS NULL
 		AND cwk.key NOT LIKE '` + rideWakePrefix + `%')
 	OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = t.id AND w.workflow_type = '` + WorkflowType + `'
-		AND (w.status = 'running' OR w.state->'decision' ? 'taken')))`
+		AND (w.status = 'running' OR w.state->'decision' ? 'taken' OR ` + closeUndecided + `)))`
 
 // idleTurnResets (SQL, $1 the conductor's Run, $2 the cursor of its last
 // idle turn end): it asked, waited or dispatched since.
