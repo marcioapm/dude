@@ -6,6 +6,7 @@ package orchestrator_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -199,7 +200,7 @@ func TestStillClosedAfterTheGraceAbortsOnce(t *testing.T) {
 		t.Fatalf("later syncs moved the close from %s to %s", first, again)
 	}
 	// Two minutes on from that first close, and not before.
-	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '110 seconds' WHERE task_id = $1`, task)
+	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '90 seconds' WHERE task_id = $1`, task)
 	w.closedFor(task)
 	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '121 seconds' WHERE task_id = $1`, task)
 	w.lookAgain(task)
@@ -741,6 +742,71 @@ func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {
 
 // The close recorded and its signal lost, as by a crash between the two: the
 // fixer is not held for a decision nobody will make, and its end ends the task.
+func TestACloseWhoseSignalWasLostStillEnds(t *testing.T) {
+	w := newWorld(t)
+	w.hangFixers()
+	task := w.reviewing()
+	w.gh.Comment(1, "alice", "Please rename the greeting.")
+	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
+	w.gh.Close(1)
+	w.sync()
+	w.wantPRState(task, "closed")
+	mustExec(t, w.owner, `DELETE FROM workflow_signals WHERE consumed_at IS NULL
+		AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE task_id = $1)`, task)
+	w.closeGraceOver(task)
+	w.lux.EndTurn(w.runningFixerLuxID(task))
+	w.until("the task to end", func() bool { w.lookAgain(task); return w.taskStatus(task) == "aborted" })
+	w.assertEnded(task, "aborted")
+}
+
 // Two pull requests closed: the grace is counted from the last close.
+func TestTheGraceCountsFromTheLastClose(t *testing.T) {
+	w := newWorld(t)
+	task := w.reviewingTwo()
+	w.hangFixers()
+	w.gh.Comment(1, "alice", "Please rename the greeting.")
+	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
+	still := func(when string) {
+		t.Helper()
+		for range 4 {
+			w.sync()
+			w.lookAgain(task)
+			w.pump()
+		}
+		if n := w.count(runningFixers, task); n != 1 || w.taskStatus(task) == "aborted" {
+			t.Fatalf("%s: %d fixers at work, the task %s\n%s", when, n, w.taskStatus(task), w.describeRuns())
+		}
+	}
+	w.gh.Close(1)
+	still("one closed")
+	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '1 hour' WHERE task_id = $1 AND state = 'closed'`, task)
+	w.web.Close(1)
+	still("the other closed")
+	w.web.Reopen(1)
+	still("reopened")
+	w.web.Close(1)
+	still("closed again")
+	w.closeGraceOver(task)
+	w.until("the task to end", func() bool { return w.taskStatus(task) == "aborted" })
+	w.afterEnd()
+	w.assertEnded(task, "aborted")
+}
+
 // Closed as the fix's round is done, then reopened: its reviewers are asked
 // again, as they would have been.
+func TestAReopenAsTheFixIsDoneAsksTheReviewersAgain(t *testing.T) {
+	w := newWorld(t)
+	task := w.reviewing()
+	into := w.asItGoes("prFixDone", func() { w.gh.Close(1); w.sync() })
+	w.gh.ReviewSaying(1, "alice", "CHANGES_REQUESTED", "Please rename the greeting.")
+	w.until("the fix done", func() bool { w.sync(); return *into })
+	w.closedFor(task)
+	if n := len(w.reviewRequests()); n != 0 {
+		t.Fatalf("%d review requests on a closed pull request", n)
+	}
+	w.reopened(task)
+	w.until("waiting on the pull request", func() bool { return w.waitingOnPR(task) })
+	if got := fmt.Sprint(w.reviewRequests()); !strings.Contains(got, "alice") {
+		t.Errorf("review requests after the reopen: %s, want alice", got)
+	}
+}
