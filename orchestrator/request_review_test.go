@@ -4,14 +4,20 @@ package orchestrator_test
 // already asked and tells them nothing.
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/marciomartins/dude/orchestrator/internal/agenttools"
 	"github.com/marciomartins/dude/orchestrator/internal/fakegithub"
+	"github.com/marciomartins/dude/orchestrator/internal/forge"
+	"github.com/marciomartins/dude/orchestrator/internal/lux"
 )
 
 // requesting is a conducted task under review, with pending asked for a
@@ -505,6 +511,51 @@ func TestRequestReviewAgainWhenHalfWasTakenBack(t *testing.T) {
 			}
 			if got := w.lastReviewAction(task, "alreadyAsked,0,login"); got != `"bo"` {
 				t.Errorf("recorded already asked %s", got)
+			}
+		})
+	}
+}
+
+// The caller goes away once its request is taken back: it is made again
+// all the same, or its loss found, and either is recorded.
+func TestRequestReviewAgainOutlivesItsCaller(t *testing.T) {
+	for _, adds := range []bool{true, false} {
+		t.Run(fmt.Sprintf("adds=%v", adds), func(t *testing.T) {
+			w, task := requesting(t, "ana")
+			served := make(chan context.Context, 1)
+			tools := httptest.NewServer((&agenttools.Server{DB: w.app, Log: w.log, Forges: forge.Resolver{DB: w.app},
+				AfterTransaction: func(ctx context.Context, _ string) { served <- ctx }}).Handler())
+			t.Cleanup(tools.Close)
+			var spec lux.Spec
+			_ = json.Unmarshal([]byte(w.conductorSpecOf(task)), &spec)
+			ctx, hangUp := context.WithCancel(context.Background())
+			defer hangUp()
+			w.answering(func(method string, n int64) int {
+				if method == "POST" && n == 1 {
+					hangUp()
+					<-(<-served).Done()
+				}
+				if method == "POST" && !adds {
+					return 502
+				}
+				return 0
+			})
+			req, _ := http.NewRequestWithContext(ctx, "POST", tools.URL+"/tools/request_review",
+				strings.NewReader(`{"pr":"1","logins":["ana"],"again":true}`))
+			req.Header.Set("Authorization", toolsAuth(spec))
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				res.Body.Close()
+				t.Fatalf("answered %d, want the call cut off", res.StatusCode)
+			}
+			key, requested := "askedAgain", []string{"ana"}
+			if !adds {
+				key, requested = "noLongerRequested", nil
+			}
+			w.await("the outcome was never recorded", func() bool {
+				return w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.action' AND payload->$2 = '["ana"]'`, task, key) == 1
+			})
+			if got := w.gh.Pull(1).Requested; !slices.Equal(got, requested) {
+				t.Errorf("requested on GitHub: %v, want %v", got, requested)
 			}
 		})
 	}
