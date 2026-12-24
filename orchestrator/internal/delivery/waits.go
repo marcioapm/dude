@@ -844,7 +844,7 @@ func prItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error) {
 	var checksJSON []byte
 	var polled *time.Time
 	var undecided bool
-	if err := tx.QueryRow(ctx, `SELECT state::text, head_sha, checks::text, checks_json, last_polled_at, `+closeUndecidedOn+`
+	if err := tx.QueryRow(ctx, `SELECT state::text, head_sha, checks::text, checks_json, last_polled_at, `+closeHeldOn+`
 		FROM pull_requests pr WHERE id = $1`, c.PR).Scan(&it.State, &head, &it.Checks, &checksJSON, &polled, &undecided); err != nil {
 		return it, err
 	}

@@ -308,7 +308,7 @@ func prEndedItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error)
 	var undecided bool // closed, and may be reopened in a moment: not an end to tell yet
 	if c.PR != "" {
 		var merged, closed *time.Time
-		if err := tx.QueryRow(ctx, `SELECT state::text, title, merged_at, closed_at, `+closeUndecidedOn+` FROM pull_requests pr WHERE id = $1`, c.PR).
+		if err := tx.QueryRow(ctx, `SELECT state::text, title, merged_at, closed_at, `+closeHeldOn+` FROM pull_requests pr WHERE id = $1`, c.PR).
 			Scan(&it.State, &title, &merged, &closed, &undecided); err != nil {
 			return it, err
 		}

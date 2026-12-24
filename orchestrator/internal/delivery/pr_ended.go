@@ -82,20 +82,24 @@ func CloseUndecidedTx(ctx context.Context, tx pgx.Tx, workflowRunID string) (und
 	return undecided, err
 }
 
-// closeUndecidedOn (SQL, over pull_requests pr) is closeUndecided of a
-// delivery pr is of.
-const closeUndecidedOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
-	AND w.state->'pullRequestIds' ? pr.id AND ` + closeUndecided + `)`
+// closeHeld (SQL, over workflow_runs w) is closeUndecided with the close's
+// signal still unread, as the grace keeps it: what waits for the delivery to
+// decide waits only while something will have it decide. With no signal
+// coming (lost with a crash), a held fixer would never finish and the
+// delivery would wait on it for good.
+const closeHeld = `(` + closeUndecided + ` AND EXISTS (SELECT 1 FROM workflow_signals s
+	WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL
+	  AND (s.name = '` + SignalPullRequestEnded + `' OR s.name = '` + SignalPRFeedback + `' AND s.payload->>'kind' = 'terminal')))`
+
+// closeHeldOn (SQL, over pull_requests pr) is closeHeld of the delivery pr is of.
+const closeHeldOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
+	AND w.state->'pullRequestIds' ? pr.id AND ` + closeHeld + `)`
 
 // HoldsPushTx says nothing may be pushed to the task's branch for now: its
-// delivery has yet to decide on its pull requests' close. Only while the
-// close's signal is unread: with none coming (lost with a crash), a held
-// fixer would never finish and the delivery would wait on it for good.
+// delivery has yet to decide on its pull requests' close (closeHeld).
 func HoldsPushTx(ctx context.Context, tx pgx.Tx, taskID string) (held bool, err error) {
-	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = $1 AND w.workflow_type = $2 AND `+closeUndecided+`
-		AND EXISTS (SELECT 1 FROM workflow_signals s WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL
-			AND (s.name = $3 OR s.name = $4 AND s.payload->>'kind' = 'terminal')))`,
-		taskID, WorkflowType, SignalPullRequestEnded, SignalPRFeedback).Scan(&held)
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = $1 AND w.workflow_type = $2
+		AND `+closeHeld+`)`, taskID, WorkflowType).Scan(&held)
 	return held, err
 }
 

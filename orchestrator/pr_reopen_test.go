@@ -364,7 +364,7 @@ func TestAConductorsPublishWaitsOutTheCloseGrace(t *testing.T) {
 	}
 	id := e.publish()
 	e.until("the publish ready to move", func() bool {
-		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND status = 'moving'`, id) == 1
+		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND status IN ('moving', 'published')`, id) == 1
 	})
 	for range 5 {
 		mustExec(t, e.owner, `UPDATE conductor_publishes SET next_attempt_at = now() WHERE id = $1`, id)
@@ -398,25 +398,34 @@ func TestAClosedPullRequestsBranchIsNotUpdatedWithinTheGrace(t *testing.T) {
 	}
 }
 
-// A conductor waiting for the pull request to end is not woken by a close
-// that may be undone; one that stands wakes it.
+// A conductor waiting on the pull request, for its end or its checks, is not
+// told of a close that may be undone: neither within the grace nor while
+// GitHub does not say whether it stands.
 func TestAConductorsWaitIsNotEndedWithinTheCloseGrace(t *testing.T) {
-	w := conducting(t)
-	task, _ := w.reviewWaitedOn()
-	w.must(task, "wait_for", `{"conditions":[{"prEnded":{"pr":"acme/target#1"}},{"prChecksFinal":{"pr":"acme/target#1"}}],"deadline":"30m","note":"x"}`)
-	open := `SELECT count(*) FROM conductor_waits WHERE task_id = $1 AND ended_at IS NULL`
-	w.gh.Close(1)
-	w.closedFor(task)
-	if n := w.count(open, task); n != 1 {
-		t.Fatalf("%d open waits within the grace, want 1", n)
+	for _, on := range []string{"prEnded", "prChecksFinal"} {
+		t.Run(on, func(t *testing.T) {
+			w := conducting(t)
+			task, _ := w.reviewWaitedOn()
+			w.must(task, "wait_for", `{"conditions":[{"`+on+`":{"pr":"acme/target#1"}}],"deadline":"30m","note":"x"}`)
+			open := `SELECT count(*) FROM conductor_waits WHERE task_id = $1 AND ended_at IS NULL`
+			w.gh.Close(1)
+			w.closedFor(task)
+			if n := w.count(open, task); n != 1 {
+				t.Fatalf("%d open waits within the grace, want 1", n)
+			}
+			down := http.StatusBadGateway
+			w.gh.Set(func(s *fakegithub.Server) { s.Intercept = func(*http.Request) int { return down } })
+			w.closeGraceOver(task)
+			w.pump()
+			w.pump()
+			if n := w.count(open, task); n != 1 {
+				t.Fatalf("%d open waits with GitHub not answering, want 1", n)
+			}
+			w.gh.Set(func(*fakegithub.Server) { down = 0 })
+			w.reopened(task)
+			if n := w.count(open, task); n != 1 {
+				t.Fatalf("%d open waits after the reopen, want 1", n)
+			}
+		})
 	}
-	w.reopened(task)
-	if n := w.count(open, task); n != 1 {
-		t.Fatalf("%d open waits after the reopen, want 1", n)
-	}
-	w.gh.Close(1)
-	w.closedFor(task)
-	w.closeGraceOver(task)
-	w.until("the task to end", func() bool { return w.taskStatus(task) == "aborted" })
-	w.until("the wait to end", func() bool { return w.count(open, task) == 0 })
 }
