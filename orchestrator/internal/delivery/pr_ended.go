@@ -35,10 +35,20 @@ const closeGrace = 2 * time.Minute
 // reopen should not sit out the rest of the grace.
 const closeGraceRecheck = 10 * time.Second
 
+// How long past the grace GitHub refusing to say whether they are still
+// closed (a token revoked, a repository gone) is asked again, and how often
+// at most: then the recorded states decide, for nothing else would end the
+// delivery, or let go of what waits on its end.
+const (
+	closeRefusedFor   = 10 * time.Minute
+	closeRefusedRetry = 30 * time.Second
+)
+
 // endStates are the delivery's pull requests' states for deciding whether
 // it is over: as recorded, unless all are closed and none merged. Then it is
 // a Wait until closeGrace has passed, the step's signals kept unread, and
-// after it the states as GitHub has them now.
+// after it the states as GitHub has them now, or as recorded once it has
+// refused to say for closeRefusedFor.
 func (w *steps) endStates(ctx context.Context, sc workflow.StepContext, st *State) ([]PullRequestState, error) {
 	states, err := w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
 	if err != nil || !allClosed(states) {
@@ -56,12 +66,26 @@ func (w *steps) endStates(ctx context.Context, sc workflow.StepContext, st *Stat
 	if w.s.SyncPullRequest == nil {
 		return states, nil
 	}
+	var refused error
 	for _, p := range states {
 		if err := w.s.SyncPullRequest(ctx, sc.OrganizationID, p.ID); err != nil {
-			return nil, forgeWait(fmt.Errorf("reading whether %s#%d is still closed: %w", p.Repo, p.Number, err))
+			err = fmt.Errorf("reading whether %s#%d is still closed: %w", p.Repo, p.Number, err)
+			if forge.Transient(err) {
+				return nil, forgeWait(err)
+			}
+			refused = err
 		}
 	}
-	return w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
+	states, err = w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
+	if err == nil && refused != nil && allClosed(states) {
+		// A Wait, not a failed attempt: with its signal unread the step is
+		// runnable at once, and the attempts would be spent in a moment.
+		// GitHub's own wait is kept to, but not past the last ask.
+		if left := time.Until(last.Add(closeGrace + closeRefusedFor)); left > 0 {
+			return nil, workflow.Wait{After: min(max(forge.RetryAfter(refused), closeRefusedRetry), left), Why: refused.Error()}
+		}
+	}
+	return states, err
 }
 
 // allClosed says every one of states is closed, none merged.

@@ -603,10 +603,79 @@ func TestAFixDoesNotStartWithinTheCloseGrace(t *testing.T) {
 }
 
 // pullsAnswer has GitHub answer status to every read of the pull request.
+func (w *world) pullsAnswer(status *int) {
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = func(r *http.Request) int {
+			if strings.HasSuffix(r.URL.Path, "/pulls/1") {
+				return *status
+			}
+			return 0
+		}
+	})
+}
+
 // GitHub refusing to say whether the pull request is still closed is asked
 // again, and once it says it is open the delivery goes on.
+func TestARefusalAtTheEndOfTheGraceIsAskedAgain(t *testing.T) {
+	w, task := conductedWait(t)
+	w.gh.Close(1)
+	w.closedFor(task)
+	status := http.StatusUnauthorized
+	w.pullsAnswer(&status)
+	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '11 minutes' WHERE task_id = $1`, task)
+	for range 8 {
+		w.lookAgain(task)
+		w.pump()
+	}
+	w.untouched(task)
+	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1
+		AND wait_until BETWEEN now() + interval '15 seconds' AND now() + interval '31 seconds'`, task); n != 1 {
+		t.Errorf("GitHub is not asked again in 30 seconds: %s", w.str(`SELECT (wait_until - now())::text FROM workflow_runs WHERE task_id = $1`, task))
+	}
+	w.gh.Reopen(1)
+	w.gh.Set(func(*fakegithub.Server) { status = 0 })
+	w.lookAgain(task)
+	w.until("waiting on the pull request", func() bool {
+		return w.waitingOnPR(task) && w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND wait_until IS NULL`, task) == 1
+	})
+	w.untouched(task)
+}
+
 // GitHub refusing for good: past its time the recorded close decides, and
 // the held fixer is stopped, never pushed.
+func TestARefusalThatStaysEndsOnTheRecordedClose(t *testing.T) {
+	w := conducting(t)
+	task := w.conductedFeedback()
+	w.hangFixers()
+	w.must(task, "decide", `{"action":"next"}`)
+	w.until("the fixer at work", func() bool { return w.count(runningFixers, task) == 1 })
+	luxID, branch := w.runningFixerLuxID(task), w.gh.Pull(1).Head
+	before := w.gh.SHA(branch)
+	w.gh.Close(1)
+	w.closedFor(task)
+	w.lux.EndTurn(luxID)
+	w.closedFor(task)
+	status := http.StatusNotFound
+	w.pullsAnswer(&status)
+	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '11 minutes' WHERE task_id = $1`, task)
+	for range 8 {
+		w.lookAgain(task)
+		w.pump()
+	}
+	w.untouched(task)
+	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '12 minutes' WHERE task_id = $1`, task)
+	w.lookAgain(task)
+	w.until("the task to end", func() bool { return w.taskStatus(task) == "aborted" })
+	w.afterEnd()
+	w.assertEnded(task, "aborted")
+	if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND kind = 'pr_closed'`, task); n != 1 {
+		t.Errorf("the conductor was told %d times, want 1", n)
+	}
+	if n := w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND push_request_id IS NOT NULL`, luxID); n != 0 || w.gh.SHA(branch) != before {
+		t.Errorf("the held fixer was pushed (%d asked)", n)
+	}
+}
+
 // An approval first read by the sync that reads the close, or given while
 // closed: the conductor is told of it once, after the reopen.
 // Reopened and merged within the grace, read while the delivery's step still
