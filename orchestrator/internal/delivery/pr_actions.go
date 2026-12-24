@@ -489,15 +489,15 @@ func askAgain(ctx context.Context, gh *forge.GitHub, c PRActionCheck, logins []s
 	if len(left) == 0 {
 		return nil
 	}
-	last := not[len(not)-1].err
 	if unread != nil {
-		return againRefusal(c, done, "requestUnknown", left, last, againText(c, rReviewRequestUnknown, left, last))
+		err := not[len(not)-1].err
+		return againRefusal(c, done, "requestUnknown", left, err, againText(c, rReviewRequestUnknown, left, err))
 	}
 	// Refused is not worth another call; a failure is.
 	var text []string
+	var why error
 	for _, refused := range []bool{true, false} {
 		var gone []string
-		var why error
 		for _, n := range not {
 			if slices.Contains(left, n.login) && forge.Refused(n.err) == refused {
 				gone, why = append(gone, n.login), n.err
@@ -511,7 +511,7 @@ func askAgain(ctx context.Context, gh *forge.GitHub, c PRActionCheck, logins []s
 			text = append(text, againText(c, msg, gone, why))
 		}
 	}
-	return againRefusal(c, done, "noLongerRequested", left, last, strings.Join(text, ". "))
+	return againRefusal(c, done, "noLongerRequested", left, why, strings.Join(text, ". "))
 }
 
 // againText is msg, a refusal of askAgain's, about logins: err is GitHub's
