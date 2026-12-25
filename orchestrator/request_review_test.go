@@ -47,15 +47,15 @@ func (w *world) notified() []string {
 	return out
 }
 
-// outcomeKeys are where a login of a call can land, with how a refusal that
-// has an event names those there.
-var outcomeKeys = []struct{ key, said string }{
-	{"logins", "Asked in this call: %s"},
-	{"askedAgain", ""},
-	{"refused", "Refused, not asked: %s"},
-	{"alreadyAsked", "still pending: %s"},
-	{"noLongerRequested", " is no longer requested to review"},
-	{"requestUnknown", "cannot tell whether %s is asked to review"},
+// outcomeKeys are where a login of a call can land, with what a refusal
+// that has an event says before and after those there.
+var outcomeKeys = []struct{ key, before, after string }{
+	{"logins", "Asked in this call: ", ""},
+	{key: "askedAgain"},
+	{"refused", "Refused, not asked: ", ""},
+	{"alreadyAsked", "still pending: ", ""},
+	{"noLongerRequested", "", " is no longer requested to review"},
+	{"requestUnknown", "cannot tell whether ", " is asked to review"},
 }
 
 // named is who is at key of a request_review's answer or event.
@@ -227,8 +227,10 @@ func TestRequestReviewOutcomes(t *testing.T) {
 			says: []string{"without again"}, event: "requestUnknown bo; error", calls: githubCalls{posts: 1}},
 		{name: "one of a split fails, then unreadable", pending: "ana", barred: "acme/ghosts", ask: "ana bo cy acme/ghosts", again: true,
 			// The list, bo, then cy.
-			github: func(method string, n githubCalls) bool { return method == "POST" && n.posts == 3 || method == "GET" && n.posts > 0 },
-			event:  "logins bo; refused acme/ghosts; alreadyAsked ana; requestUnknown cy; error", requested: "ana bo", told: "bo", calls: githubCalls{posts: 4}},
+			github: func(method string, n githubCalls) bool {
+				return method == "POST" && n.posts == 3 || method == "GET" && n.posts > 0
+			},
+			event: "logins bo; refused acme/ghosts; alreadyAsked ana; requestUnknown cy; error", requested: "ana bo", told: "bo", calls: githubCalls{posts: 4}},
 	}
 	// Beside a pending one, whose request is then left alone, again or not.
 	for _, again := range []bool{false, true} {
@@ -342,12 +344,12 @@ func (c reviewCase) namesAll(t *testing.T, msg string) {
 		at[key] = strings.ReplaceAll(who, " ", ", ")
 	}
 	for _, k := range outcomeKeys {
-		said, _, one := strings.Cut(k.said, "%s")
-		if k.said == "" {
+		said := cmp.Or(k.before, k.after)
+		if said == "" {
 			continue
 		}
 		who, any := at[k.key]
-		if strings.Contains(msg, said) != any || any && one && !strings.Contains(msg, strings.Replace(k.said, "%s", who, 1)) {
+		if strings.Contains(msg, said) != any || any && !strings.Contains(msg, k.before+who+k.after) {
 			t.Errorf("refused with %q, want it to name %q as %s", msg, who, k.key)
 		}
 	}
