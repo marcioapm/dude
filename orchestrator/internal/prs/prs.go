@@ -837,8 +837,8 @@ func signalKey(pr tracked, status forge.Status, signal *forge.Signal, permitted 
 	// Readiness can come and go on the same head (approved, dismissed,
 	// approved again), and so can a conflict (resolved, then main moves
 	// into it again), and a close (reopened, then closed again): each time
-	// is its own change, recorded as its own event. A second delivery of the same change records none, and is
-	// not classified as a change at all.
+	// is its own change, recorded as its own event. A second delivery of
+	// the same change records none, and is not classified as a change at all.
 	if signal.Kind == "readiness" || signal.Kind == "conflict" || signal.Kind == "terminal" {
 		key += ":" + strings.Join(recorded, ",")
 	}
@@ -952,17 +952,14 @@ func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []by
 	return slices.DeleteFunc(out, func(r forge.Review) bool { return strings.EqualFold(r.Login, self) }), nil
 }
 
-// untoldHead stands for the head of a stored approval nobody was told of: no
-// commit, so newApprovals finds the approval new when it is read again, and
-// newReviews, which the activity is written from, does not.
-const untoldHead = "untold"
-
-// untoldApprovals is reviews with each of approvals at untoldHead.
+// untoldApprovals is reviews with the head of each of approvals no commit:
+// newApprovals finds it new when it is read again, and newReviews, which the
+// activity is written from, does not.
 func untoldApprovals(reviews, approvals []forge.Review) []forge.Review {
 	out := slices.Clone(reviews)
 	for i := range out {
 		if slices.ContainsFunc(approvals, func(a forge.Review) bool { return a.Login == out[i].Login }) {
-			out[i].Head = untoldHead
+			out[i].Head = "untold"
 		}
 	}
 	return out

@@ -363,9 +363,9 @@ func (s *Syncer) eventsRead(ctx context.Context, p publishRow, after int64) {
 // measurePublish checks a pushed publish against the task branch — each
 // pushed commit descends from its head, something was committed, and it
 // is within the project's limit — then reserves it with its moves, and
-// moves. It stays pushed, not reserved, while its pull request is closed
-// and may be reopened in a moment (delivery.ErrPublishHeld). Refused, with nothing moved, when any check fails or its
-// conductor or task can no longer publish.
+// moves. Held by a close (delivery.ErrPublishHeld), it stays pushed.
+// Refused, with nothing moved, when any check fails or its conductor or
+// task can no longer publish.
 func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 	var target delivery.PublishTarget
 	var repos []delivery.Repository
@@ -386,7 +386,8 @@ func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 		return s.refusePublish(ctx, p, target.Refused)
 	}
 	if held {
-		// ReservePublishTx would say so: GitHub is not asked meanwhile.
+		// ReservePublishTx decides it. Read here too, or GitHub would be
+		// asked to compare every askedEvery for as long as it is held.
 		s.publishAt(ctx, p, askedEvery, false)
 		return nil
 	}

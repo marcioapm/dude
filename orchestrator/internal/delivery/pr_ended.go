@@ -93,11 +93,17 @@ func allClosed(states []PullRequestState) bool {
 	return len(states) > 0 && countStates(states).closed == len(states)
 }
 
+// liveWithAll (SQL, over workflow_runs w): the delivery is live, and has
+// pull requests, all recorded in one of states.
+func liveWithAll(states string) string {
+	const its = `SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id`
+	return `(w.status IN ('running', 'waiting') AND EXISTS (` + its + `)
+	AND NOT EXISTS (` + its + ` AND p.state NOT IN (` + states + `)))`
+}
+
 // closeUndecided (SQL, over workflow_runs w) is allClosed as recorded, of a
 // delivery still live to decide on it.
-const closeUndecided = `(w.status IN ('running', 'waiting')
-	AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id)
-	AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id AND p.state <> 'closed'))`
+var closeUndecided = liveWithAll(`'closed'`)
 
 // CloseUndecidedTx says the delivery's pull requests are all closed and it
 // has not ended for it: whether they are finished is its to say (endStates).
@@ -116,21 +122,16 @@ func CloseUndecidedTx(ctx context.Context, tx pgx.Tx, workflowRunID string) (und
 const endUnread = `EXISTS (SELECT 1 FROM workflow_signals s
 	WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL AND s.name = '` + SignalPullRequestEnded + `')`
 
-// closeHeld (SQL, over workflow_runs w) is closeUndecided, endUnread.
-const closeHeld = `(` + closeUndecided + ` AND ` + endUnread + `)`
-
 // pushHeld (SQL, over workflow_runs w): none of the delivery's pull requests
 // is open and it has yet to read so. Merged ones count: reopened and merged
 // within the grace, the writer is stopped only once the delivery's step,
 // asleep for the grace, wakes.
-const pushHeld = `(w.status IN ('running', 'waiting') AND ` + endUnread + `
-	AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id)
-	AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id
-		AND p.state IN ('open', 'draft')))`
+var pushHeld = `(` + liveWithAll(`'closed', 'merged'`) + ` AND ` + endUnread + `)`
 
-// closeHeldOn (SQL, over pull_requests pr) is closeHeld of the delivery pr is of.
-const closeHeldOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
-	AND w.state->'pullRequestIds' ? pr.id AND ` + closeHeld + `)`
+// closeHeldOn (SQL, over pull_requests pr): the delivery pr is of has yet
+// to decide on its close (closeUndecided), and will (endUnread).
+var closeHeldOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
+	AND w.state->'pullRequestIds' ? pr.id AND ` + closeUndecided + ` AND ` + endUnread + `)`
 
 // HoldsPushTx says nothing may be pushed to the task's branch for now: its
 // delivery has yet to decide on its pull requests' end (pushHeld). Released
@@ -315,26 +316,24 @@ func (w *steps) heldPullRequestEnded(ctx context.Context, sc workflow.StepContex
 // pull request is opened and no fix promoted past the loop's end. A mixed
 // end a person chose to wait on still has one open, so it is not asked again.
 func (w *steps) endedBeforeOpening(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, bool, error) {
-	if len(st.PullRequestIDs) == 0 {
-		return workflow.Result{}, false, nil
-	}
-	states, err := w.endStates(ctx, sc, st)
-	if err != nil || countStates(states).open > 0 {
-		return workflow.Result{}, false, err
-	}
-	res, _, err := w.endLoop(ctx, sc, st, states)
-	return res, true, err
+	return w.endWhen(ctx, sc, st, func(states []PullRequestState) bool { return countStates(states).open == 0 })
 }
 
 // closedBeforeOpening is endedBeforeOpening for pull requests all closed
 // alone: a step that posts, opens or asks on them waits out the grace too,
 // while work past a merged one still gets a pull request of its own.
 func (w *steps) closedBeforeOpening(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, bool, error) {
+	return w.endWhen(ctx, sc, st, allClosed)
+}
+
+// endWhen ends the delivery (endLoop) when over says its pull requests'
+// states (endStates) end it.
+func (w *steps) endWhen(ctx context.Context, sc workflow.StepContext, st *State, over func([]PullRequestState) bool) (workflow.Result, bool, error) {
 	if len(st.PullRequestIDs) == 0 {
 		return workflow.Result{}, false, nil
 	}
 	states, err := w.endStates(ctx, sc, st)
-	if err != nil || !allClosed(states) {
+	if err != nil || !over(states) {
 		return workflow.Result{}, false, err
 	}
 	res, _, err := w.endLoop(ctx, sc, st, states)
