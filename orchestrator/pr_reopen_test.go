@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
@@ -529,6 +530,49 @@ func TestACloseBeforeTheReservationHoldsThePublish(t *testing.T) {
 	}
 }
 
+// justClosed gives the delivery a pull request closed now, its pr.ended
+// unread; returns the task branch's head.
+func (e *editing) justClosed() string {
+	e.t.Helper()
+	head := e.pullRequestRow("closed")
+	mustExec(e.t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
+	mustExec(e.t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
+	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
+		e.t.Fatal(err)
+	}
+	return head
+}
+
+// Closed once the publish is moving, before its move is sent: it finishes.
+// The delivery's end waits for a moving publish, so one held here would
+// never move and the delivery never end.
+func TestACloseWhileThePublishMovesLetsItFinish(t *testing.T) {
+	e, sha := newCommitted(t)
+	var up atomic.Bool
+	e.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = func(r *http.Request) int {
+			// The task branch's head is read first thing while moving.
+			if !up.Load() && strings.Contains(r.URL.Path, "/git/ref/heads/") {
+				return http.StatusBadGateway
+			}
+			return 0
+		}
+	})
+	id := e.publish()
+	e.until("moving, nothing sent", func() bool {
+		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND status = 'moving' AND failures > 0
+			AND moves->'target'->>'attemptedAt' IS NULL`, id) == 1
+	})
+	if e.justClosed() == sha {
+		t.Fatal("the task branch moved before the close")
+	}
+	up.Store(true)
+	e.due(id)
+	if status, why := e.published(id); status != delivery.PublishPublished || e.gh.SHA(e.branch) != sha {
+		t.Fatalf("the publish is %s: %s, the task branch at %s, want published at %s", status, why, e.gh.SHA(e.branch), sha)
+	}
+}
+
 // asItGoes runs do once, as the delivery is about to commit a move into step:
 // what happens then is met by a step a plain transition led to, which reads
 // no signal.
@@ -755,6 +799,25 @@ func TestACloseWhoseSignalWasLostStillEnds(t *testing.T) {
 		AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE task_id = $1)`, task)
 	w.closeGraceOver(task)
 	w.lux.EndTurn(w.runningFixerLuxID(task))
+	w.until("the task to end", func() bool { w.lookAgain(task); return w.taskStatus(task) == "aborted" })
+	w.assertEnded(task, "aborted")
+}
+
+// Only pr.ended reached the delivery waiting on its pull request, the
+// terminal pr.feedback sent after it lost, as by a crash between the two.
+func TestACloseToldByItsEndAloneAbortsTheTask(t *testing.T) {
+	w, task := conductedWait(t)
+	w.gh.Close(1)
+	w.sync()
+	w.wantPRState(task, "closed")
+	mustExec(t, w.owner, `DELETE FROM workflow_signals WHERE consumed_at IS NULL AND name = $2
+		AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE task_id = $1)`, task, delivery.SignalPRFeedback)
+	if n := w.count(`SELECT count(*) FROM workflow_signals s JOIN workflow_runs w ON w.id = s.workflow_run_id
+		WHERE w.task_id = $1 AND w.step = 'awaitPullRequest' AND s.consumed_at IS NULL AND s.name = $2`,
+		task, delivery.SignalPullRequestEnded); n != 1 {
+		t.Fatalf("%d pr.ended unread by the wait on the pull request, want 1\n%s", n, w.describeRuns())
+	}
+	w.closeGraceOver(task)
 	w.until("the task to end", func() bool { w.lookAgain(task); return w.taskStatus(task) == "aborted" })
 	w.assertEnded(task, "aborted")
 }
