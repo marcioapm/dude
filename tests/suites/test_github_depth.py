@@ -15,7 +15,7 @@ import time
 import requests
 
 from fake_github import FakeGitHub
-from helpers import ApiClient, ask_person_about_escalation, execute, query, wait_for_escalation, wait_until
+from helpers import ApiClient, ask_person_about_escalation, close_grace_over, execute, query, wait_for_escalation, wait_until
 
 
 def _pull_requests(client: ApiClient, task_id: str) -> list[dict]:
@@ -315,15 +315,40 @@ def test_merge_from_dude_only_when_ready(client: ApiClient, forge_project: dict,
     assert _pr(client, task["id"])["display"] == "merged"
 
 
-def test_closed_without_merging_aborts_and_a_reopen_is_read(client: ApiClient, forge_project: dict, fake_github: FakeGitHub):
+def test_closed_without_merging_aborts_and_a_reopen_is_read(
+    client: ApiClient, forge_project: dict, fake_github: FakeGitHub, owner_dsn: str
+):
     task, pr = _open_pr(client, forge_project)
     fake_github.close(pr["number"])
+    close_grace_over(owner_dsn, task["id"])
     wait_until(lambda: _task(client, task["id"])["status"] == "aborted", timeout=30,
                message="closing without merging did not end the task")
     assert _pr(client, task["id"])["display"] == "closed"
     fake_github.reopen(pr["number"])
     _wait_pr(client, task["id"], lambda p: p["state"] == "open", "a reopened pull request was not read")
     assert any(e["payload"].get("to") == "open" for e in _events(client, task["id"], "pull_request.updated"))
+
+
+def test_closed_and_reopened_at_once_the_delivery_goes_on(client: ApiClient, forge_project: dict, fake_github: FakeGitHub):
+    """People close and reopen a pull request to run its checks again: the
+    task does not end, and what they ask for next is still fixed."""
+    # The shortest way to a pull request: no simplifier, and the file the
+    # scripted reviewer asks for already there, so it raises nothing.
+    policy = {**forge_project["deliveryPolicy"], "simplify": False}
+    assert client.patch(f"/v1/projects/{forge_project['id']}", {"deliveryPolicy": policy}).status_code == 200
+    fake_github.commit_file("main", "FIXED.md", "Fixed.\n", "Already fixed")
+    task, pr = _open_pr(client, forge_project)
+    fixes = len(_fix_runs(client, task["id"]))
+    fake_github.close(pr["number"])
+    _wait_pr(client, task["id"], lambda p: p["state"] == "closed", "the close was not recorded")
+    fake_github.reopen(pr["number"])
+    _wait_pr(client, task["id"], lambda p: p["state"] == "open", "the reopen was not read")
+
+    fake_github.review(pr["number"], "CHANGES_REQUESTED", "Please also say goodbye.")
+    wait_until(lambda: len(_fix_runs(client, task["id"])) > fixes, timeout=30,
+               message="a change request after the reopen did not wake a fixer")
+    statuses = [e["payload"]["status"] for e in _events(client, task["id"], "task.status_changed")]
+    assert "aborted" not in statuses and _task(client, task["id"])["status"] != "aborted", statuses
 
 
 def test_reviewers_are_asked_from_dude(client: ApiClient, forge_project: dict, fake_github: FakeGitHub):

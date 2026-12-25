@@ -36,7 +36,7 @@ import time
 import requests
 
 from fake_github import FakeGitHub
-from helpers import ApiClient, provision_person, query, wait_until
+from helpers import ApiClient, close_grace_over, provision_person, query, wait_until
 from suites.test_chat_providers import Slack, _oauth, _requests
 
 
@@ -186,6 +186,7 @@ def test_an_epic_routed_from_slack_tells_the_thread_it_started_opened_a_pull_req
             fake_github.merge(pr["number"])
         else:
             fake_github.close(pr["number"])
+            close_grace_over(owner_dsn, task)
         wait_until(lambda: client.get(f"/v1/tasks/{task}").json()["status"] == end, timeout=60, message=f"{title} never ended {end}")
 
     prefix = ("Started the epic ", "Opened the first pull request for the epic ", "The epic ")
