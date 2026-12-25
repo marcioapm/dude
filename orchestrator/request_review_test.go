@@ -154,7 +154,7 @@ type reviewCase struct {
 	again   bool
 	github  func(method string, n githubCalls) bool // whether it fails a call (answering)
 	status  int                                     // with what; 502 when 0
-	made    bool
+	made    bool                                    // though it did what the call asked
 	// taken is taken back by the first DELETE, whatever its answer.
 	taken string
 
