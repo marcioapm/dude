@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -29,31 +30,35 @@ func TestAskingIsBounded(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	gh := forge.NewGitHub(forge.Credential{Auth: "pat", Secret: "x", APIBaseURL: srv.URL})
 	c := PRActionCheck{action: ActionRequestReview, slug: "acme/api", repo: "api", number: 7}
-	ended := make(chan func(), 2)
-	go func() {
-		err := askAgain(context.Background(), gh, c, []string{"ana"}, &PRActionDone{})
-		ended <- func() {
+	for name, ask := range map[string]func() error{
+		"again": func() error {
+			err := askAgain(context.Background(), gh, c, []string{"ana"}, &PRActionDone{})
 			var r Refusal
 			if !errors.As(err, &r) || r.Event == nil || r.Event.Payload["requestUnknown"] == nil {
-				t.Errorf("asking again answered %v, want a refusal recording it as unknown", err)
+				return fmt.Errorf("answered %v, want a refusal recording it as unknown", err)
 			}
-		}
-	}()
-	go func() {
-		var done PRActionDone
-		failed, unread := askNew(context.Background(), gh, c, []string{"bo"}, &done)
-		ended <- func() {
+			return nil
+		},
+		"new": func() error {
+			var done PRActionDone
+			failed, unread := askNew(context.Background(), gh, c, []string{"bo"}, &done)
 			if len(failed) != 1 || !unread || len(done.Asked)+len(done.Refused) != 0 {
-				t.Errorf("asking a new one: failed %v, unread %v, %+v", failed, unread, done)
+				return fmt.Errorf("failed %v, unread %v, %+v", failed, unread, done)
 			}
-		}
-	}()
-	for range 2 {
-		select {
-		case check := <-ended:
-			check()
-		case <-time.After(10 * time.Second):
-			t.Fatal("still asking after 10 s")
-		}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ended := make(chan error, 1)
+			go func() { ended <- ask() }()
+			select {
+			case err := <-ended:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("still asking after 10 s")
+			}
+		})
 	}
 }

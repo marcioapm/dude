@@ -295,8 +295,12 @@ func (c *rerequestClaim) ask(ctx context.Context, gh *forge.GitHub, slug string)
 		if err := c.mark(ctx, stale.Logins); err != nil {
 			return nil, err
 		}
+		if err := c.alive(ctx); err != nil {
+			return nil, err
+		}
+		rerr := gh.RequestReviewers(ctx, slug, c.number, stale.Logins)
 		var not []notAsked
-		asked, not, err = requestEach(ctx, gh, slug, c.number, stale.Logins, c.alive)
+		asked, not, err = requestEach(ctx, gh, slug, c.number, stale.Logins, rerr, c.alive)
 		if err != nil {
 			return nil, err
 		}
@@ -347,35 +351,25 @@ func (c *rerequestClaim) finish(ctx context.Context, st *State, payload map[stri
 	})
 }
 
-// requestEach asks for every login at once, and when GitHub refuses the
-// whole request — it does for one login it will not ask (no longer a
-// collaborator, say) — for each alone, so one refusal costs only that one.
-// Returns who was asked, and who was not with GitHub's answer. before
-// runs ahead of every POST; its error ends the sequence without that POST.
-func requestEach(ctx context.Context, gh *forge.GitHub, slug string, number int, logins []string,
-	before func(context.Context) error) (asked []string, not []notAsked, err error) {
-	if err := before(ctx); err != nil {
-		return nil, nil, err
-	}
-	return splitRefused(ctx, gh, slug, number, logins, gh.RequestReviewers(ctx, slug, number, logins), before)
-}
-
-// splitRefused goes on from rerr, GitHub's answer to the request for all of
-// logins, as requestEach does.
-func splitRefused(ctx context.Context, gh *forge.GitHub, slug string, number int, logins []string, rerr error,
+// requestEach goes on from rerr, GitHub's answer to one request for all of
+// logins. When GitHub refused it whole — it does for one login it will not
+// ask (no longer a collaborator, say) — each is asked for alone, so one
+// refusal costs only that one. Returns who was asked, and who was not with
+// GitHub's answer. before, if any, runs ahead of every POST; its error ends
+// the sequence without that POST.
+func requestEach(ctx context.Context, gh *forge.GitHub, slug string, number int, logins []string, rerr error,
 	before func(context.Context) error) (asked []string, not []notAsked, err error) {
 	if rerr == nil {
 		return logins, nil, nil
 	}
 	if len(logins) == 1 || !invalidRequest(rerr) {
-		for _, l := range logins {
-			not = append(not, notAsked{l, rerr})
-		}
-		return nil, not, nil
+		return nil, allNotAsked(logins, rerr), nil
 	}
 	for _, l := range logins {
-		if err := before(ctx); err != nil {
-			return nil, nil, err
+		if before != nil {
+			if err := before(ctx); err != nil {
+				return nil, nil, err
+			}
 		}
 		if rerr := gh.RequestReviewers(ctx, slug, number, []string{l}); rerr != nil {
 			not = append(not, notAsked{l, rerr})
@@ -390,6 +384,22 @@ func splitRefused(ctx context.Context, gh *forge.GitHub, slug string, number int
 type notAsked struct {
 	login string
 	err   error
+}
+
+func allNotAsked(logins []string, err error) []notAsked {
+	var out []notAsked
+	for _, l := range logins {
+		out = append(out, notAsked{l, err})
+	}
+	return out
+}
+
+func loginsOf(not []notAsked) []string {
+	var out []string
+	for _, n := range not {
+		out = append(out, n.login)
+	}
+	return out
 }
 
 // invalidRequest says GitHub answered 422: it will not take the request as

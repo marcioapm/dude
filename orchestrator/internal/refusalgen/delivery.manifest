@@ -137,7 +137,6 @@ rPendingReviewersUnread                 refusals/delivery/pr-actions/pending-rev
 rReviewNoLongerRequested                refusals/delivery/pr-actions/review-no-longer-requested
 rReviewRequestNotTaken                  refusals/delivery/pr-actions/review-request-not-taken
 rReviewRequestUnknown                   refusals/delivery/pr-actions/review-request-unknown
-rNewReviewRequestUnknown                refusals/delivery/pr-actions/new-review-request-unknown
 rNotReviewThread                        refusals/delivery/pr-actions/not-review-thread
 rNotThreadInYourFeedbackYou             refusals/delivery/pr-actions/not-thread-in-your-feedback-you
 rGithubReRunFailedChecksOn              refusals/delivery/pr-actions/github-re-run-failed-checks-on

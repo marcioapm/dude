@@ -2028,17 +2028,13 @@ dude could not read who is already asked to review %s#%d (%v): nobody was asked.
 
 ## refusals/delivery/pr-actions/review-no-longer-requested
 
-%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub failed the new one (%s). Nobody is asked in its place: call request_review for them again
+%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub failed the new one (%s). Call request_review for them again
 
 ## refusals/delivery/pr-actions/review-request-unknown
 
-dude cannot tell whether %s is still requested to review %s#%d: dude was taking the pending request back to make it anew, that failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is still asked, and asks who is not
+dude cannot tell whether %s is asked to review %s#%d: GitHub failed (%s), and could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not
 
 ## refusals/delivery/pr-actions/review-request-not-taken
 
-%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub will not take a new one (%s). Nobody is asked in its place. Do not call request_review for them again: the answer would be the same
-
-## refusals/delivery/pr-actions/new-review-request-unknown
-
-dude cannot tell whether %s was asked to review %s#%d: the request failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not
+%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub will not take a new one (%s). Do not call request_review for them again: the answer would be the same
 

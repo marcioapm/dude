@@ -345,10 +345,20 @@ func (s *Server) request(p *Pull, reviewer string) {
 		At: time.Now().UTC().Truncate(time.Second)})
 }
 
-// team is a team of the repository's owner as Requested names it.
-func (s *Server) team(slug string) string {
+// reviewRequest is what r, a call on p's requested_reviewers, says, and
+// whom it names, as Requested does.
+func (s *Server) reviewRequest(r *http.Request, p *Pull) (req ReviewRequest, named []string) {
+	var in struct {
+		Reviewers []string `json:"reviewers"`
+		Teams     []string `json:"team_reviewers"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	named = slices.Clone(in.Reviewers)
 	owner, _, _ := strings.Cut(s.Slug, "/")
-	return owner + "/" + slug
+	for _, t := range in.Teams {
+		named = append(named, owner+"/"+t)
+	}
+	return ReviewRequest{Number: p.Number, Logins: in.Reviewers, Teams: in.Teams, Auth: r.Header.Get("Authorization")}, named
 }
 
 // reviewRequestedEvents answers the timeline query for them.
@@ -1099,22 +1109,17 @@ func (s *Server) Handler() http.Handler {
 		write(w, 200, map[string]any{"merged": true, "sha": s.SHA(p.Head)})
 	})
 	mux.HandleFunc("POST "+prefix+"/pulls/{n}/requested_reviewers", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Reviewers []string `json:"reviewers"`
-			Teams     []string `json:"team_reviewers"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
 		if p := s.number(w, r); p != nil {
+			req, named := s.reviewRequest(r, p)
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			s.ReviewRequests = append(s.ReviewRequests, ReviewRequest{Number: p.Number, Logins: in.Reviewers, Teams: in.Teams,
-				Auth: r.Header.Get("Authorization")})
+			s.ReviewRequests = append(s.ReviewRequests, req)
 			if s.ReviewRequestStatus != 0 {
 				fail(w, s.ReviewRequestStatus, "Validation Failed")
 				return
 			}
 			// As GitHub: one login it will not ask refuses the whole request.
-			for _, l := range in.Reviewers {
+			for _, l := range named {
 				switch {
 				case strings.EqualFold(l, p.Author):
 					fail(w, 422, "Review cannot be requested from pull request author.")
@@ -1124,38 +1129,20 @@ func (s *Server) Handler() http.Handler {
 					return
 				}
 			}
-			for _, t := range in.Teams {
-				if s.Permissions[s.team(t)] == "none" {
-					fail(w, 422, "Reviews may only be requested from collaborators. One or more of the users or teams you specified is not a collaborator of the "+s.Slug+" repository.")
-					return
-				}
-			}
-			for _, l := range in.Reviewers {
+			for _, l := range named {
 				s.request(p, l)
-			}
-			for _, t := range in.Teams {
-				s.request(p, s.team(t))
 			}
 			write(w, 201, s.pullJSON(p))
 		}
 	})
 	mux.HandleFunc("DELETE "+prefix+"/pulls/{n}/requested_reviewers", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Reviewers []string `json:"reviewers"`
-			Teams     []string `json:"team_reviewers"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
 		if p := s.number(w, r); p != nil {
+			req, named := s.reviewRequest(r, p)
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			s.ReviewRemovals = append(s.ReviewRemovals, ReviewRequest{Number: p.Number, Logins: in.Reviewers, Teams: in.Teams,
-				Auth: r.Header.Get("Authorization")})
-			gone := slices.Clone(in.Reviewers)
-			for _, t := range in.Teams {
-				gone = append(gone, s.team(t))
-			}
+			s.ReviewRemovals = append(s.ReviewRemovals, req)
 			p.Requested = slices.DeleteFunc(p.Requested, func(l string) bool {
-				return slices.ContainsFunc(gone, func(g string) bool { return strings.EqualFold(g, l) })
+				return slices.ContainsFunc(named, func(g string) bool { return strings.EqualFold(g, l) })
 			})
 			write(w, 200, s.pullJSON(p))
 		}

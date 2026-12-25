@@ -166,10 +166,10 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
       }
       // An agent's request, or a person's: who was asked, and who was not and why.
       if (p.action === "request_review" || p.action === "reviewers") {
-        const names = (v: unknown) => (Array.isArray(v) ? v : []).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
+        const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+        const names = (v: unknown) => list(v).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
         const again = names(p.askedAgain);
-        const asked = names(Array.isArray(p.logins) && Array.isArray(p.askedAgain)
-          ? p.logins.filter((l) => !(p.askedAgain as unknown[]).includes(l)) : p.logins);
+        const asked = names(list(p.logins).filter((l) => !list(p.askedAgain).includes(l)));
         const [already, refused] = [names(p.alreadyAsked), names(p.refused)];
         const [gone, unknown] = [names(p.noLongerRequested), names(p.requestUnknown)];
         const parts = [
