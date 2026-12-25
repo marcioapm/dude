@@ -2658,6 +2658,17 @@ func (s *Syncer) finish(ctx context.Context, r phaseRun) (bool, error) {
 	// as lux was told, at submit or as a resume added one. Work on nothing
 	// it may change publishes only what it wrote for people.
 	pushes := r.PushBranch != "" && r.HoldsPushable
+	if pushes {
+		// Its pull request closed, maybe for a moment: pushed once it is
+		// open again, never if the delivery ends (which aborts the Run).
+		var held bool
+		if err := s.DB.InOrg(ctx, r.Org, func(tx pgx.Tx) (err error) {
+			held, err = delivery.HoldsPushTx(ctx, tx, r.TaskID)
+			return err
+		}); err != nil || held {
+			return err != nil, err
+		}
+	}
 	// A gated phase's checks report is judged before its push is asked
 	// for: nothing leaves the Run unverified. A Run lux reports over is
 	// failed below, kept, as before; its report is judged when a person

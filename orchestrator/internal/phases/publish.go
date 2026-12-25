@@ -363,12 +363,17 @@ func (s *Syncer) eventsRead(ctx context.Context, p publishRow, after int64) {
 // measurePublish checks a pushed publish against the task branch — each
 // pushed commit descends from its head, something was committed, and it
 // is within the project's limit — then reserves it with its moves, and
-// moves. Refused, with nothing moved, when any check fails or its
-// conductor or task can no longer publish.
+// moves. Held by a close (delivery.ErrPublishHeld), it stays pushed.
+// Refused, with nothing moved, when any check fails or its conductor or
+// task can no longer publish.
 func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 	var target delivery.PublishTarget
 	var repos []delivery.Repository
+	var held bool
 	if err := s.DB.InOrg(ctx, p.Org, func(tx pgx.Tx) (err error) {
+		if held, err = delivery.HoldsPushTx(ctx, tx, p.TaskID); err != nil {
+			return err
+		}
 		if target, err = delivery.LoadPublishTarget(ctx, tx, p.of()); err != nil {
 			return err
 		}
@@ -379,6 +384,12 @@ func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 	}
 	if target.Refused != "" {
 		return s.refusePublish(ctx, p, target.Refused)
+	}
+	if held {
+		// ReservePublishTx decides it. Read here too, or GitHub would be
+		// asked to compare every askedEvery for as long as it is held.
+		s.publishAt(ctx, p, askedEvery, false)
+		return nil
 	}
 	if !target.Settled {
 		// A step of the delivery is running: its heads may move.
@@ -493,6 +504,9 @@ func (s *Syncer) measurePublish(ctx context.Context, p publishRow) error {
 		return err
 	})
 	switch {
+	case errors.Is(err, delivery.ErrPublishHeld):
+		s.publishAt(ctx, p, askedEvery, false)
+		return nil
 	case errors.Is(err, delivery.ErrNotReserved):
 		// Measured against what is no longer the task's: again.
 		s.publishAt(ctx, p, time.Second, false)

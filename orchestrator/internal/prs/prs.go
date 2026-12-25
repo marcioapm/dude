@@ -218,6 +218,9 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 	// a delivery not running acts on no signal (PRFeedbackUnheardTx).
 	var decider, voice string
 	var live bool
+	// Closed with every other one of its delivery's, which has yet to say
+	// whether that ends it (delivery.CloseUndecidedTx).
+	var undecided bool
 	var recorded []string // the events this sync appended: what changed
 	// dude's own review threads, with the finding each is for: on a
 	// review-only task, a reply in one of them is addressed to dude as a
@@ -375,7 +378,7 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 			had_ci = $8, head_seen_at = CASE WHEN $7::boolean OR head_seen_at IS NULL THEN now() ELSE head_seen_at END, mergeable_state = $9, behind_by = $10, checks_json = $11::jsonb,
 			reviews_json = $12::jsonb, unresolved_threads = $13, checks_pending_since = $15,
 			merged_at = CASE WHEN $2 = 'merged' THEN COALESCE(merged_at, now()) ELSE merged_at END,
-			closed_at = CASE WHEN $2 = 'closed' THEN COALESCE(closed_at, now()) ELSE closed_at END,
+			closed_at = CASE WHEN $2 = 'closed' AND (state <> 'closed' OR closed_at IS NULL) THEN now() ELSE closed_at END,
 			merge_commit_sha = CASE WHEN $2 = 'merged' THEN COALESCE(merge_commit_sha, CASE WHEN $16 ~ '^[0-9a-f]{40,64}$' THEN $16 END) ELSE merge_commit_sha END
 			WHERE id = $1 AND updated_at = $14`, pr.ID, status.State, status.Checks, status.Review, status.HeadSHA, cursor, newHead, hadCI,
 			status.Mergeable, status.BehindBy, checksJSON, reviewsJSON, status.UnresolvedThreads, pr.UpdatedAt, pendingSince, status.MergeSHA)
@@ -549,14 +552,28 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 		if err != nil {
 			return err
 		}
+		if status.State == forge.StateClosed {
+			if undecided, err = delivery.CloseUndecidedTx(ctx, tx, workflowRunID); err != nil {
+				return err
+			}
+		}
+		if undecided && len(approvals) > 0 {
+			// Told to nobody while it may yet be reopened, and recorded
+			// above: stored as untold, they are new to the reopen's sync.
+			untold, _ := json.Marshal(untoldApprovals(status.Reviews, approvals))
+			if _, err := tx.Exec(ctx, `UPDATE pull_requests SET reviews_json = $2::jsonb WHERE id = $1`, pr.ID, untold); err != nil {
+				return err
+			}
+		}
 		// Its end is the conductor's to close out, recorded here with the
 		// end itself: the workflow may be waiting on something else (a
 		// person's decision on a sibling closed), and hear of it never. A
 		// quiet conductor has nothing to close out: it is not resumed for it.
 		// A move between open states (draft to open, a reopen) ends
 		// nothing: it goes on to the approvals below, which this sync
-		// alone reads (reviews_json is recorded with it).
-		if status.State != pr.State && !isOpen(status.State) && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
+		// alone reads (reviews_json is recorded with it). A close that may
+		// yet be reopened is the workflow's to tell, once it ends on it.
+		if status.State != pr.State && !isOpen(status.State) && !undecided && decider == delivery.DeciderConductor && voice != delivery.VoiceQuiet {
 			return delivery.CloseOutTx(ctx, tx, org, pr.TaskID, pr.RepoName, pr.Number, status.State)
 		}
 		// A reviewer's approval is the conductor's to act on, gated as a
@@ -627,6 +644,20 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 			return err
 		}
 	}
+	// Feedback read while closed is recorded, so the reopen's sync will not
+	// find it new: kept in the delivery's inbox now, behind the close.
+	if undecided {
+		was, asOpen := prior, status
+		was.State, asOpen.State = forge.StateOpen, forge.StateOpen
+		if kept := forge.Classify(was, asOpen, permitted, s.FactoryLogins); kept != nil && kept.Kind == "actionable" {
+			if kept.Feedback, err = s.withBots(ctx, org, gh, pr, kept.Feedback); err != nil {
+				return err
+			}
+			if err := s.signal(ctx, org, kept, signalKey(pr, status, kept, permitted, recorded, stuckFor, pendingSince), workflowRunID); err != nil {
+				return err
+			}
+		}
+	}
 	// Checks no longer pending while a person is asked about them being
 	// stuck: the delivery waits on the pull request again, as their wait
 	// would have it. Read without a lock first: a sync takes the
@@ -648,7 +679,7 @@ func (s *Syncer) sync(ctx context.Context, org, prID string) error {
 	// sync, a person's Update branch, GitHub's own still land one); what
 	// makes one harmless is the writer's publish merging itself in
 	// (advance.Branch).
-	if status.Mergeable == forge.MergeBehind && gh.Settings.WhenBehind == "update" && workflowStep == "awaitPullRequest" && signal == nil {
+	if isOpen(status.State) && status.Mergeable == forge.MergeBehind && gh.Settings.WhenBehind == "update" && workflowStep == "awaitPullRequest" && signal == nil {
 		s.updateBranch(ctx, org, gh, slug, pr, status.HeadSHA)
 	}
 	return nil
@@ -805,10 +836,10 @@ func signalKey(pr tracked, status forge.Status, signal *forge.Signal, permitted 
 	}
 	// Readiness can come and go on the same head (approved, dismissed,
 	// approved again), and so can a conflict (resolved, then main moves
-	// into it again): each time is its own change, recorded as its own
-	// event. A second delivery of the same change records none, and is
-	// not classified as a change at all.
-	if signal.Kind == "readiness" || signal.Kind == "conflict" {
+	// into it again), and a close (reopened, then closed again): each time
+	// is its own change, recorded as its own event. A second delivery of
+	// the same change records none, and is not classified as a change at all.
+	if signal.Kind == "readiness" || signal.Kind == "conflict" || signal.Kind == "terminal" {
 		key += ":" + strings.Join(recorded, ",")
 	}
 	// Still stuck after a person chose to wait: asked again once as long
@@ -919,6 +950,19 @@ func (s *Syncer) newApprovals(ctx context.Context, gh *forge.GitHub, before []by
 		return nil, err
 	}
 	return slices.DeleteFunc(out, func(r forge.Review) bool { return strings.EqualFold(r.Login, self) }), nil
+}
+
+// untoldApprovals is reviews with the head of each of approvals no commit:
+// newApprovals finds it new when it is read again, and newReviews, which the
+// activity is written from, does not.
+func untoldApprovals(reviews, approvals []forge.Review) []forge.Review {
+	out := slices.Clone(reviews)
+	for i := range out {
+		if slices.ContainsFunc(approvals, func(a forge.Review) bool { return a.Login == out[i].Login }) {
+			out[i].Head = "untold"
+		}
+	}
+	return out
 }
 
 // newReviews: the reviewers whose word changed since the last sync, for

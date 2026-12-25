@@ -2,8 +2,10 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -16,14 +18,142 @@ import (
 // step it is at once a pull request exists. Every step that parks while the
 // delivery has one also waits on pr.ended (awaitEnded), and a step woken by
 // it first ends the loop when the recorded states say it is over (endable).
-// awaitPullRequest reads the end from pr.feedback.
+// awaitPullRequest is not wrapped: it reads the end itself, from either.
+//
+// Closed is not yet over: people close and reopen a pull request within
+// moments, to run its checks again. With every one closed and none merged,
+// the end waits closeGrace from the last close, then for GitHub to say they
+// are still closed (endStates). Until then nothing is stopped, withdrawn,
+// told or pushed (CloseUndecidedTx, HoldsPushTx).
+
+// closeGrace is how long a delivery whose pull requests are all closed
+// waits for a reopen before it ends, from the last close dude recorded.
+const closeGrace = 2 * time.Minute
+
+// closeGraceRecheck is how often the wait looks at the recorded states: a
+// Wait holds every signal back, a reopen's too, and what comes after a
+// reopen should not sit out the rest of the grace.
+const closeGraceRecheck = 10 * time.Second
+
+// How long past the grace GitHub refusing to say whether they are still
+// closed (a token revoked, a repository gone) is asked again, and how often
+// at most: then the recorded states decide, for nothing else would end the
+// delivery, or let go of what waits on its end.
+const (
+	closeRefusedFor   = 10 * time.Minute
+	closeRefusedRetry = 30 * time.Second
+)
+
+// endStates are the delivery's pull requests' states for deciding whether
+// it is over: as recorded, unless all are closed and none merged. Then it is
+// a Wait until closeGrace has passed, the step's signals kept unread, and
+// after it the states as GitHub has them now, or as recorded once it has
+// refused to say for closeRefusedFor.
+func (w *steps) endStates(ctx context.Context, sc workflow.StepContext, st *State) ([]PullRequestState, error) {
+	states, err := w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
+	if err != nil || !allClosed(states) {
+		return states, err
+	}
+	var last time.Time
+	for _, p := range states {
+		if p.ClosedAt != nil && p.ClosedAt.After(last) {
+			last = *p.ClosedAt
+		}
+	}
+	if left := time.Until(last.Add(closeGrace)); left > 0 {
+		return nil, workflow.Wait{After: min(left, closeGraceRecheck), Why: "the pull request was closed: waiting for a reopen before ending"}
+	}
+	if w.s.SyncPullRequest == nil {
+		return states, nil
+	}
+	var refused error
+	for _, p := range states {
+		if err := w.s.SyncPullRequest(ctx, sc.OrganizationID, p.ID); err != nil {
+			err = fmt.Errorf("reading whether %s#%d is still closed: %w", p.Repo, p.Number, err)
+			if forge.Transient(err) {
+				return nil, forgeWait(err)
+			}
+			refused = err
+		}
+	}
+	states, err = w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
+	if err == nil && refused != nil && allClosed(states) {
+		// A Wait, not a failed attempt: with its signal unread the step is
+		// runnable at once, and the attempts would be spent in a moment.
+		// GitHub's own wait is kept to, but not past the last ask.
+		if left := time.Until(last.Add(closeGrace + closeRefusedFor)); left > 0 {
+			return nil, workflow.Wait{After: min(max(forge.RetryAfter(refused), closeRefusedRetry), left), Why: refused.Error()}
+		}
+	}
+	return states, err
+}
+
+// allClosed says every one of states is closed, none merged.
+func allClosed(states []PullRequestState) bool {
+	return len(states) > 0 && countStates(states).closed == len(states)
+}
+
+// liveWithAll (SQL, over workflow_runs w): the delivery is live, and has
+// pull requests, all recorded in one of states.
+func liveWithAll(states string) string {
+	const its = `SELECT 1 FROM pull_requests p WHERE p.task_id = w.task_id AND w.state->'pullRequestIds' ? p.id`
+	return `(w.status IN ('running', 'waiting') AND EXISTS (` + its + `)
+	AND NOT EXISTS (` + its + ` AND p.state NOT IN (` + states + `)))`
+}
+
+// closeUndecided (SQL, over workflow_runs w) is allClosed as recorded, of a
+// delivery still live to decide on it.
+var closeUndecided = liveWithAll(`'closed'`)
+
+// CloseUndecidedTx says the delivery's pull requests are all closed and it
+// has not ended for it: whether they are finished is its to say (endStates).
+func CloseUndecidedTx(ctx context.Context, tx pgx.Tx, workflowRunID string) (undecided bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.id = $1 AND `+closeUndecided+`)`,
+		workflowRunID).Scan(&undecided)
+	return undecided, err
+}
+
+// endUnread (SQL, over workflow_runs w): pr.ended is in the delivery's
+// inbox, as the grace keeps it. What waits for the delivery to decide waits
+// only while this will have it decide: with no signal coming (lost with a
+// crash), a held fixer would never finish and the delivery would wait on it
+// for good. Not the terminal pr.feedback sent with it: only awaitPullRequest
+// reads that one, and a delivery gone on to other work never does.
+const endUnread = `EXISTS (SELECT 1 FROM workflow_signals s
+	WHERE s.workflow_run_id = w.id AND s.consumed_at IS NULL AND s.name = '` + SignalPullRequestEnded + `')`
+
+// pushHeld (SQL, over workflow_runs w): none of the delivery's pull requests
+// is open and it has yet to read so. Merged ones count: reopened and merged
+// within the grace, the writer is stopped only once the delivery's step,
+// asleep for the grace, wakes.
+var pushHeld = `(` + liveWithAll(`'closed', 'merged'`) + ` AND ` + endUnread + `)`
+
+// closeHeldOn (SQL, over pull_requests pr): the delivery pr is of has yet
+// to decide on its close (closeUndecided), and will (endUnread).
+var closeHeldOn = `EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = pr.task_id
+	AND w.state->'pullRequestIds' ? pr.id AND ` + closeUndecided + ` AND ` + endUnread + `)`
+
+// HoldsPushTx says nothing may be pushed to the task's branch for now: its
+// delivery has yet to decide on its pull requests' end (pushHeld). Released
+// by a reopen or as the delivery reads the end, so nothing that comes before
+// that reading may wait for what this holds: a step's wait for a writer is
+// a writerWait, and a publish is held before it is moving (ErrPublishHeld).
+func HoldsPushTx(ctx context.Context, tx pgx.Tx, taskID string) (held bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.task_id = $1 AND w.workflow_type = $2
+		AND `+pushHeld+`)`, taskID, WorkflowType).Scan(&held)
+	return held, err
+}
 
 // endable wraps a delivery step: woken by pr.ended, it ends the loop
 // (endedBeforeOpening) instead of running, when none is open any more.
 func (w *steps) endable(step workflow.Step) workflow.Step {
 	return func(ctx context.Context, sc workflow.StepContext) (workflow.Result, error) {
 		if !prEnded(sc) {
-			return step(ctx, sc)
+			res, err := step(ctx, sc)
+			if errors.As(err, new(writerWait)) {
+				return w.endedForWriter(ctx, sc, res, err)
+			}
+			return res, err
 		}
 		st, err := load(sc)
 		if err != nil {
@@ -52,6 +182,36 @@ func (w *steps) endable(step workflow.Step) workflow.Step {
 		}
 		return step(ctx, sc)
 	}
+}
+
+// writerWait is a step's Wait for a live writer of the task branch. A step
+// a plain transition reached awaits no signal, so it never sees pr.ended,
+// which is what the writer's held push waits on (pushHeld).
+type writerWait struct{ workflow.Wait }
+
+func (e writerWait) Unwrap() error { return e.Wait }
+
+// endedForWriter goes on from a step's writerWait: with the writer's push
+// held, the delivery ends here (endedBeforeOpening) as it would the next
+// time it parked, for neither would ever go on.
+func (w *steps) endedForWriter(ctx context.Context, sc workflow.StepContext, res workflow.Result, wait error) (workflow.Result, error) {
+	st, err := load(sc)
+	if err != nil {
+		return workflow.Result{}, err
+	}
+	var held bool
+	if err := w.s.DB.InOrg(ctx, sc.OrganizationID, func(tx pgx.Tx) (err error) {
+		held, err = HoldsPushTx(ctx, tx, st.TaskID)
+		return err
+	}); err != nil {
+		return workflow.Result{}, err
+	}
+	if held {
+		if end, ended, err := w.endedBeforeOpening(ctx, sc, st); ended || err != nil {
+			return end, err
+		}
+	}
+	return res, wait
 }
 
 // prEnded says whether the signals carry pr.ended.
@@ -141,7 +301,7 @@ func (w *steps) heldPullRequestEnded(ctx context.Context, sc workflow.StepContex
 	if len(st.PullRequestIDs) == 0 {
 		return workflow.Result{}, false, nil
 	}
-	states, err := w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
+	states, err := w.endStates(ctx, sc, st)
 	if err != nil {
 		return workflow.Result{}, false, err
 	}
@@ -156,11 +316,24 @@ func (w *steps) heldPullRequestEnded(ctx context.Context, sc workflow.StepContex
 // pull request is opened and no fix promoted past the loop's end. A mixed
 // end a person chose to wait on still has one open, so it is not asked again.
 func (w *steps) endedBeforeOpening(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, bool, error) {
+	return w.endWhen(ctx, sc, st, func(states []PullRequestState) bool { return countStates(states).open == 0 })
+}
+
+// closedBeforeOpening is endedBeforeOpening for pull requests all closed
+// alone: a step that posts, opens or asks on them waits out the grace too,
+// while work past a merged one still gets a pull request of its own.
+func (w *steps) closedBeforeOpening(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, bool, error) {
+	return w.endWhen(ctx, sc, st, allClosed)
+}
+
+// endWhen ends the delivery (endLoop) when over says its pull requests'
+// states (endStates) end it.
+func (w *steps) endWhen(ctx context.Context, sc workflow.StepContext, st *State, over func([]PullRequestState) bool) (workflow.Result, bool, error) {
 	if len(st.PullRequestIDs) == 0 {
 		return workflow.Result{}, false, nil
 	}
-	states, err := w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
-	if err != nil || countStates(states).open > 0 {
+	states, err := w.endStates(ctx, sc, st)
+	if err != nil || !over(states) {
 		return workflow.Result{}, false, err
 	}
 	res, _, err := w.endLoop(ctx, sc, st, states)
@@ -212,7 +385,7 @@ func (w *steps) endLoop(ctx context.Context, sc workflow.StepContext, st *State,
 	st.Escalation, st.Directed, st.Integration, st.FixRange, st.PRFixAfter = nil, nil, nil, nil, nil
 	st.SimplifyRetried = false
 	st.PendingRunIDs, st.ReviewRunIDs, st.PRFeedback, st.QuestionsHeld = nil, nil, nil, false
-	res, finished, err := w.pullRequestEnded(ctx, sc, st)
+	res, finished, err := w.pullRequestEnded(ctx, sc, st, states)
 	if res.State == nil {
 		// Ended here, the delivery keeps nothing it was waiting on.
 		res.State = st

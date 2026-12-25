@@ -305,10 +305,11 @@ func prEndedItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error)
 	it := waitItem{Kind: "prEnded", PR: c.PRName, How: c.How, rank: rankWaiting}
 	var title string
 	var at *time.Time
+	var undecided bool // closed, and may be reopened in a moment: not an end to tell yet
 	if c.PR != "" {
 		var merged, closed *time.Time
-		if err := tx.QueryRow(ctx, `SELECT state::text, title, merged_at, closed_at FROM pull_requests WHERE id = $1`, c.PR).
-			Scan(&it.State, &title, &merged, &closed); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT state::text, title, merged_at, closed_at, `+closeHeldOn+` FROM pull_requests pr WHERE id = $1`, c.PR).
+			Scan(&it.State, &title, &merged, &closed, &undecided); err != nil {
 			return it, err
 		}
 		if it.State == forge.StateMerged {
@@ -333,7 +334,7 @@ func prEndedItemTx(ctx context.Context, tx pgx.Tx, c waitCond) (waitItem, error)
 	if at != nil {
 		it.At = at.UTC().Format("2006-01-02 15:04")
 	}
-	if prEndedWants(c.How, it.State) {
+	if !undecided && prEndedWants(c.How, it.State) {
 		it.Ended = true
 		it.rank = rankGood
 		if it.State == forge.StateClosed {

@@ -1234,7 +1234,7 @@ func incompleteFindingsTx(ctx context.Context, tx pgx.Tx, st *State, repo, head 
 // due at the head GitHub shows; everything else is context for the next
 // round (PR 5), and wakes nobody here.
 func (w *steps) awaitReviewOnly(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, error) {
-	ended, rerun, recheck, checks := false, false, false, false
+	ended, rerun, recheck, checks := prEnded(sc), false, false, false
 	for _, sig := range sc.Signals {
 		if sig.Name != SignalPRFeedback {
 			continue
@@ -1260,6 +1260,14 @@ func (w *steps) awaitReviewOnly(ctx context.Context, sc workflow.StepContext, st
 	if st.ReweighAt != nil && (len(sc.Signals) == 0 || !time.Now().Before(*st.ReweighAt)) {
 		rerun = true
 	}
+	// Before anything is written: a close's grace runs the step again.
+	var states []PullRequestState
+	if ended {
+		var err error
+		if states, err = w.endStates(ctx, sc, st); err != nil {
+			return workflow.Result{}, err
+		}
+	}
 	// Questions to the author past their timeout, on dude's clock (design
 	// §7.6): a finding's withdrawn, the verdict weighed again; the next
 	// one's due time wakes this wait, no agent running.
@@ -1269,7 +1277,7 @@ func (w *steps) awaitReviewOnly(ctx context.Context, sc workflow.StepContext, st
 	}
 	recheck = recheck || expired
 	if ended {
-		if res, finished, err := w.pullRequestEnded(ctx, sc, st); err != nil || finished {
+		if res, finished, err := w.pullRequestEnded(ctx, sc, st, states); err != nil || finished {
 			return res, err
 		}
 	}

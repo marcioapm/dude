@@ -20,7 +20,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from fake_github import FakeGitHub
-from helpers import relay_writer_question, forward_repository_request, finish_question_relay, ApiClient, ask_person_about_escalation, create_api_key, open_my_settings, open_org_settings, open_overview_section, sign_in, toast, two_frames, wait_for_escalation, wait_until
+from helpers import relay_writer_question, forward_repository_request, finish_question_relay, ApiClient, ask_person_about_escalation, close_grace_over, create_api_key, open_my_settings, open_org_settings, open_overview_section, sign_in, toast, two_frames, wait_for_escalation, wait_until
 
 pytestmark = pytest.mark.ui
 
@@ -1846,7 +1846,8 @@ def test_owner_can_stop_a_conductor_held_escalation_with_the_keyboard(
 
 
 def test_a_task_started_over_shows_one_attempt_at_a_time(
-    page: Page, web_url: str, client: ApiClient, org: dict, forge_project: dict, fake_github: FakeGitHub, console_errors: list
+    page: Page, web_url: str, client: ApiClient, org: dict, forge_project: dict, fake_github: FakeGitHub, owner_dsn: str,
+    console_errors: list
 ):
     """Attempt 1 reaches a pull request with a finding, its pull request is
     closed, and the task is started over; attempt 2 reaches its own. The page
@@ -1859,6 +1860,7 @@ def test_a_task_started_over_shows_one_attempt_at_a_time(
     pr = wait_until(lambda: client.get("/v1/pull-requests", params={"taskId": item["id"]}).json()["pullRequests"],
                     timeout=180, message="attempt 1 opened no pull request")[0]
     fake_github.close(pr["number"])
+    close_grace_over(owner_dsn, item["id"])
     wait_until(lambda: client.get(f"/v1/tasks/{item['id']}").json()["status"] == "aborted",
                timeout=60, message="closing the pull request did not stop the task")
     resp = client.post(f"/v1/tasks/{item['id']}/recover", {"action": "restart", "note": "Smaller this time."})
