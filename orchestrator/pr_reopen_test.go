@@ -101,6 +101,80 @@ func conductedWait(t *testing.T) (*world, string) {
 	return w, task
 }
 
+// fixerAtWork is a delivery whose one pull request fixer works until its
+// turn is ended; the fixer's lux run.
+func fixerAtWork(t *testing.T) (w *world, task, luxID string) {
+	t.Helper()
+	w = newWorld(t)
+	w.hangFixers()
+	task = w.reviewing()
+	w.gh.Comment(1, "alice", "Please rename the greeting.")
+	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
+	return w, task, w.runningFixerLuxID(task)
+}
+
+// turnOver ends the fixer's turn and waits until dude has read it.
+func (w *world) turnOver(luxID string) {
+	w.t.Helper()
+	w.lux.EndTurn(luxID)
+	w.until("the fixer's turn over", func() bool {
+		return w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND turn_done_at IS NOT NULL`, luxID) == 1
+	})
+}
+
+// pushesAsked counts the pushes asked of lux for its run.
+func (w *world) pushesAsked(luxID string) int {
+	w.t.Helper()
+	return w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND push_request_id IS NOT NULL`, luxID)
+}
+
+// pullsAnswer has GitHub answer status to every read of the pull request, 0
+// for its own answer; the func returned changes it.
+func (w *world) pullsAnswer(status int) (answer func(int)) {
+	w.gh.Set(func(s *fakegithub.Server) {
+		s.Intercept = func(r *http.Request) int {
+			if strings.HasSuffix(r.URL.Path, "/pulls/1") {
+				return status
+			}
+			return 0
+		}
+	})
+	return func(next int) { w.gh.Set(func(*fakegithub.Server) { status = next }) }
+}
+
+// looks has the delivery look at the close n times, with no sync.
+func (w *world) looks(task string, n int) {
+	w.t.Helper()
+	for range n {
+		w.lookAgain(task)
+		w.pump()
+	}
+}
+
+// goesOnWaiting: the grace is over for the delivery, which waits on its pull
+// request again, nothing of it ended.
+func (w *world) goesOnWaiting(task string) {
+	w.t.Helper()
+	w.lookAgain(task)
+	w.until("waiting on the pull request", func() bool {
+		return w.waitingOnPR(task) && w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND wait_until IS NULL`, task) == 1
+	})
+	w.untouched(task)
+}
+
+// justClosed gives the delivery a pull request closed now, its pr.ended
+// unread; returns the task branch's head.
+func (e *editing) justClosed() string {
+	e.t.Helper()
+	head := e.pullRequestRow("closed")
+	mustExec(e.t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
+	mustExec(e.t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
+	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
+		e.t.Fatal(err)
+	}
+	return head
+}
+
 func TestAReopenWithinTheGraceGoesOnWaiting(t *testing.T) {
 	w, task := conductedWait(t)
 	w.syncs(3)
@@ -120,25 +194,17 @@ func TestAReopenWithinTheGraceGoesOnWaiting(t *testing.T) {
 // The fixer goes on through the close. Its turn over within the grace, what
 // it made is not pushed; reopened, it lands on the same pull request.
 func TestAReopenWithinTheGraceKeepsTheFixerAtWork(t *testing.T) {
-	w := newWorld(t)
-	w.hangFixers()
-	task := w.reviewing()
-	w.gh.Comment(1, "alice", "Please rename the greeting.")
-	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
-	luxID, branch := w.runningFixerLuxID(task), w.gh.Pull(1).Head
-	fixer := w.str(`SELECT id FROM runs WHERE lux_run_id = $1`, luxID)
+	w, task, luxID := fixerAtWork(t)
+	branch := w.gh.Pull(1).Head
 	before := w.gh.SHA(branch)
 	w.gh.Close(1)
 	w.closedFor(task)
-	w.lux.EndTurn(luxID)
-	w.until("the fixer's turn over", func() bool {
-		return w.count(`SELECT count(*) FROM runs WHERE id = $1 AND turn_done_at IS NOT NULL`, fixer) == 1
-	})
+	w.turnOver(luxID)
 	w.closedFor(task)
 	if n := w.count(runningFixers, task); n != 1 {
 		t.Fatalf("the fixer did not wait for the reopen\n%s", w.describeRuns())
 	}
-	if n := w.count(`SELECT count(*) FROM runs WHERE id = $1 AND push_request_id IS NOT NULL`, fixer); n != 0 || w.gh.SHA(branch) != before {
+	if n := w.pushesAsked(luxID); n != 0 || w.gh.SHA(branch) != before {
 		t.Fatalf("pushed for a closed pull request (%d asked)", n)
 	}
 	w.reopened(task)
@@ -308,31 +374,16 @@ func TestTheEndOfTheCloseGraceIsReadFromGitHub(t *testing.T) {
 	w, task := conductedWait(t)
 	w.gh.Close(1)
 	w.closedFor(task)
-	down := true
-	w.gh.Set(func(s *fakegithub.Server) {
-		s.Intercept = func(r *http.Request) int {
-			if down && strings.HasSuffix(r.URL.Path, "/pulls/1") {
-				return http.StatusBadGateway
-			}
-			return 0
-		}
-	})
+	answer := w.pullsAnswer(http.StatusBadGateway)
 	w.closeGraceOver(task)
-	for range 7 {
-		w.pump()
-		w.lookAgain(task)
-	}
+	w.looks(task, 7)
 	w.untouched(task)
 	if e := w.str(`SELECT COALESCE(last_error, '') FROM workflow_runs WHERE task_id = $1`, task); !strings.Contains(e, "still closed") {
 		t.Fatalf("the delivery waits on %q, want GitHub's answer", e)
 	}
 	w.gh.Reopen(1)
-	w.gh.Set(func(*fakegithub.Server) { down = false })
-	w.lookAgain(task)
-	w.until("waiting on the pull request", func() bool {
-		return w.waitingOnPR(task) && w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND wait_until IS NULL`, task) == 1
-	})
-	w.untouched(task)
+	answer(0)
+	w.goesOnWaiting(task)
 }
 
 // A review-only task waits too: its author's close and reopen leaves the
@@ -358,12 +409,7 @@ func TestAReviewOnlyTaskWaitsOutTheCloseGrace(t *testing.T) {
 // again, it is refused as any is past an open one.
 func TestAConductorsPublishWaitsOutTheCloseGrace(t *testing.T) {
 	e, _ := newCommitted(t)
-	head := e.pullRequestRow("closed")
-	mustExec(t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
-	mustExec(t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
-	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
-		t.Fatal(err)
-	}
+	head := e.justClosed()
 	id := e.publish()
 	e.heldPushed(id)
 	if got := e.gh.SHA(e.branch); got != head {
@@ -515,12 +561,7 @@ func TestAPersonEndsATaskWithAHeldPublishAtOnce(t *testing.T) {
 // Closed between the publish's comparison and its reservation: held there.
 func TestACloseBeforeTheReservationHoldsThePublish(t *testing.T) {
 	e, g, id := pausedAtCompare(t)
-	before := e.pullRequestRow("closed")
-	mustExec(t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
-	mustExec(t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
-	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
-		t.Fatal(err)
-	}
+	before := e.justClosed()
 	g.release()
 	e.until("the publish carried on", func() bool {
 		return e.count(`SELECT count(*) FROM conductor_publishes WHERE id = $1 AND (status <> 'pushed' OR next_attempt_at IS NOT NULL)`, id) == 1
@@ -528,19 +569,6 @@ func TestACloseBeforeTheReservationHoldsThePublish(t *testing.T) {
 	if s := e.str(`SELECT status FROM conductor_publishes WHERE id = $1`, id); s != delivery.PublishPushed || e.gh.SHA(e.branch) != before {
 		t.Fatalf("the publish is %s, want pushed", s)
 	}
-}
-
-// justClosed gives the delivery a pull request closed now, its pr.ended
-// unread; returns the task branch's head.
-func (e *editing) justClosed() string {
-	e.t.Helper()
-	head := e.pullRequestRow("closed")
-	mustExec(e.t, e.owner, `UPDATE pull_requests SET closed_at = now() WHERE id = 'pr_edit'`)
-	mustExec(e.t, e.owner, `UPDATE workflow_runs SET state = state || '{"pullRequestIds":["pr_edit"]}' WHERE task_id = $1`, e.task)
-	if err := e.runtime.Signal(context.Background(), e.org, e.deliveryOf(e.task), delivery.SignalPullRequestEnded, map[string]any{}, "ended"); err != nil {
-		e.t.Fatal(err)
-	}
-	return head
 }
 
 // Closed once the publish is moving, before its move is sent: it finishes.
@@ -647,43 +675,23 @@ func TestAFixDoesNotStartWithinTheCloseGrace(t *testing.T) {
 	w.until("the fix", func() bool { w.sync(); w.lookAgain(task); return w.fixes(task) == 1 })
 }
 
-// pullsAnswer has GitHub answer status to every read of the pull request.
-func (w *world) pullsAnswer(status *int) {
-	w.gh.Set(func(s *fakegithub.Server) {
-		s.Intercept = func(r *http.Request) int {
-			if strings.HasSuffix(r.URL.Path, "/pulls/1") {
-				return *status
-			}
-			return 0
-		}
-	})
-}
-
 // GitHub refusing to say whether the pull request is still closed is asked
 // again, and once it says it is open the delivery goes on.
 func TestARefusalAtTheEndOfTheGraceIsAskedAgain(t *testing.T) {
 	w, task := conductedWait(t)
 	w.gh.Close(1)
 	w.closedFor(task)
-	status := http.StatusUnauthorized
-	w.pullsAnswer(&status)
+	answer := w.pullsAnswer(http.StatusUnauthorized)
 	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '11 minutes' WHERE task_id = $1`, task)
-	for range 8 {
-		w.lookAgain(task)
-		w.pump()
-	}
+	w.looks(task, 8)
 	w.untouched(task)
 	if n := w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1
 		AND wait_until BETWEEN now() + interval '15 seconds' AND now() + interval '31 seconds'`, task); n != 1 {
 		t.Errorf("GitHub is not asked again in 30 seconds: %s", w.str(`SELECT (wait_until - now())::text FROM workflow_runs WHERE task_id = $1`, task))
 	}
 	w.gh.Reopen(1)
-	w.gh.Set(func(*fakegithub.Server) { status = 0 })
-	w.lookAgain(task)
-	w.until("waiting on the pull request", func() bool {
-		return w.waitingOnPR(task) && w.count(`SELECT count(*) FROM workflow_runs WHERE task_id = $1 AND wait_until IS NULL`, task) == 1
-	})
-	w.untouched(task)
+	answer(0)
+	w.goesOnWaiting(task)
 }
 
 // GitHub refusing for good: past its time the recorded close decides, and
@@ -700,13 +708,9 @@ func TestARefusalThatStaysEndsOnTheRecordedClose(t *testing.T) {
 	w.closedFor(task)
 	w.lux.EndTurn(luxID)
 	w.closedFor(task)
-	status := http.StatusNotFound
-	w.pullsAnswer(&status)
+	w.pullsAnswer(http.StatusNotFound)
 	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '11 minutes' WHERE task_id = $1`, task)
-	for range 8 {
-		w.lookAgain(task)
-		w.pump()
-	}
+	w.looks(task, 8)
 	w.untouched(task)
 	mustExec(t, w.owner, `UPDATE pull_requests SET closed_at = now() - interval '12 minutes' WHERE task_id = $1`, task)
 	w.lookAgain(task)
@@ -716,7 +720,7 @@ func TestARefusalThatStaysEndsOnTheRecordedClose(t *testing.T) {
 	if n := w.count(`SELECT count(*) FROM conductor_wakes WHERE task_id = $1 AND kind = 'pr_closed'`, task); n != 1 {
 		t.Errorf("the conductor was told %d times, want 1", n)
 	}
-	if n := w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND push_request_id IS NOT NULL`, luxID); n != 0 || w.gh.SHA(branch) != before {
+	if n := w.pushesAsked(luxID); n != 0 || w.gh.SHA(branch) != before {
 		t.Errorf("the held fixer was pushed (%d asked)", n)
 	}
 }
@@ -753,22 +757,11 @@ func TestAnApprovalWithTheCloseIsToldOnceAfterTheReopen(t *testing.T) {
 // Reopened and merged within the grace, read while the delivery's step still
 // sleeps: the fixer's push stays held until the step wakes and stops it.
 func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {
-	w := newWorld(t)
-	w.hangFixers()
-	task := w.reviewing()
-	w.gh.Comment(1, "alice", "Please rename the greeting.")
-	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
-	luxID := w.runningFixerLuxID(task)
+	w, task, luxID := fixerAtWork(t)
 	w.gh.Close(1)
 	w.closedFor(task)
-	w.lux.EndTurn(luxID)
-	w.until("the fixer's turn over", func() bool {
-		return w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND turn_done_at IS NOT NULL`, luxID) == 1
-	})
-	asleep := func() {
-		mustExec(t, w.owner, `UPDATE workflow_runs SET wake_at = now() + interval '1 hour', wait_until = now() + interval '1 hour' WHERE task_id = $1`, task)
-	}
-	asleep()
+	w.turnOver(luxID)
+	mustExec(t, w.owner, `UPDATE workflow_runs SET wake_at = now() + interval '1 hour', wait_until = now() + interval '1 hour' WHERE task_id = $1`, task)
 	w.gh.Reopen(1)
 	w.gh.Merge(1)
 	w.sync()
@@ -776,7 +769,7 @@ func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {
 	for range 6 {
 		w.pump()
 	}
-	if n := w.count(`SELECT count(*) FROM runs WHERE lux_run_id = $1 AND push_request_id IS NOT NULL`, luxID); n != 0 {
+	if n := w.pushesAsked(luxID); n != 0 {
 		t.Fatal("pushed for a merged pull request")
 	}
 	w.lookAgain(task)
@@ -787,18 +780,14 @@ func TestAMergeWithinTheGraceDoesNotLetAHeldPushGo(t *testing.T) {
 // The close recorded and its signal lost, as by a crash between the two: the
 // fixer is not held for a decision nobody will make, and its end ends the task.
 func TestACloseWhoseSignalWasLostStillEnds(t *testing.T) {
-	w := newWorld(t)
-	w.hangFixers()
-	task := w.reviewing()
-	w.gh.Comment(1, "alice", "Please rename the greeting.")
-	w.until("the fixer at work", func() bool { w.sync(); return w.count(runningFixers, task) == 1 })
+	w, task, luxID := fixerAtWork(t)
 	w.gh.Close(1)
 	w.sync()
 	w.wantPRState(task, "closed")
 	mustExec(t, w.owner, `DELETE FROM workflow_signals WHERE consumed_at IS NULL
 		AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE task_id = $1)`, task)
 	w.closeGraceOver(task)
-	w.lux.EndTurn(w.runningFixerLuxID(task))
+	w.lux.EndTurn(luxID)
 	w.until("the task to end", func() bool { w.lookAgain(task); return w.taskStatus(task) == "aborted" })
 	w.assertEnded(task, "aborted")
 }
