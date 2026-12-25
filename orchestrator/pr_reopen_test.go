@@ -14,6 +14,7 @@ import (
 
 	"github.com/marciomartins/dude/orchestrator/internal/delivery"
 	"github.com/marciomartins/dude/orchestrator/internal/fakegithub"
+	"github.com/marciomartins/dude/orchestrator/internal/fakelux"
 	"github.com/marciomartins/dude/orchestrator/internal/forge"
 	"github.com/marciomartins/dude/orchestrator/internal/workflow"
 )
@@ -792,6 +793,29 @@ func TestACloseWhoseSignalWasLostStillEnds(t *testing.T) {
 	w.assertEnded(task, "aborted")
 }
 
+// The same signal lost to a delivery waiting on its pull request, which then
+// never decides on the close: a conductor's wait on it is met by the close
+// as recorded, not held for that decision.
+func TestAConductorsWaitIsMetByACloseWhoseSignalWasLost(t *testing.T) {
+	for _, on := range []string{"prEnded", "prChecksFinal"} {
+		t.Run(on, func(t *testing.T) {
+			w := conducting(t)
+			task, _ := w.reviewWaitedOn()
+			w.must(task, "wait_for", `{"conditions":[{"`+on+`":{"pr":"acme/target#1"}}],"deadline":"30m","note":"x"}`)
+			w.gh.Close(1)
+			w.sync()
+			w.wantPRState(task, "closed")
+			mustExec(t, w.owner, `DELETE FROM workflow_signals WHERE consumed_at IS NULL
+				AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE task_id = $1)`, task)
+			w.until("the conductor's wait met", func() bool {
+				return w.count(`SELECT count(*) FROM conductor_waits WHERE task_id = $1 AND ended_by = $2`, task, delivery.WaitHeld) == 1
+			})
+			// By the recorded close alone: the delivery has not ended on it.
+			w.untouched(task)
+		})
+	}
+}
+
 // Only pr.ended reached the delivery waiting on its pull request, the
 // terminal pr.feedback sent after it lost, as by a crash between the two.
 func TestACloseToldByItsEndAloneAbortsTheTask(t *testing.T) {
@@ -861,4 +885,46 @@ func TestAReopenAsTheFixIsDoneAsksTheReviewersAgain(t *testing.T) {
 	if got := fmt.Sprint(w.reviewRequests()); !strings.Contains(got, "alice") {
 		t.Errorf("review requests after the reopen: %s, want alice", got)
 	}
+}
+
+// Merged as the fix's round is done, the fix having changed web, which has no
+// pull request: only a close ends the delivery there, so web gets its own.
+func TestWorkPastAMergedPullRequestGetsItsOwn(t *testing.T) {
+	w := newWorld(t)
+	scripted := w.lux.Decide
+	w.lux.Decide = func(spec map[string]any) fakelux.Behaviour {
+		b := scripted(spec)
+		switch labels, _ := spec["labels"].(map[string]any); labels["dude.phase"] {
+		case "fix":
+			b.Commit = map[string]string{"web:FIX.md": "fix\n"}
+		case "simplify":
+			b.Commit = nil
+		}
+		return b
+	}
+	task := w.reviewing()
+	mustExec(t, w.owner, `INSERT INTO repositories (id, organization_id, project_id, name, url, default_branch)
+		VALUES ($1, $2, $3, 'web', 'git://127.0.0.1/acme/web.git', 'main')`, "repo_web_"+w.org, w.org, w.project)
+	mustExec(t, w.owner, `INSERT INTO task_repositories (organization_id, task_id, repository_id, access)
+		VALUES ($1, $2, $3, 'write')`, w.org, task, "repo_web_"+w.org)
+	into := w.asItGoes("prFixDone", func() {
+		w.gh.Merge(1)
+		w.sync()
+		w.wantPRState(task, "merged")
+	})
+	w.gh.Comment(1, "alice", "Please rename the greeting on web too.")
+	w.until("past the merge, waiting or ended", func() bool {
+		w.sync()
+		return *into && (w.waitingOnPR(task) || w.taskStatus(task) == "done")
+	})
+	if n := len(w.web.Pulls()); n != 1 {
+		t.Fatalf("%d pull requests on web, want its own; the task is %s\n%s", n, w.taskStatus(task), w.describeRuns())
+	}
+	w.syncs(3)
+	if !w.waitingOnPR(task) {
+		t.Fatalf("the task is %s, want waiting on web's pull request\n%s", w.taskStatus(task), w.describeRuns())
+	}
+	w.web.Merge(1)
+	w.until("the task to finish", func() bool { w.sync(); return w.taskStatus(task) == "done" })
+	w.assertEnded(task, "done")
 }
