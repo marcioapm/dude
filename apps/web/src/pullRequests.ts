@@ -164,6 +164,24 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
           : system(`asked to close ${pr} with the task; GitHub did not close it`, p.error ? str(p.error) : undefined);
         return { ...line, actorId: e.actor.id };
       }
+      // An agent's request, or a person's: who was asked, and who was not and why.
+      if (p.action === "request_review" || p.action === "reviewers") {
+        const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+        const names = (v: unknown) => list(v).map((x) => str((x as { login?: unknown })?.login ?? x)).join(" and ");
+        const again = names(p.askedAgain);
+        const asked = names(list(p.logins).filter((l) => !list(p.askedAgain).includes(l)));
+        const [already, refused] = [names(p.alreadyAsked), names(p.refused)];
+        const [gone, unknown] = [names(p.noLongerRequested), names(p.requestUnknown)];
+        const parts = [
+          asked ? `asked ${asked} to review ${pr}` : "",
+          again ? `asked ${again} to review ${pr} again, withdrawing the pending request first` : "",
+          gone ? `withdrew the request for ${gone} to review ${pr} and could not make it again: no longer requested` : "",
+          unknown ? `could not tell whether ${unknown} is asked to review ${pr}` : "",
+          already ? `did not ask ${already} again: already asked to review ${pr}` : "",
+          refused ? `could not ask ${refused} to review ${pr}` : "",
+        ].filter(Boolean);
+        return parts.length ? { ...system(parts.join("; "), p.error ? str(p.error) : undefined), actorId: e.actor.id } : null;
+      }
       // The base by name, in mono where it is shown.
       const base: Words = p.base ? [{ mono: str(p.base) }] : ["its base"];
       const target = p.number ? pr : `the branch in ${str(p.repo)}`;
@@ -174,7 +192,6 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
         merge: [`merged ${pr}${p.method ? ` (${str(p.method)})` : ""}`],
         "update-branch": [`updated ${pr}'s branch`],
         "rerun-failed": [`re-ran ${plural(Number(p.rerun ?? 0), "failed check")} on ${pr}`],
-        reviewers: [`asked ${Array.isArray(p.logins) ? (p.logins as string[]).join(" and ") : "someone"} to review ${pr}`],
         "resolve-conflicts": [p.status === "queued" ? `queued conflict resolution for ${pr}; the next capable writer will integrate the base` : `asked dude to resolve the conflicts on ${pr}`],
         "base-sync-writing": [`writer ${str(p.runId)} is integrating `, ...base, ` in ${str(p.repo)}; the merge is reviewed like any other fix`],
         "merge-base": ["merged ", ...base, ` into ${target} on GitHub; tested again if it touched the task's files`],

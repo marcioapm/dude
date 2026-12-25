@@ -2022,3 +2022,19 @@ escalation is for a wait that re-checks the escalation you hold now: this task's
 
 a re-check wait (escalation: true) waits for all its Runs: leave wake as all
 
+## refusals/delivery/pr-actions/pending-reviewers-unread
+
+dude could not read who is already asked to review %s#%d (%v): nobody was asked. Ask again in a moment
+
+## refusals/delivery/pr-actions/review-no-longer-requested
+
+%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub failed the new one (%s). Call request_review for them again
+
+## refusals/delivery/pr-actions/review-request-unknown
+
+dude cannot tell whether %s is asked to review %s#%d: GitHub failed (%s), and could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not
+
+## refusals/delivery/pr-actions/review-request-not-taken
+
+%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub will not take a new one (%s). Do not call request_review for them again: the answer would be the same
+

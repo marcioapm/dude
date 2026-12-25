@@ -765,6 +765,10 @@ const (
 	resultInLedger = 4 << 10 // bytes of a result recorded; the rest summarized
 )
 
+// recordTimeout bounds recording what a tool did outside its transaction,
+// which the caller's going away does not cut short.
+const recordTimeout = time.Minute
+
 // call runs a tool and records the call in the ledger, in the same
 // transaction as what the tool did (for a tool split by outside, the
 // transaction recording what it did outside).
@@ -873,7 +877,7 @@ func (s *Server) call(ctx context.Context, c Caller, t tool, args json.RawMessag
 	// record keeps the call in the ledger, with its result, in tx. The
 	// result of a call already counted by its attempt is marked attempted,
 	// which withinLimits does not count again.
-	record := func(tx pgx.Tx, result any) error {
+	record := func(ctx context.Context, tx pgx.Tx, result any) error {
 		var err error
 		if out, err = json.Marshal(result); err != nil {
 			return err
@@ -949,7 +953,7 @@ func (s *Server) call(ctx context.Context, c Caller, t tool, args json.RawMessag
 			}
 			return nil
 		}
-		return record(tx, result)
+		return record(ctx, tx, result)
 	})
 	if s.AfterTransaction != nil {
 		s.AfterTransaction(ctx, t.name)
@@ -975,18 +979,22 @@ func (s *Server) call(ctx context.Context, c Caller, t tool, args json.RawMessag
 	}
 	attemptCounted = t.attempts
 	done, err := t.outside(ctx, c, checked)
+	// What was done outside is recorded though the caller went away: no
+	// rollback undoes it. The caller's own reads below keep ctx.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
 	if errors.As(err, &refused) && refused.event != nil {
-		refusalID = s.recordRefusal(ctx, c, t, refused)
+		refusalID = s.recordRefusal(recordCtx, c, t, refused)
 	}
 	if err != nil {
 		return nil, err
 	}
-	err = s.DB.InOrg(ctx, c.Org, func(tx pgx.Tx) error {
-		result, err := t.settle(ctx, tx, c, checked, done)
+	err = s.DB.InOrg(recordCtx, c.Org, func(tx pgx.Tx) error {
+		result, err := t.settle(recordCtx, tx, c, checked, done)
 		if err != nil {
 			return err
 		}
-		return record(tx, result)
+		return record(recordCtx, tx, result)
 	})
 	// What GitHub says now, without waiting for its webhook. A read that
 	// fails is not the action failing: the webhook or the reconciler reads it later.

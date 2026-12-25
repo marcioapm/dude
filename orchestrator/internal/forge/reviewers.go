@@ -9,8 +9,10 @@ package forge
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Candidate is someone (or a team) a review can be asked of.
@@ -228,22 +230,110 @@ func staleReviewers(p ghPull, reviews []ghReview, of string) []string {
 	return out
 }
 
+// PendingReviewers is who a pull request is waiting on for a review now:
+// logins, and teams as "org/slug" (only the repository owner's can be). A
+// reviewer leaves the list when they submit.
+func (g *GitHub) PendingReviewers(ctx context.Context, slug string, number int) ([]string, error) {
+	var p ghPull
+	if err := g.do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", slug, number), nil, &p); err != nil {
+		return nil, err
+	}
+	owner, _, _ := strings.Cut(slug, "/")
+	out := []string{}
+	for _, u := range p.RequestedReviewers {
+		out = append(out, u.Login)
+	}
+	for _, t := range p.RequestedTeams {
+		out = append(out, owner+"/"+t.Slug)
+	}
+	return out, nil
+}
+
+// SplitPending splits logins into those to ask and those pending already,
+// the latter as GitHub writes them. Each once: GitHub ignores case.
+func SplitPending(logins, pending []string) (ask, already []string) {
+	for _, l := range logins {
+		same := func(o string) bool { return strings.EqualFold(o, l) }
+		if i := slices.IndexFunc(pending, same); i >= 0 {
+			if !slices.Contains(already, pending[i]) {
+				already = append(already, pending[i])
+			}
+		} else if !slices.ContainsFunc(ask, same) {
+			ask = append(ask, l)
+		}
+	}
+	return ask, already
+}
+
+// ReviewRequestedAt is when each reviewer (lower case, a team as
+// "org/slug") was last asked for a review of a pull request, from its last
+// 100 requests: one missing was asked before those, or GitHub did not say.
+func (g *GitHub) ReviewRequestedAt(ctx context.Context, slug string, number int) (map[string]time.Time, error) {
+	owner, name, _ := strings.Cut(slug, "/")
+	const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){` +
+		`pullRequest(number:$number){timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{` +
+		`... on ReviewRequestedEvent{createdAt requestedReviewer{` +
+		`... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Team{combinedSlug}}}}}}}}`
+	var data struct {
+		Repository *struct {
+			PullRequest *struct {
+				TimelineItems struct {
+					Nodes []struct {
+						CreatedAt         time.Time `json:"createdAt"`
+						RequestedReviewer *struct {
+							Login        string `json:"login"`
+							CombinedSlug string `json:"combinedSlug"`
+						} `json:"requestedReviewer"`
+					} `json:"nodes"`
+				} `json:"timelineItems"`
+			} `json:"pullRequest"`
+		} `json:"repository"`
+	}
+	errs, err := g.graphql(ctx, query, map[string]any{"owner": owner, "name": name, "number": number}, &data)
+	if err != nil {
+		return nil, err
+	}
+	if data.Repository == nil || data.Repository.PullRequest == nil {
+		if len(errs) > 0 {
+			return nil, &Error{Status: 422, Message: "GitHub would not say when reviews were asked for: " + errs[0].Message}
+		}
+		return nil, &Error{Status: 404, Message: fmt.Sprintf("GitHub could not find %s#%d", slug, number)}
+	}
+	at := map[string]time.Time{}
+	// Oldest first: the last request of each stands.
+	for _, n := range data.Repository.PullRequest.TimelineItems.Nodes {
+		if r := n.RequestedReviewer; r != nil {
+			at[strings.ToLower(r.Login+r.CombinedSlug)] = n.CreatedAt
+		}
+	}
+	return at, nil
+}
+
 // reviewerSlugs splits what RequestReviewers was given into users and the
 // slugs of teams ("org/slug", as Candidate names a team). Only the
 // repository owner's teams can review its pull requests: another owner's
 // team (one saved in the settings, from another repository) is left out,
 // rather than asking a same-named team here or failing the whole request.
 func reviewerSlugs(slug string, logins []string) (users, teams []string) {
-	owner, _, _ := strings.Cut(slug, "/")
 	users, teams = []string{}, []string{}
 	for _, l := range logins {
-		if org, team, ok := strings.Cut(l, "/"); ok {
-			if strings.EqualFold(org, owner) {
-				teams = append(teams, team)
-			}
+		if OthersTeam(slug, l) {
+			continue
+		}
+		if _, team, ok := strings.Cut(l, "/"); ok {
+			teams = append(teams, team)
 		} else {
 			users = append(users, l)
 		}
 	}
 	return users, teams
+}
+
+// OthersTeam says login is a team ("org/slug") of another owner than the
+// repository slug's, which cannot review there: RequestReviewers leaves it
+// out without a word, so who asks names it as refused.
+func OthersTeam(slug, login string) bool {
+	owner, _, _ := strings.Cut(slug, "/")
+	org, _, team := strings.Cut(login, "/")
+	return team && !strings.EqualFold(org, owner)
 }
