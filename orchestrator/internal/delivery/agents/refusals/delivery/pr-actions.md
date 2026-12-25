@@ -56,6 +56,8 @@
 
 {{- define "refusals/delivery/pr-actions/review-request-unknown"}}dude cannot tell whether %s is still requested to review %s#%d: dude was taking the pending request back to make it anew, that failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is still asked, and asks who is not{{end}}
 
+{{- define "refusals/delivery/pr-actions/new-review-request-unknown"}}dude cannot tell whether %s was asked to review %s#%d: the request failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not{{end}}
+
 {{- define "refusals/delivery/pr-actions/not-review-thread"}}%s is not a review thread of %s#%d{{end}}
 
 {{- define "refusals/delivery/pr-actions/not-thread-in-your-feedback-you"}}%s is not a thread in your feedback: you resolve only those{{end}}

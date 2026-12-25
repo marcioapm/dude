@@ -11,13 +11,13 @@ import (
 	"github.com/marciomartins/dude/orchestrator/internal/forge"
 )
 
-// GitHub stops answering once the pending request is taken back: asking
-// again ends at its own bound, though its context never does, and says it
+// GitHub stops answering, for a pending request once it is taken back:
+// asking ends at its own bound, though its context never does, and says it
 // cannot tell.
-func TestAskAgainIsBounded(t *testing.T) {
-	was := askAgainTimeout
-	askAgainTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { askAgainTimeout = was })
+func TestAskingIsBounded(t *testing.T) {
+	was := askTimeout
+	askTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { askTimeout = was })
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "DELETE" {
@@ -28,18 +28,32 @@ func TestAskAgainIsBounded(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
 	gh := forge.NewGitHub(forge.Credential{Auth: "pat", Secret: "x", APIBaseURL: srv.URL})
-	ended := make(chan error, 1)
+	c := PRActionCheck{action: ActionRequestReview, slug: "acme/api", repo: "api", number: 7}
+	ended := make(chan func(), 2)
 	go func() {
-		ended <- askAgain(context.Background(), gh, PRActionCheck{action: ActionRequestReview, slug: "acme/api", repo: "api", number: 7},
-			[]string{"ana"}, &PRActionDone{})
-	}()
-	select {
-	case err := <-ended:
-		var r Refusal
-		if !errors.As(err, &r) || r.Event == nil || r.Event.Payload["requestUnknown"] == nil {
-			t.Errorf("answered %v, want a refusal recording it as unknown", err)
+		err := askAgain(context.Background(), gh, c, []string{"ana"}, &PRActionDone{})
+		ended <- func() {
+			var r Refusal
+			if !errors.As(err, &r) || r.Event == nil || r.Event.Payload["requestUnknown"] == nil {
+				t.Errorf("asking again answered %v, want a refusal recording it as unknown", err)
+			}
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("still asking after 10 s")
+	}()
+	go func() {
+		var done PRActionDone
+		failed, unread := askNew(context.Background(), gh, c, []string{"bo"}, &done)
+		ended <- func() {
+			if len(failed) != 1 || !unread || len(done.Asked)+len(done.Refused) != 0 {
+				t.Errorf("asking a new one: failed %v, unread %v, %+v", failed, unread, done)
+			}
+		}
+	}()
+	for range 2 {
+		select {
+		case check := <-ended:
+			check()
+		case <-time.After(10 * time.Second):
+			t.Fatal("still asking after 10 s")
+		}
 	}
 }

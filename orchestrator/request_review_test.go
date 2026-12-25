@@ -516,37 +516,48 @@ func TestRequestReviewAgainWhenHalfWasTakenBack(t *testing.T) {
 	}
 }
 
+// cutOff calls request_review for a caller that goes away during it: at
+// leave, which arrange has GitHub call, and which returns once the call's
+// context is over. It returns when the call has ended all the same.
+func (w *world) cutOff(task, args string, arrange func(leave func())) {
+	w.t.Helper()
+	served := make(chan context.Context, 1)
+	tools := httptest.NewServer((&agenttools.Server{DB: w.app, Log: w.log, Forges: forge.Resolver{DB: w.app},
+		AfterTransaction: func(ctx context.Context, _ string) { served <- ctx }}).Handler())
+	defer tools.Close()
+	var spec lux.Spec
+	_ = json.Unmarshal([]byte(w.conductorSpecOf(task)), &spec)
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	arrange(func() {
+		hangUp()
+		<-(<-served).Done()
+	})
+	req, _ := http.NewRequestWithContext(ctx, "POST", tools.URL+"/tools/request_review", strings.NewReader(args))
+	req.Header.Set("Authorization", toolsAuth(spec))
+	if res, err := http.DefaultClient.Do(req); err == nil {
+		res.Body.Close()
+		w.t.Fatalf("answered %d, want the call cut off", res.StatusCode)
+	}
+}
+
 // The caller goes away once its request is taken back: it is made again
 // all the same, or its loss found, and either is recorded.
 func TestRequestReviewAgainOutlivesItsCaller(t *testing.T) {
 	for _, adds := range []bool{true, false} {
 		t.Run(fmt.Sprintf("adds=%v", adds), func(t *testing.T) {
 			w, task := requesting(t, "ana")
-			served := make(chan context.Context, 1)
-			tools := httptest.NewServer((&agenttools.Server{DB: w.app, Log: w.log, Forges: forge.Resolver{DB: w.app},
-				AfterTransaction: func(ctx context.Context, _ string) { served <- ctx }}).Handler())
-			t.Cleanup(tools.Close)
-			var spec lux.Spec
-			_ = json.Unmarshal([]byte(w.conductorSpecOf(task)), &spec)
-			ctx, hangUp := context.WithCancel(context.Background())
-			defer hangUp()
-			w.answering(func(method string, n int64) int {
-				if method == "POST" && n == 1 {
-					hangUp()
-					<-(<-served).Done()
-				}
-				if method == "POST" && !adds {
-					return 502
-				}
-				return 0
+			w.cutOff(task, `{"pr":"1","logins":["ana"],"again":true}`, func(leave func()) {
+				w.answering(func(method string, n int64) int {
+					if method == "POST" && n == 1 {
+						leave()
+					}
+					if method == "POST" && !adds {
+						return 502
+					}
+					return 0
+				})
 			})
-			req, _ := http.NewRequestWithContext(ctx, "POST", tools.URL+"/tools/request_review",
-				strings.NewReader(`{"pr":"1","logins":["ana"],"again":true}`))
-			req.Header.Set("Authorization", toolsAuth(spec))
-			if res, err := http.DefaultClient.Do(req); err == nil {
-				res.Body.Close()
-				t.Fatalf("answered %d, want the call cut off", res.StatusCode)
-			}
 			key, requested := "askedAgain", []string{"ana"}
 			if !adds {
 				key, requested = "noLongerRequested", nil
@@ -558,5 +569,187 @@ func TestRequestReviewAgainOutlivesItsCaller(t *testing.T) {
 				t.Errorf("requested on GitHub: %v, want %v", got, requested)
 			}
 		})
+	}
+}
+
+// newReviewer are the calls naming bo, whom nobody asked yet: alone, and
+// beside ana, whose request is pending, with and without again.
+var newReviewer = []struct {
+	name    string
+	pending []string
+	args    string
+}{
+	{"alone", nil, `{"pr":"1","logins":["bo"]}`},
+	{"beside a pending one", []string{"ana"}, `{"pr":"1","logins":["ana","bo"]}`},
+	{"beside a pending one, again", []string{"ana"}, `{"pr":"1","logins":["ana","bo"],"again":true}`},
+}
+
+// recordedReview fails unless the task's one request_review event has bo at
+// key alone of logins, refused and requestUnknown, and pending, alone, as
+// already asked; and none of them was taken back.
+func (w *world) recordedReview(task, key string, pending []string) {
+	w.t.Helper()
+	if n := w.count(`SELECT count(*) FROM events WHERE task_id = $1 AND event_type = 'pull_request.action' AND payload->>'action' = 'request_review'`, task); n != 1 {
+		w.t.Errorf("%d events, want 1", n)
+	}
+	for _, k := range []string{"logins", "refused", "requestUnknown"} {
+		want := "[]"
+		if k == key {
+			want = `["bo"]`
+		} else if k == "requestUnknown" {
+			want = ""
+		}
+		if got := w.lastReviewAction(task, k); got != want {
+			w.t.Errorf("recorded %s %q, want %q", k, got, want)
+		}
+	}
+	var already []struct{ Login string }
+	_ = json.Unmarshal([]byte(w.lastReviewAction(task, "alreadyAsked")), &already)
+	var got []string
+	for _, a := range already {
+		got = append(got, a.Login)
+	}
+	if !slices.Equal(got, pending) {
+		w.t.Errorf("recorded already asked %v, want %v", got, pending)
+	}
+	if n := len(w.removals()); n != 0 {
+		w.t.Errorf("%d requests taken back", n)
+	}
+}
+
+// GitHub makes the new reviewer's request and still answers 502: they were
+// asked, and nobody was refused.
+func TestRequestReviewMadeThoughGitHubAnswered502(t *testing.T) {
+	for _, c := range newReviewer {
+		t.Run(c.name, func(t *testing.T) {
+			w, task := requesting(t, c.pending...)
+			w.gh.Set(func(s *fakegithub.Server) {
+				s.FailAfter = func(r *http.Request) int {
+					if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/requested_reviewers") {
+						return 502
+					}
+					return 0
+				}
+			})
+			out := w.must(task, "request_review", c.args)
+			if already, _ := alreadyAsked(out); !slices.Equal(strs(out["logins"]), []string{"bo"}) || len(strs(out["refused"])) != 0 || !slices.Equal(already, c.pending) {
+				t.Errorf("answered %v", out)
+			}
+			w.recordedReview(task, "logins", c.pending)
+			if n := len(w.reviewRequests()); n != 1 {
+				t.Errorf("%d requests, want 1", n)
+			}
+		})
+	}
+}
+
+// GitHub answers 502 and made no request: refused, as GitHub's failure.
+func TestRequestReviewNotMadeWhenGitHubAnswered502(t *testing.T) {
+	for _, c := range newReviewer {
+		t.Run(c.name, func(t *testing.T) {
+			w, task := requesting(t, c.pending...)
+			posts := w.failingReviews("POST", 99)
+			if len(c.pending) == 0 {
+				says(t, w.reviewRefusal(task, c.args), "502")
+			} else {
+				out := w.must(task, "request_review", c.args)
+				if !slices.Equal(strs(out["refused"]), []string{"bo"}) || len(strs(out["logins"])) != 0 || out["error"] == nil {
+					t.Errorf("answered %v", out)
+				}
+				w.recordedReview(task, "refused", c.pending)
+			}
+			if n := posts.Load(); n != 1 {
+				t.Errorf("%d requests, want 1", n)
+			}
+		})
+	}
+}
+
+// The new reviewer's request fails and GitHub cannot be read after: dude
+// cannot tell whether they were asked, and says so of them only.
+func TestRequestReviewSaysWhenItCannotTell(t *testing.T) {
+	for _, c := range newReviewer {
+		t.Run(c.name, func(t *testing.T) {
+			w, task := requesting(t, c.pending...)
+			var down atomic.Bool
+			w.answering(func(string, int64) int {
+				down.Store(true)
+				return 502
+			})
+			w.unreadable(&down)
+			msg := w.reviewRefusal(task, c.args)
+			says(t, msg, "cannot tell whether bo was asked to review")
+			if len(c.pending) > 0 {
+				says(t, msg, "still pending: ana")
+			}
+			if strings.Contains(msg, "Refused, not asked") || strings.Contains(msg, "Asked in this call") {
+				t.Errorf("refused with %q", msg)
+			}
+			w.recordedReview(task, "requestUnknown", c.pending)
+		})
+	}
+}
+
+// The caller goes away while the new reviewer is being asked: the request
+// is seen through, and recorded as made.
+func TestRequestReviewOutlivesItsCaller(t *testing.T) {
+	for _, c := range newReviewer[:2] {
+		t.Run(c.name, func(t *testing.T) {
+			w, task := requesting(t, c.pending...)
+			w.cutOff(task, c.args, func(leave func()) {
+				w.answering(func(string, int64) int {
+					leave()
+					return 0
+				})
+			})
+			w.recordedReview(task, "logins", c.pending)
+			if got := w.gh.Pull(1).Requested; !slices.Equal(got, append(slices.Clone(c.pending), "bo")) {
+				t.Errorf("requested on GitHub: %v", got)
+			}
+		})
+	}
+}
+
+// The caller goes away before anybody is asked: nobody is.
+func TestRequestReviewStartsNothingForACallerGone(t *testing.T) {
+	w, task := requesting(t)
+	w.cutOff(task, `{"pr":"1","logins":["bo"]}`, func(leave func()) {
+		w.gh.Set(func(s *fakegithub.Server) {
+			s.Intercept = func(r *http.Request) int {
+				if strings.HasSuffix(r.URL.Path, "/collaborators/bo/permission") {
+					leave()
+				}
+				return 0
+			}
+		})
+	})
+	if n := len(w.reviewRequests()); n != 0 {
+		t.Errorf("GitHub was asked %d times", n)
+	}
+}
+
+// GitHub refuses the list for one of it, then, each asked alone, fails
+// another and cannot be read: each is named once, as what became of it.
+func TestRequestReviewCannotTellOfOneInASplit(t *testing.T) {
+	w, task := requesting(t, "ana")
+	w.gh.Set(func(s *fakegithub.Server) { s.Permissions["acme/ghosts"] = "none" })
+	var down atomic.Bool
+	w.answering(func(_ string, n int64) int {
+		if n == 3 { // The list, bo, then cy.
+			down.Store(true)
+			return 502
+		}
+		return 0
+	})
+	w.unreadable(&down)
+	msg := w.reviewRefusal(task, `{"pr":"1","logins":["ana","bo","cy","acme/ghosts"],"again":true}`)
+	says(t, msg, "cannot tell whether cy was asked", "Asked in this call: bo.", "Refused, not asked: acme/ghosts.", "still pending: ana")
+	for path, want := range map[string]string{"requestUnknown": `["cy"]`, "logins": `["bo"]`, "refused": `["acme/ghosts"]`, "alreadyAsked,0,login": `"ana"`} {
+		if got := w.lastReviewAction(task, path); got != want {
+			t.Errorf("recorded %s %s, want %s", path, got, want)
+		}
+	}
+	if n := len(w.removals()); n != 0 {
+		t.Errorf("%d requests taken back", n)
 	}
 }

@@ -176,7 +176,7 @@ export function pullRequestActivity(e: PersistedEvent, named: boolean): PullRequ
           asked ? `asked ${asked} to review ${pr}` : "",
           again ? `asked ${again} to review ${pr} again, withdrawing the pending request first` : "",
           gone ? `withdrew the request for ${gone} to review ${pr} and could not make it again: no longer requested` : "",
-          unknown ? `could not tell whether ${unknown} is still asked to review ${pr}` : "",
+          unknown ? `could not tell whether ${unknown} is asked to review ${pr}` : "",
           already ? `did not ask ${already} again: already asked to review ${pr}` : "",
           refused ? `could not ask ${refused} to review ${pr}` : "",
         ].filter(Boolean);

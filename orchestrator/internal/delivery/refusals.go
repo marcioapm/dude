@@ -141,6 +141,7 @@ const (
 	rReviewNoLongerRequested                = "%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub failed the new one (%s). Nobody is asked in its place: call request_review for them again"
 	rReviewRequestNotTaken                  = "%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub will not take a new one (%s). Nobody is asked in its place. Do not call request_review for them again: the answer would be the same"
 	rReviewRequestUnknown                   = "dude cannot tell whether %s is still requested to review %s#%d: dude was taking the pending request back to make it anew, that failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is still asked, and asks who is not"
+	rNewReviewRequestUnknown                = "dude cannot tell whether %s was asked to review %s#%d: the request failed (%s), and GitHub could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not"
 	rNotReviewThread                        = "%s is not a review thread of %s#%d"
 	rNotThreadInYourFeedbackYou             = "%s is not a thread in your feedback: you resolve only those"
 	rGithubReRunFailedChecksOn              = "GitHub's re-run of the failed checks on %s#%d may or may not have happened (%v); this head is not run again automatically"
