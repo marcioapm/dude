@@ -605,16 +605,26 @@ func AttemptMergeTx(ctx context.Context, tx pgx.Tx, p PublishOf, repo string) er
 // meanwhile); measure again.
 var ErrNotReserved = errors.New("the publish could not be reserved as measured")
 
+// ErrPublishHeld: the publish waits, unreserved, for the delivery to decide
+// on its pull requests' end (HoldsPushTx). Never once moving: the end itself
+// waits for a moving publish (lockAndRefuseWhileMovingTx).
+var ErrPublishHeld = errors.New("the publish waits for the delivery to decide on its pull requests' end")
+
 // ReservePublishTx records the publish as moving with its moves, once
 // everything that let it go on still holds, under the locks that fence
 // it (publishEligibleTx with lock): while it moves, no writer starts, its
 // conductor is not ended or replaced, its decider does not change and its
 // task does not end. Returns why it is refused instead, "" once reserved;
-// ErrNotReserved to measure again.
+// ErrNotReserved to measure again, ErrPublishHeld to wait.
 func ReservePublishTx(ctx context.Context, tx pgx.Tx, p PublishOf, heads map[string]string, moves map[string]Move) (string, error) {
 	d, why, err := publishEligibleTx(ctx, tx, p, true)
 	if err != nil || why != "" {
 		return why, err
+	}
+	if held, err := HoldsPushTx(ctx, tx, p.TaskID); err != nil {
+		return "", err
+	} else if held {
+		return "", ErrPublishHeld
 	}
 	held, err := stepHolds(ctx, tx, d.WorkflowID, "")
 	if err != nil {

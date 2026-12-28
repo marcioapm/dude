@@ -633,7 +633,7 @@ func Workflow(s *Store, forges Forges) *workflow.Definition {
 		},
 	}
 	// A pull request's end reaches every step but the pull request wait,
-	// which reads it from pr.feedback. It is honoured before a legacy
+	// which reads it itself. It is honoured before a legacy
 	// row's conversion (endable outside legacy): a conversion that moves
 	// the row consumes the signals that woke it, pr.ended among them.
 	for name, step := range def.Steps {
@@ -1893,6 +1893,9 @@ func (w *steps) openPullRequest(ctx context.Context, sc workflow.StepContext) (w
 	if err != nil {
 		return workflow.Result{}, err
 	}
+	if res, ended, err := w.closedBeforeOpening(ctx, sc, st); ended || err != nil {
+		return res, err
+	}
 	if st.Integration != nil && st.Integration.Published {
 		gh, err := w.forges.For(ctx, sc.OrganizationID)
 		if err != nil {
@@ -2183,7 +2186,7 @@ func (w *steps) awaitPullRequest(ctx context.Context, sc workflow.StepContext) (
 	// consumed together, so one PR merging must not drop feedback on another
 	// that arrived with it.
 	var actionable []forge.ActionableFeedback
-	ended, readiness := false, false
+	ended, readiness := prEnded(sc), false
 	var stop *forge.Signal // a conflict, or CI stuck: a person's to see to
 	// A conflict another stop takes the place of waits its turn.
 	stopAt := func(next *forge.Signal) {
@@ -2233,8 +2236,13 @@ func (w *steps) awaitPullRequest(ctx context.Context, sc workflow.StepContext) (
 		stop = &s
 	}
 	if ended {
-		res, finished, err := w.pullRequestEnded(ctx, sc, st)
-		if err != nil || finished || len(actionable) == 0 && stop == nil {
+		states, err := w.endStates(ctx, sc, st)
+		if err != nil {
+			return workflow.Result{}, err
+		}
+		res, finished, err := w.pullRequestEnded(ctx, sc, st, states)
+		// A person's feedback in dude read with the end is not in actionable.
+		if err != nil || finished || len(actionable) == 0 && stop == nil && !humanFeedback(sc) {
 			return res, err
 		}
 	}
@@ -2396,6 +2404,11 @@ func (w *steps) prFix(ctx context.Context, sc workflow.StepContext) (workflow.Re
 	if err != nil {
 		return workflow.Result{}, err
 	}
+	// A plain transition leads here, so pr.ended is not among its signals:
+	// closed, the fix would wait below for a writer held until this ends.
+	if res, ended, err := w.closedBeforeOpening(ctx, sc, st); ended || err != nil {
+		return res, err
+	}
 	if res, diverted, err := w.reviewFirst(ctx, sc, st); diverted || err != nil {
 		return res, err
 	}
@@ -2419,7 +2432,7 @@ func (w *steps) prFix(ctx context.Context, sc workflow.StepContext) (workflow.Re
 					return err
 				}
 				if writer {
-					return workflow.Wait{After: time.Second, Why: "integration waits for the current writer"}
+					return writerWait{workflow.Wait{After: time.Second, Why: "integration waits for the current writer"}}
 				}
 				return nil
 			}); err != nil {
@@ -2866,6 +2879,11 @@ func (w *steps) awaitPRFix(ctx context.Context, sc workflow.StepContext) (workfl
 	if pending := settle(st, sc); len(pending) > 0 {
 		return park("awaitPRFix", st, pending), nil
 	}
+	// Closed, maybe for a moment: its answers are neither withheld nor its
+	// fix dropped before that is known.
+	if res, ended, err := w.closedBeforeOpening(ctx, sc, st); ended || err != nil {
+		return res, err
+	}
 	// The fixer has ended: what it answered on the pull request is posted
 	// now if its fix is there, and withheld if not. Before anything
 	// else of this step, so that a pull request that ended, or a fixer that
@@ -3046,6 +3064,9 @@ func (w *steps) prFixDone(ctx context.Context, sc workflow.StepContext) (workflo
 	if err != nil {
 		return workflow.Result{}, err
 	}
+	if res, ended, err := w.closedBeforeOpening(ctx, sc, st); ended || err != nil {
+		return res, err
+	}
 	heads := map[string]string{}
 	for repo := range st.FixRange {
 		if h := st.Heads[repo]; h != "" {
@@ -3071,7 +3092,11 @@ func (w *steps) prFixLanded(ctx context.Context, sc workflow.StepContext, st *St
 		// read only once it shows the merge (openPullRequest).
 		return workflow.Result{Next: "openPullRequest", State: st}, nil
 	}
-	res, finished, err := w.pullRequestEnded(ctx, sc, st)
+	states, err := w.endStates(ctx, sc, st)
+	if err != nil {
+		return workflow.Result{}, err
+	}
+	res, finished, err := w.pullRequestEnded(ctx, sc, st, states)
 	if err != nil || finished {
 		return res, err
 	}
@@ -3181,11 +3206,8 @@ func promoteCandidate(context.Context, workflow.StepContext) (workflow.Result, e
 //
 // finished says the task has left the pull request loop (done,
 // aborted, or waiting on a person); otherwise the others are still open.
-func (w *steps) pullRequestEnded(ctx context.Context, sc workflow.StepContext, st *State) (workflow.Result, bool, error) {
-	states, err := w.s.PullRequestStates(ctx, sc.OrganizationID, st.PullRequestIDs)
-	if err != nil {
-		return workflow.Result{}, true, err
-	}
+// states are endStates': a close still in its grace never gets here.
+func (w *steps) pullRequestEnded(ctx context.Context, sc workflow.StepContext, st *State, states []PullRequestState) (workflow.Result, bool, error) {
 	if st.chatty() {
 		// The conductor hears each one end once, however often this runs.
 		// A quiet one has nothing to close out, and is not resumed for it.

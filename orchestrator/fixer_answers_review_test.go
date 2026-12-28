@@ -398,6 +398,7 @@ func TestAFixersHeldAnswersAreSettledWhenTheDeliveryEnds(t *testing.T) {
 		a.w.gh.Close(1)
 		a.w.until("the task aborted", func() bool {
 			a.w.sync()
+			a.w.closeGraceOver(a.task)
 			return a.w.count(`SELECT count(*) FROM tasks WHERE id = $1 AND status = 'aborted'`, a.task) == 1
 		})
 		a.settledOnEnd(t, ref, "the pull request was closed")

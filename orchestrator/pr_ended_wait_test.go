@@ -250,7 +250,7 @@ func TestTheOtherClosingAfterWaitingPastAMixedEndEndsTheTask(t *testing.T) {
 	m := newMixedEnd(t)
 	m.waitPastTargetsClose()
 	m.web.Close(1)
-	m.until("the task to end", func() bool { m.sync(); m.pump(); return m.taskStatus(m.task) == "aborted" })
+	m.until("the task to end", func() bool { m.sync(); m.closeGraceOver(m.task); m.pump(); return m.taskStatus(m.task) == "aborted" })
 	m.afterEnd()
 	m.assertEnded(m.task, "aborted")
 	if n := m.count(askedAboutCloses, m.task); n != 1 {
@@ -279,7 +279,7 @@ func TestTheOtherClosingWhileAskedAboutAMixedEndWithdrawsTheQuestion(t *testing.
 	m.gh.Close(1)
 	m.until("the person asked", func() bool { m.sync(); m.pump(); return m.taskStatus(m.task) == "awaiting_input" })
 	m.web.Close(1)
-	m.until("the task to end", func() bool { m.sync(); m.pump(); return m.taskStatus(m.task) == "aborted" })
+	m.until("the task to end", func() bool { m.sync(); m.closeGraceOver(m.task); m.pump(); return m.taskStatus(m.task) == "aborted" })
 	m.afterEnd()
 	m.assertEnded(m.task, "aborted")
 	if n := m.count(askedAboutCloses, m.task); n != 1 {

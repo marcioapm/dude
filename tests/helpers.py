@@ -432,6 +432,21 @@ def wait_for_run_status(client: ApiClient, run_id: str, status: str, timeout: fl
         ) from None
 
 
+def close_grace_over(dsn: str, task_id: str) -> None:
+    """Have the grace of the task's closed pull request over, as minutes
+    passing would (closeGraceOver in orchestrator/pr_reopen_test.go).
+
+    dude ends a delivery whose pull requests are all closed only once
+    closeGrace has passed since the close it recorded, so the close must be
+    recorded before it is moved back. The delivery looks again within
+    closeGraceRecheck (10 s).
+    """
+    wait_until(lambda: query(dsn, "SELECT 1 FROM pull_requests WHERE task_id = %s AND state = 'closed'", (task_id,)),
+               timeout=30, message=f"the close of task {task_id}'s pull request was never recorded")
+    execute(dsn, "UPDATE pull_requests SET closed_at = now() - interval '1 hour' WHERE task_id = %s AND state = 'closed'",
+            (task_id,))
+
+
 def wait_for_escalation(client: ApiClient, task_id: str, timeout: float = 30.0, message: str = "") -> dict:
     """Wait for a task's escalation, and return the task with it.
 

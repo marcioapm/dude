@@ -40,7 +40,7 @@ func (w *steps) syncBeforePR(ctx context.Context, sc workflow.StepContext, st *S
 			return err
 		}
 		if writer {
-			return workflow.Wait{After: time.Second, Why: "a phase is still writing the task branch"}
+			return writerWait{workflow.Wait{After: time.Second, Why: "a phase is still writing the task branch"}}
 		}
 		var e error
 		repos, e = TaskRepositories(ctx, tx, st.TaskID)

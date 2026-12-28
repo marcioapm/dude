@@ -517,7 +517,7 @@ func (r *Runtime) advance(ctx context.Context, run *claimed) {
 		if result.Next == "" {
 			qerr = tx.QueryRow(ctx, `
 				UPDATE workflow_runs
-				SET status = 'completed', wake_at = NULL, awaiting_signals = '[]'::jsonb, attempt = 0,
+				SET status = 'completed', wake_at = NULL, awaiting_signals = '[]'::jsonb, attempt = 0, last_error = NULL,
 				    locked_by = NULL, locked_until = NULL, wait_until = NULL, state = `+keepOwned+`
 				WHERE id = $1 AND status IN ('running', 'waiting') AND locked_by = $2 AND locked_until > now()
 				RETURNING id`, run.ID, r.pollerID, nullableJSON(state), owned, latched).Scan(&tag)

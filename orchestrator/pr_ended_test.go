@@ -125,7 +125,7 @@ func TestACloseWhileTheConductorDecidesOnFeedbackAbortsTheTask(t *testing.T) {
 	w := conducting(t)
 	task := w.conductedFeedback()
 	w.gh.Close(1)
-	w.until("the task to end", func() bool { w.sync(); return w.taskStatus(task) == "aborted" })
+	w.until("the task to end", func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == "aborted" })
 	w.afterEnd()
 	w.assertEnded(task, "aborted")
 	if n := w.fixes(task); n != 0 {
@@ -321,7 +321,7 @@ func TestAMixedEndWhileASiblingsFixerWorksLetsTheFixLand(t *testing.T) {
 	// Web closing too, while the person is still asked, ends it: the question
 	// is withdrawn, not asked again.
 	w.web.Close(1)
-	w.until("the task to end", func() bool { w.sync(); return w.taskStatus(task) == "aborted" })
+	w.until("the task to end", func() bool { w.sync(); w.closeGraceOver(task); return w.taskStatus(task) == "aborted" })
 	w.afterEnd()
 	w.assertEnded(task, "aborted")
 	if n := w.count(asked, task); n != 1 {
