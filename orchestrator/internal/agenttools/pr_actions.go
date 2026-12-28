@@ -29,6 +29,7 @@ const (
 type requestReviewIn struct {
 	PR     string   `json:"pr"`
 	Logins []string `json:"logins"`
+	Again  bool     `json:"again,omitempty"`
 }
 
 type resolveThreadIn struct {
@@ -54,7 +55,7 @@ func checkPRAction(ctx context.Context, tx pgx.Tx, c Caller, in delivery.PRActio
 }
 
 func requestReview(ctx context.Context, tx pgx.Tx, c Caller, in requestReviewIn) (delivery.PRActionCheck, error) {
-	return checkPRAction(ctx, tx, c, delivery.PRAction{Action: delivery.ActionRequestReview, PR: in.PR, Logins: in.Logins})
+	return checkPRAction(ctx, tx, c, delivery.PRAction{Action: delivery.ActionRequestReview, PR: in.PR, Logins: in.Logins, Again: in.Again})
 }
 
 func resolveThread(ctx context.Context, tx pgx.Tx, c Caller, in resolveThreadIn) (delivery.PRActionCheck, error) {

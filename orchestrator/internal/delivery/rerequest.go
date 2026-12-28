@@ -291,20 +291,25 @@ func (c *rerequestClaim) ask(ctx context.Context, gh *forge.GitHub, slug string)
 		return nil, nil
 	}
 	var asked, refused []string
-	var why string
 	if len(stale.Logins) > 0 {
 		if err := c.mark(ctx, stale.Logins); err != nil {
 			return nil, err
 		}
-		asked, refused, why, err = requestEach(ctx, gh, slug, c.number, stale.Logins, c.alive)
+		if err := c.alive(ctx); err != nil {
+			return nil, err
+		}
+		rerr := gh.RequestReviewers(ctx, slug, c.number, stale.Logins)
+		var not []notAsked
+		asked, not, err = requestEach(ctx, gh, slug, c.number, stale.Logins, rerr, c.alive)
 		if err != nil {
 			return nil, err
 		}
+		for _, n := range not {
+			refused = append(refused, n.login)
+			payload["error"] = n.err.Error()
+		}
 	}
 	payload["reviewersRequested"], payload["reviewersRefused"] = db.NonNil(append(taken, asked...)), db.NonNil(refused)
-	if why != "" {
-		payload["error"] = why
-	}
 	return payload, nil
 }
 
@@ -346,33 +351,60 @@ func (c *rerequestClaim) finish(ctx context.Context, st *State, payload map[stri
 	})
 }
 
-// requestEach asks for every login at once, and when GitHub refuses the
-// whole request — it does for one login it will not ask (no longer a
-// collaborator, say) — for each alone, so one refusal costs only that one.
-// Returns who was asked, who was not, and GitHub's last refusal. before
-// runs ahead of every POST; its error ends the sequence without that POST.
-func requestEach(ctx context.Context, gh *forge.GitHub, slug string, number int, logins []string,
-	before func(context.Context) error) (asked, refused []string, why string, err error) {
-	if err := before(ctx); err != nil {
-		return nil, nil, "", err
-	}
-	rerr := gh.RequestReviewers(ctx, slug, number, logins)
+// requestEach goes on from rerr, GitHub's answer to one request for all of
+// logins. When GitHub refused it whole — it does for one login it will not
+// ask (no longer a collaborator, say) — each is asked for alone, so one
+// refusal costs only that one. Returns who was asked, and who was not with
+// GitHub's answer. before, if any, runs ahead of every POST; its error ends
+// the sequence without that POST.
+func requestEach(ctx context.Context, gh *forge.GitHub, slug string, number int, logins []string, rerr error,
+	before func(context.Context) error) (asked []string, not []notAsked, err error) {
 	if rerr == nil {
-		return logins, nil, "", nil
+		return logins, nil, nil
 	}
-	var e *forge.Error
-	if len(logins) == 1 || !errors.As(rerr, &e) || e.Status != 422 {
-		return nil, logins, rerr.Error(), nil
+	if len(logins) == 1 || !invalidRequest(rerr) {
+		return nil, allNotAsked(logins, rerr), nil
 	}
 	for _, l := range logins {
-		if err := before(ctx); err != nil {
-			return nil, nil, "", err
+		if before != nil {
+			if err := before(ctx); err != nil {
+				return nil, nil, err
+			}
 		}
 		if rerr := gh.RequestReviewers(ctx, slug, number, []string{l}); rerr != nil {
-			refused, why = append(refused, l), rerr.Error()
+			not = append(not, notAsked{l, rerr})
 		} else {
 			asked = append(asked, l)
 		}
 	}
-	return asked, refused, why, nil
+	return asked, not, nil
+}
+
+// notAsked is a reviewer GitHub did not take a request for, and its answer.
+type notAsked struct {
+	login string
+	err   error
+}
+
+func allNotAsked(logins []string, err error) []notAsked {
+	var out []notAsked
+	for _, l := range logins {
+		out = append(out, notAsked{l, err})
+	}
+	return out
+}
+
+func loginsOf(not []notAsked) []string {
+	var out []string
+	for _, n := range not {
+		out = append(out, n.login)
+	}
+	return out
+}
+
+// invalidRequest says GitHub answered 422: it will not take the request as
+// made, for one of its logins perhaps. Anything else is about the call.
+func invalidRequest(err error) bool {
+	var e *forge.Error
+	return errors.As(err, &e) && e.Status == 422
 }

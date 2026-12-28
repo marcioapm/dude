@@ -133,6 +133,10 @@ rInfraHeadMoved                         refusals/delivery/pr-actions/infra-head-
 rInfraReadAgain                         refusals/delivery/pr-actions/infra-read-again
 rNoPullRequestAction                    refusals/delivery/pr-actions/no-pull-request-action
 rMayNotReviewNotCollaboratorsOn         refusals/delivery/pr-actions/may-not-review-not-collaborators-on
+rPendingReviewersUnread                 refusals/delivery/pr-actions/pending-reviewers-unread
+rReviewNoLongerRequested                refusals/delivery/pr-actions/review-no-longer-requested
+rReviewRequestNotTaken                  refusals/delivery/pr-actions/review-request-not-taken
+rReviewRequestUnknown                   refusals/delivery/pr-actions/review-request-unknown
 rNotReviewThread                        refusals/delivery/pr-actions/not-review-thread
 rNotThreadInYourFeedbackYou             refusals/delivery/pr-actions/not-thread-in-your-feedback-you
 rGithubReRunFailedChecksOn              refusals/delivery/pr-actions/github-re-run-failed-checks-on

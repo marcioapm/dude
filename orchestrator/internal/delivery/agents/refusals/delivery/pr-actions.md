@@ -48,6 +48,14 @@
 
 {{- define "refusals/delivery/pr-actions/may-not-review-not-collaborators-on"}}%s may not review %s: not collaborators on it{{end}}
 
+{{- define "refusals/delivery/pr-actions/pending-reviewers-unread"}}dude could not read who is already asked to review %s#%d (%v): nobody was asked. Ask again in a moment{{end}}
+
+{{- define "refusals/delivery/pr-actions/review-no-longer-requested"}}%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub failed the new one (%s). Call request_review for them again{{end}}
+
+{{- define "refusals/delivery/pr-actions/review-request-not-taken"}}%s is no longer requested to review %s#%d: dude took the pending request back, and GitHub will not take a new one (%s). Do not call request_review for them again: the answer would be the same{{end}}
+
+{{- define "refusals/delivery/pr-actions/review-request-unknown"}}dude cannot tell whether %s is asked to review %s#%d: GitHub failed (%s), and could not be read after. Call request_review for them in a moment, without again: it says who is already asked, and asks who is not{{end}}
+
 {{- define "refusals/delivery/pr-actions/not-review-thread"}}%s is not a review thread of %s#%d{{end}}
 
 {{- define "refusals/delivery/pr-actions/not-thread-in-your-feedback-you"}}%s is not a thread in your feedback: you resolve only those{{end}}

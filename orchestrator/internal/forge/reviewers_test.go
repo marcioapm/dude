@@ -155,6 +155,23 @@ func TestRequestReviewersSplitsTeams(t *testing.T) {
 	}
 }
 
+// Asked twice: when they were asked is the last time.
+func TestReviewRequestedAtIsTheLatestRequest(t *testing.T) {
+	gh, _ := graphQLServer(t, func(string, map[string]any) string {
+		return `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+			{"createdAt":"2026-01-01T10:00:00Z","requestedReviewer":{"login":"Ana"}},
+			{"createdAt":"2026-01-02T10:00:00Z","requestedReviewer":{"combinedSlug":"acme/platform"}},
+			{"createdAt":"2026-01-03T10:00:00Z","requestedReviewer":{"login":"Ana"}}]}}}}}`
+	})
+	at, err := gh.ReviewRequestedAt(context.Background(), "acme/api", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := at["ana"].Format("2006-01-02"); got != "2026-01-03" || len(at) != 2 {
+		t.Errorf("ana was last asked %s, of %v", got, at)
+	}
+}
+
 // stalePull is pull request #1 on the fake GitHub, opened by its poster
 // (fakegithub.Login) from a branch two commits long: the head, and the
 // commit before it (old) that earlier reviews were submitted on.

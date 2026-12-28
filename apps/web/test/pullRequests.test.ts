@@ -121,6 +121,28 @@ describe("activity", () => {
       .toBe("asked dude to resolve the conflicts on #41");
   });
 
+  test("an agent asking for reviews: who was asked, was asked already, and was refused", () => {
+    const line = (payload: Record<string, unknown>) =>
+      pullRequestActivity(event("pull_request.action", { action: "request_review", ...payload }, "run_1"), false);
+    expect(line({ logins: ["ana", "bo"], refused: [] })?.text).toBe("asked ana and bo to review #41");
+    expect(line({ logins: [], refused: [], alreadyAsked: [{ login: "ana", askedAt: "2026-09-28T10:00:00Z" }] })?.text)
+      .toBe("did not ask ana again: already asked to review #41");
+    expect(line({ logins: ["bo"], refused: ["cy"], alreadyAsked: [{ login: "ana" }], error: "github 422" }))
+      .toMatchObject({ text: "asked bo to review #41; did not ask ana again: already asked to review #41; could not ask cy to review #41", quote: "github 422" });
+    expect(line({ logins: ["bo", "ana"], askedAgain: ["ana"], refused: [] })?.text)
+      .toBe("asked bo to review #41; asked ana to review #41 again, withdrawing the pending request first");
+    expect(line({ logins: [], refused: [], noLongerRequested: ["ana"], error: "github 502" }))
+      .toMatchObject({ text: "withdrew the request for ana to review #41 and could not make it again: no longer requested", quote: "github 502" });
+    expect(line({ logins: [], refused: [], requestUnknown: ["ana"] })?.text).toBe("could not tell whether ana is asked to review #41");
+  });
+
+  test("a person asking for reviews, one of them asked already", () => {
+    expect(pullRequestActivity(event("pull_request.action", { action: "reviewers", logins: ["bo"], alreadyAsked: [{ login: "ana" }] }, "per_ana"), false))
+      .toMatchObject({ actorId: "per_ana", text: "asked bo to review #41; did not ask ana again: already asked to review #41" });
+    expect(pullRequestActivity(event("pull_request.action", { action: "reviewers", logins: ["ana", "bo"] }, "per_ana"), false)?.text)
+      .toBe("asked ana and bo to review #41");
+  });
+
   test("a change dude opened no pull request for, past a close a person went on without, is dude's line", () => {
     const text = "opened no pull request for the fix's change in web: #41 there was closed, and a person chose to go on without it";
     const line = pullRequestActivity(event("pull_request.action", { action: "not-opened", head: "abc" }), false);
